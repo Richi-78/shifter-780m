@@ -26,7 +26,7 @@ static std::vector<uint32_t> parse_ids(const std::string &s) {
 int main(int argc, char **argv) try {
   std::string model, spv, logitsFile, hiddenFile, traceFile, probeW, probeIn, probeOut;
   uint32_t probeE = 0;
-  bool serve = false;
+  bool serve = false, prefillMode = false;
   std::string layersIn, layersOut;
   std::vector<uint32_t> ids;
   int gen = 0, hiddenLayer = -1;
@@ -50,6 +50,9 @@ int main(int argc, char **argv) try {
     else if (a == "--timing") o.timing = true;
     else if (a == "--trace") { o.trace = true; traceFile = next(); }
     else if (a == "--capacity") o.capacity = uint32_t(std::stoul(next()));
+    else if (a == "--chunk") o.chunk = uint32_t(std::stoul(next()));
+    else if (a == "--layers-per-submit") o.layersPerSubmit = uint32_t(std::stoul(next()));
+    else if (a == "--prefill") prefillMode = true;
     else throw std::runtime_error("unknown argument " + a);
   }
   if (!layersIn.empty()) {
@@ -125,8 +128,19 @@ int main(int argc, char **argv) try {
       for (auto &[k, v] : m.last_timing()) std::fprintf(stderr, "   %-12s %8.3f ms\n", k.c_str(), v);
     }
   };
-  for (std::size_t i = 0; i < ids.size(); ++i)
-    run(ids[i], i + 1 == ids.size() || !lf ? i + 1 == ids.size() : false);
+  if (prefillMode) {
+    // Batched prompt, then greedy continuation from its last logits.
+    auto s = std::chrono::steady_clock::now();
+    m.prefill(ids);
+    double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - s).count();
+    std::fprintf(stderr, "prefill %zu tokens %.3f s (%.1f tok/s)\n", ids.size(), sec, ids.size() / sec);
+    logits = m.current_logits();
+    if (lf) lf.write(reinterpret_cast<const char *>(logits.data()), std::streamsize(logits.size() * 4));
+    tok = uint32_t(std::max_element(logits.begin(), logits.end()) - logits.begin());
+  } else {
+    for (std::size_t i = 0; i < ids.size(); ++i)
+      run(ids[i], i + 1 == ids.size() || !lf ? i + 1 == ids.size() : false);
+  }
   if (hiddenLayer >= 0) return 0;
   std::vector<uint32_t> out{tok};
   for (int g = 1; g < gen; ++g) {

@@ -1,0 +1,16 @@
+#version 460
+// x[t][d] += sum_j wts[t][j] * yd[pos[t][j]][d] + wts[t][K] * ys[t][d]
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P { uint64_t x, yd, ys, wts, pos; uint n, K; } p;
+void main() {
+  uint d = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+  if (d >= p.n) return;
+  F32 w = F32(p.wts + uint64_t(t) * (p.K + 1) * 4);
+  float s = w.v[p.K] * F32(p.ys + uint64_t(t) * p.n * 4).v[d];
+  for (uint j = 0; j < p.K; ++j) {
+    uint r = U32(p.pos).v[t * p.K + j];
+    s += w.v[j] * F32(p.yd + uint64_t(r) * p.n * 4).v[d];
+  }
+  F32(p.x + uint64_t(t) * p.n * 4).v[d] += s;
+}

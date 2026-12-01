@@ -1,0 +1,32 @@
+#version 460
+// Group a batch's expert assignments by expert. In: sel[T][K]. Out: cnt[E],
+// off[E] (exclusive prefix), and per record r in [0, T*K): tok[r], exp[r];
+// pos[t*K + j] = record of (t, j). One workgroup of 256 threads (E = 256).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P { uint64_t sel, cnt, off, tok, exp_, pos; uint T, K, E; } p;
+shared uint c[256], o[256], cur[256];
+void main() {
+  uint t = gl_LocalInvocationID.x;
+  c[t] = 0;
+  barrier();
+  uint n = p.T * p.K;
+  for (uint a = t; a < n; a += 256) atomicAdd(c[U32(p.sel).v[a]], 1u);
+  barrier();
+  if (t == 0) {
+    uint s = 0;
+    for (uint e = 0; e < p.E; ++e) { o[e] = s; s += c[e]; }
+  }
+  barrier();
+  cur[t] = o[t];
+  U32(p.cnt).v[t] = c[t];
+  U32(p.off).v[t] = o[t];
+  barrier();
+  for (uint a = t; a < n; a += 256) {
+    uint e = U32(p.sel).v[a];
+    uint r = atomicAdd(cur[e], 1u);
+    U32(p.tok).v[r] = a / p.K;
+    U32(p.exp_).v[r] = e;
+    U32(p.pos).v[a] = r;
+  }
+}

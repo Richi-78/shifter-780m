@@ -16,6 +16,8 @@ struct Options {
   bool verbose = false;
   bool timing = false; // per-stage GPU timestamps
   bool trace = false;  // keep the residual after every layer (last_trace)
+  uint32_t chunk = 256; // prefill tokens per batch
+  uint32_t layersPerSubmit = 4; // prefill layers per GPU submission
 };
 
 class Model {
@@ -62,6 +64,11 @@ private:
   void record_norm(uint64_t x, const std::string &param, uint64_t y, uint32_t n, uint32_t rows,
                    bool offset, uint64_t gate = 0);
   void stamp(const char *what);
+  void record_head();
+  void alloc_batch();
+  void batch_layer(uint32_t layer, uint32_t tokens, uint32_t pos0);
+  void batch_linear(const std::string &weight, uint64_t in, uint32_t tokens, uint64_t y,
+                    uint32_t ldy, uint32_t split = 0, uint64_t y2 = 0, uint32_t ldy2 = 0);
   void U32Set(uint32_t expert);
   const vk::Pipeline &sq_pipe(const sq::Weight &w);
 
@@ -71,7 +78,9 @@ private:
   std::map<std::string, vk::Pipeline> pipe_;
   std::map<std::string, vk::Buffer> weights_;
   std::map<std::string, vk::Buffer> scaleMaps_; // expert -> input-scale row
-  vk::Buffer scratch_, state_, kv_, io_;
+  vk::Buffer scratch_, state_, kv_, io_, batch_;
+  std::map<std::string, uint64_t> boff_; // prefill scratch regions
+  uint64_t ioLogitsOff_ = 0, ioEmbedOff_ = 0;
   std::map<std::string, uint64_t> off_; // scratch regions (byte offsets)
   uint32_t pos_ = 0;
   std::vector<std::string> stamps_;

@@ -1,0 +1,37 @@
+#version 460
+// gdn_conv over T tokens in order (see gdn_conv.comp). x: [T][xStride]
+// (q,k,v channels first), y: [T][C]. Workgroup per 128-channel head.
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t x, w, ring, y;
+  uint C, qkHeads, dk, T, xStride;
+  float eps;
+} p;
+shared float red[4];
+void main() {
+  uint head = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+  uint c = head * 128 + tid;
+  F32 ring = F32(p.ring);
+  float h0 = ring.v[c], h1 = ring.v[p.C + c], h2 = ring.v[2 * p.C + c];
+  float w0 = bf16_at(p.w, c), w1 = bf16_at(p.w, p.C + c), w2 = bf16_at(p.w, 2 * p.C + c),
+        w3 = bf16_at(p.w, 3 * p.C + c);
+  for (uint t = 0; t < p.T; ++t) {
+    float xc = F32(p.x + uint64_t(t) * p.xStride * 4).v[c];
+    float o = silu(w0 * h0 + w1 * h1 + w2 * h2 + w3 * xc);
+    h0 = h1; h1 = h2; h2 = xc;
+    if (head < 2 * p.qkHeads) {
+      float s = subgroupAdd(o * o);
+      if (subgroupElect()) red[gl_SubgroupID] = s;
+      barrier();
+      float tot = red[0] + red[1] + red[2] + red[3];
+      barrier();
+      o *= inversesqrt(tot + p.eps);
+      if (head < p.qkHeads) o *= inversesqrt(float(p.dk));
+    }
+    F32(p.y + uint64_t(t) * p.C * 4).v[c] = o;
+  }
+  ring.v[c] = h0;
+  ring.v[p.C + c] = h1;
+  ring.v[2 * p.C + c] = h2;
+}

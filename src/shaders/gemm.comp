@@ -1,0 +1,145 @@
+#version 460
+// Batched projection for prefill: Y[t][n] = (scale_t * sum_k A_t[k] W[n,k]
+//   + sum_outliers W[n,c] v_tc) * scaleOut[n], with W INT8 (CODEC 8) or
+// SQ{4,5,6}-G8A1S1 (CODEC = bits), A_t the A8 record of token t.
+//
+// Workgroup tile: 64 weight rows x 64 tokens, four 32-lane subgroups; each
+// subgroup owns 16 rows and all 64 tokens (four 16x16 INT32 accumulators).
+// The K loop stages one 32-column step of weights (decoded to INT8: exactly
+// one SQ block per row) and activations in shared memory and multiplies with
+// 16x16x16 INT8 cooperative matrices.
+//
+// Expert mode (cnt != 0): gl_WorkGroupID.z is the expert; its tokens are the
+// records [off[e], off[e] + cnt[e]) and its weight rows e*rowsPerExpert + n.
+// Dense mode: tokens [0, T), weight rows rowBase + n.
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint CODEC = 8;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t w, a8, scaleOut, y, cnt, off;
+  uint K, rows, rowsPerExpert, rowBase, T, ldy, yCol;
+} p;
+
+const uint BB = CODEC == 8 ? 32 : 4 * CODEC + 1; // bytes per 32 weights
+
+shared int8_t Ws[64 * 32];
+shared int8_t As[64 * 32];
+shared int Cs[64 * 64];
+shared float tokScale[64];
+shared uint tokRec[64];
+
+int code_at(uint a[7], uint e) {
+  uint pos = e * CODEC, wi = pos >> 5, bo = pos & 31;
+  uint v = a[wi] >> bo;
+  if (bo + CODEC > 32) v |= a[wi + 1] << (32 - bo);
+  v &= (1u << CODEC) - 1;
+  const uint sign = 1u << (CODEC - 1);
+  return int(v ^ sign) - int(sign);
+}
+
+void load_block(uint64_t off, out uint a[7]) {
+  uint64_t woff = off & ~uint64_t(3);
+  uint sh = uint(off & 3) * 8;
+  U32 src = U32(p.w + woff);
+  uint w[8];
+  const uint NA = (BB + 3) / 4;
+  for (uint j = 0; j <= NA; ++j) w[j] = src.v[j];
+  for (uint j = 0; j < NA; ++j) a[j] = sh == 0 ? w[j] : (w[j] >> sh) | (w[j + 1] << (32 - sh));
+}
+
+int weight_at(uint64_t row, uint c) {
+  if (CODEC == 8) return int(I8(p.w + row * p.K).v[c]);
+  uint a[7];
+  load_block(row * (p.K / 32) * BB + (c / 32) * BB, a);
+  uint e = c % 32, s = (a[CODEC] >> (2 * (e / 8))) & 3u;
+  return (2 * code_at(a, e) + int(s & 1u)) << (s >> 1);
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID;
+  uint n0 = gl_WorkGroupID.x * 64;
+  uint expert = gl_WorkGroupID.z;
+  uint count = p.T, base = 0;
+  uint64_t rowOrigin = p.rowBase;
+  if (p.cnt != 0) {
+    count = U32(p.cnt).v[expert];
+    base = U32(p.off).v[expert];
+    rowOrigin = uint64_t(expert) * p.rowsPerExpert;
+  }
+  uint t0 = gl_WorkGroupID.y * 64;
+  if (t0 >= count) return;
+  uint nt = min(64u, count - t0);
+  if (tid < 64) {
+    uint rec = base + t0 + min(tid, nt - 1);
+    tokRec[tid] = rec;
+    tokScale[tid] = F32(p.a8 + uint64_t(rec) * 4608).v[0];
+  }
+  barrier();
+
+  coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[4];
+  for (uint i = 0; i < 4; ++i) acc[i] = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+
+  // Loader roles: 2 threads per weight row (16 columns each), 2 per token.
+  uint lr = tid >> 1, lh = tid & 1;
+  uint64_t wrow = rowOrigin + n0 + lr;
+  bool rowOk = n0 + lr < p.rows;
+  uint64_t arec = p.a8 + uint64_t(tokRec[lr]) * 4608 + A8_CODES;
+  bool tokOk = lr < nt;
+
+  for (uint k0 = 0; k0 < p.K; k0 += 32) {
+    // Weights: 16 INT8 values per thread into Ws[row][32].
+    if (CODEC == 8) {
+      uvec4 v = rowOk ? V4(p.w + wrow * p.K + k0 + lh * 16).v[0] : uvec4(0);
+      for (uint j = 0; j < 16; ++j)
+        Ws[lr * 32 + lh * 16 + j] = int8_t(int(v[j >> 2] << (24 - 8 * (j & 3))) >> 24);
+    } else {
+      uint a[7];
+      if (rowOk) load_block(wrow * (p.K / 32) * BB + (k0 / 32) * BB, a);
+      uint states = rowOk ? (a[CODEC] & 0xFFu) : 0u;
+      for (uint j = 0; j < 16; ++j) {
+        uint e = lh * 16 + j, s = (states >> (2 * (e / 8))) & 3u;
+        int v = rowOk ? (2 * code_at(a, e) + int(s & 1u)) << (s >> 1) : 0;
+        Ws[lr * 32 + e] = int8_t(v);
+      }
+    }
+    // Activations: 16 codes per thread into As[token][32].
+    {
+      uvec4 v = tokOk ? V4(arec + k0 + lh * 16).v[0] : uvec4(0);
+      for (uint j = 0; j < 16; ++j)
+        As[lr * 32 + lh * 16 + j] = int8_t(int(v[j >> 2] << (24 - 8 * (j & 3))) >> 24);
+    }
+    barrier();
+    for (uint kk = 0; kk < 32; kk += 16) {
+      coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+      coopMatLoad(b, Ws, sg * 16 * 32 + kk, 32, gl_CooperativeMatrixLayoutColumnMajor);
+      for (uint i = 0; i < 4; ++i) {
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+        coopMatLoad(a, As, i * 16 * 32 + kk, 32, gl_CooperativeMatrixLayoutRowMajor);
+        acc[i] = coopMatMulAdd(a, b, acc[i]);
+      }
+    }
+    barrier();
+  }
+  // Accumulators -> Cs[token][row].
+  for (uint i = 0; i < 4; ++i)
+    coopMatStore(acc[i], Cs, i * 16 * 64 + sg * 16, 64, gl_CooperativeMatrixLayoutRowMajor);
+  barrier();
+
+  for (uint idx = tid; idx < 64 * 64; idx += 128) {
+    uint t = idx / 64, n = idx % 64;
+    if (t >= nt || n0 + n >= p.rows) continue;
+    uint rec = tokRec[t];
+    uint64_t a8 = p.a8 + uint64_t(rec) * 4608;
+    uint no = U32(a8).v[1];
+    float sparse = 0;
+    for (uint j = 0; j < no; ++j)
+      sparse += float(weight_at(rowOrigin + n0 + n, U32(a8).v[2 + j])) * F32(a8).v[34 + j];
+    float v = (float(Cs[t * 64 + n]) * tokScale[t] + sparse) *
+              bf16_at(p.scaleOut, uint(rowOrigin + n0 + n));
+    uint outRow = p.cnt != 0 ? rec : t0 + t;
+    F32(p.y + (uint64_t(outRow) * p.ldy + p.yCol + n0 + n) * 4).v[0] = v;
+  }
+}

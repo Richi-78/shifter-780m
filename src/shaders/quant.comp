@@ -1,10 +1,10 @@
 #version 460
 // Shifter protected-A8 activation quantization (channel_quant.cuh), with the
 // optional signed H512 rotation and per-assignment input channel scale.
-// One workgroup per assignment (gl_WorkGroupID.x).
-//   v = x                      (x of this assignment: x + id*xStride)
+// One workgroup per assignment (gl_WorkGroupID.x = id).
+//   v = x                      (x + src*xStride, src = tok ? tok[id] : id)
 //   v = H512(v * signs)/sqrt(512)    if signs != 0
-//   v = v * scaleIn[row]       row = sel ? sel[id] : rowBase + id, then
+//   v = v * scaleIn[row]       row = sel ? sel[id] : rowBase + id*rowStride, then
 //                              row = scaleMap[row] when given (expert ->
 //                              input-scale segment; experts may share one)
 // then threshold = 6*RMS(v), doubled until at most 32 values exceed it; those
@@ -14,8 +14,8 @@
 layout(local_size_x = 256) in;
 
 layout(push_constant, scalar) uniform P {
-  uint64_t x, signs, scaleIn, sel, scaleMap, out_;
-  uint K, xStride, rowBase, outStride;
+  uint64_t x, signs, scaleIn, sel, scaleMap, tok, out_;
+  uint K, xStride, rowBase, rowStride, outStride;
 } p;
 
 shared float v[4096];
@@ -39,7 +39,8 @@ float block_sum(float s) {
 
 void main() {
   uint id = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x, K = p.K;
-  F32 x = F32(p.x + uint64_t(id) * p.xStride * 4);
+  uint src = p.tok != 0 ? U32(p.tok).v[id] : id;
+  F32 x = F32(p.x + uint64_t(src) * p.xStride * 4);
   for (uint c = tid; c < K; c += 256) {
     float a = x.v[c];
     if (p.signs != 0) a *= bf16_at(p.signs, c);
@@ -57,7 +58,7 @@ void main() {
       barrier();
     }
   }
-  uint row = p.sel != 0 ? U32(p.sel).v[id] : p.rowBase + id;
+  uint row = p.sel != 0 ? U32(p.sel).v[id] : p.rowBase + id * p.rowStride;
   if (p.scaleMap != 0) row = U32(p.scaleMap).v[row];
   float norm = p.signs != 0 ? inversesqrt(512.0) : 1.0;
   float e = 0;

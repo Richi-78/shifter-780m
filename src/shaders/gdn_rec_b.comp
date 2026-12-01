@@ -1,0 +1,36 @@
+#version 460
+// gdn_rec over T tokens in order (see gdn_rec.comp); the state column stays
+// in registers. qkv: [T][C], ab: [T][2*vHeads], out: [T][vHeads*128].
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t qkv, ab, alog, dtb, state, out_;
+  uint qkHeads, vHeads, T, C;
+} p;
+shared float kq[256];
+void main() {
+  uint h = gl_WorkGroupID.x, j = gl_LocalInvocationID.x;
+  uint kh = h / (p.vHeads / p.qkHeads);
+  F32 S = F32(p.state + uint64_t(h) * 128 * 128 * 4);
+  float s[128];
+  for (uint i = 0; i < 128; ++i) s[i] = S.v[i * 128 + j];
+  float alog = -exp(F32(p.alog).v[h]), dtb = F32(p.dtb).v[h];
+  for (uint t = 0; t < p.T; ++t) {
+    F32 qkv = F32(p.qkv + uint64_t(t) * p.C * 4);
+    barrier();
+    kq[j] = qkv.v[kh * 128 + j];
+    kq[128 + j] = qkv.v[p.qkHeads * 128 + kh * 128 + j];
+    barrier();
+    F32 ab = F32(p.ab + uint64_t(t) * 2 * p.vHeads * 4);
+    float g = exp(alog * softplus(ab.v[h] + dtb));
+    float beta = sigmoid(ab.v[p.vHeads + h]);
+    float v = qkv.v[2 * p.qkHeads * 128 + h * 128 + j];
+    float kv = 0;
+    for (uint i = 0; i < 128; ++i) { s[i] *= g; kv += kq[128 + i] * s[i]; }
+    float delta = (v - kv) * beta;
+    float o = 0;
+    for (uint i = 0; i < 128; ++i) { s[i] += kq[128 + i] * delta; o += kq[i] * s[i]; }
+    F32(p.out_ + uint64_t(t) * p.vHeads * 128 * 4).v[h * 128 + j] = o;
+  }
+  for (uint i = 0; i < 128; ++i) S.v[i * 128 + j] = s[i];
+}

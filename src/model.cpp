@@ -10,19 +10,24 @@ namespace eng {
 
 namespace {
 // Push-constant blocks; field order and types mirror the shaders (scalar layout).
-struct QuantPush { uint64_t x, signs, scaleIn, sel, scaleMap, out; uint32_t K, xStride, rowBase, outStride; };
+struct QuantPush { uint64_t x, signs, scaleIn, sel, scaleMap, tok, out; uint32_t K, xStride, rowBase, rowStride, outStride; };
 struct GemvI8Push { uint64_t w, a8, scaleOut, out; uint32_t K, rows, a8Stride, outStride; };
 struct GemvSqPush { uint64_t w, a8, scaleOut, out, sel; uint32_t K, rowsPerExpert, a8Stride, outStride; };
 struct NormPush { uint64_t x, w, y, gate; uint32_t n, offset; float eps; };
 struct Bf16Push { uint64_t w, x, y; uint32_t K, rows; };
 struct ConvPush { uint64_t x, w, ring, y; uint32_t C, qkHeads, dk; float eps; };
 struct RecPush { uint64_t qkv, ab, alog, dtb, state, out; uint32_t qkHeads, vHeads; };
-struct PrepPush { uint64_t x, qnorm, knorm, q, kcache, vcache; uint32_t nh, nkv, pos, capacity, rot; float eps, theta; };
+struct PrepPush { uint64_t x, qnorm, knorm, q, kcache, vcache; uint32_t nh, nkv, pos0, capacity, rot, xStride; float eps, theta; };
 struct AttnPush { uint64_t q, kcache, vcache, part; uint32_t nh, nkv, n, capacity, chunks; };
-struct MergePush { uint64_t part, gate, out; uint32_t chunks; };
+struct MergePush { uint64_t part, gate, out; uint32_t chunks, n0, gateStride, nh; };
 struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K; };
 struct SwigluPush { uint64_t gu, act; uint32_t F; };
 struct CombinePush { uint64_t x, y, wts; uint32_t n, K; };
+struct GemmPush { uint64_t w, a8, scaleOut, y, cnt, off; uint32_t K, rows, rowsPerExpert, rowBase, T, ldy, yCol; };
+struct GroupPush { uint64_t sel, cnt, off, tok, exp, pos; uint32_t T, K, E; };
+struct CombineMoePush { uint64_t x, yd, ys, wts, pos; uint32_t n, K; };
+struct ConvBPush { uint64_t x, w, ring, y; uint32_t C, qkHeads, dk, T, xStride; float eps; };
+struct RecBPush { uint64_t qkv, ab, alog, dtb, state, out; uint32_t qkHeads, vHeads, T, C; };
 
 constexpr uint32_t A8Stride = 4608; // 512-byte header + up to 4096 codes
 constexpr uint32_t A8Slots = 16;
@@ -54,6 +59,12 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   pipe_["topk"] = mk("topk", sizeof(TopkPush));
   pipe_["swiglu"] = mk("swiglu", sizeof(SwigluPush));
   pipe_["combine"] = mk("combine", sizeof(CombinePush));
+  for (uint32_t codec : {4u, 5u, 6u, 8u})
+    pipe_["gemm" + std::to_string(codec)] = mk("gemm", sizeof(GemmPush), {codec});
+  pipe_["group"] = mk("group", sizeof(GroupPush));
+  pipe_["combine_moe"] = mk("combine_moe", sizeof(CombineMoePush));
+  pipe_["gdn_conv_b"] = mk("gdn_conv_b", sizeof(ConvBPush));
+  pipe_["gdn_rec_b"] = mk("gdn_rec_b", sizeof(RecBPush));
 
   if (c.linKeyDim != 128 || c.linValueDim != 128 || c.headDim != 256 || c.experts != 256 ||
       c.hidden % 512 || c.topK + 1 > A8Slots)
@@ -97,7 +108,10 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2 * 2;
   state_ = gpu_.alloc(gdnLayers * gdnBytes, "gdn state");
   kv_ = gpu_.alloc(attnLayers * kvBytes, "kv cache");
-  io_ = gpu_.alloc_host(uint64_t(c.vocab) * 4 + H * 4 + 4096 + uint64_t(c.layers) * H * 4, "io");
+  ioLogitsOff_ = H * 4 + 256;
+  ioEmbedOff_ = (ioLogitsOff_ + uint64_t(c.vocab) * 4 + uint64_t(c.layers) * H * 4 + 4095) & ~uint64_t(4095);
+  io_ = gpu_.alloc_host(ioEmbedOff_ + uint64_t(opt_.chunk) * H * 4, "io");
+  alloc_batch();
 
   auto emb = ck_.weight("text.token_embedding");
   embed_ = ck_.tensor(emb.core).data;
@@ -122,6 +136,7 @@ Model::~Model() {
   gpu_.free(state_);
   gpu_.free(kv_);
   gpu_.free(io_);
+  gpu_.free(batch_);
 }
 
 void Model::upload_weights() {
@@ -210,6 +225,25 @@ void Model::reset() {
   gpu_.fill_zero(kv_);
 }
 
+// Final norm of the residual in scratch x, A8 + rotation, SQ6 head into the
+// io logits region.
+void Model::record_head() {
+  const auto &c = ck_.config();
+  const uint32_t H = c.hidden;
+  const uint64_t S = scratch_.address;
+  record_norm(S + off_["x"], "text/final_norm", S + off_["xn"], H, 1, true);
+  gpu_.barrier();
+  const sq::Weight &hw = ck_.weight("text.output_head");
+  record_quant(S + off_["xn"], addr(hw.signs), addr(hw.inputScale), 0, H, 0, 0, 0, 1);
+  gpu_.barrier();
+  uint32_t headRows = uint32_t(hw.n);
+  if (const char *e = std::getenv("ENGINE_HEAD_ROWS"))
+    headRows = uint32_t(std::stoul(e));
+  GemvSqPush hd{addr(hw.core), S + off_["a8"], addr(hw.outputScale), io_.address + ioLogitsOff_, 0,
+                H, headRows, A8Stride, 0};
+  gpu_.dispatch(sq_pipe(hw), hd, headRows / 4, 1);
+}
+
 void Model::stamp(const char *what) {
   if (!opt_.timing)
     return;
@@ -220,9 +254,9 @@ void Model::stamp(const char *what) {
 void Model::record_quant(uint64_t x, uint64_t signs, uint64_t scaleIn, uint64_t sel, uint32_t K,
                          uint32_t xStride, uint32_t rowBase, uint32_t slot, uint32_t count,
                          uint64_t scaleMap) {
-  QuantPush q{x, signs, scaleIn, sel, scaleMap,
+  QuantPush q{x, signs, scaleIn, sel, scaleMap, 0,
               scratch_.address + off_["a8"] + uint64_t(slot) * A8Stride,
-              K, xStride, rowBase, A8Stride};
+              K, xStride, rowBase, 1, A8Stride};
   gpu_.dispatch(pipe_["quant"], q, count);
 }
 
@@ -312,14 +346,15 @@ void Model::record_layer(uint32_t i) {
     stamp("attn.in");
     PrepPush pp{R("big"), addr(ck_.param_tensor(L(i) + "attention/query_norm")),
                 addr(ck_.param_tensor(L(i) + "attention/key_norm")), R("q"), kc, vc,
-                c.heads, c.kvHeads, pos_, opt_.capacity, c.rotaryDim, c.eps, c.ropeTheta};
+                c.heads, c.kvHeads, pos_, opt_.capacity, c.rotaryDim, 0, c.eps, c.ropeTheta};
     gpu_.dispatch(pipe_["attn_prep"], pp, c.heads + 2 * c.kvHeads);
     gpu_.barrier();
     uint32_t n = pos_ + 1, chunks = (n + AttnChunk - 1) / AttnChunk;
     AttnPush at{R("q"), kc, vc, R("part"), c.heads, c.kvHeads, n, opt_.capacity, chunks};
     gpu_.dispatch(pipe_["attn"], at, c.heads, chunks);
     gpu_.barrier();
-    MergePush mg{R("part"), R("big") + uint64_t(c.heads * 256 + c.kvHeads * 256) * 4, R("attn_o"), chunks};
+    MergePush mg{R("part"), R("big") + uint64_t(c.heads * 256 + c.kvHeads * 256) * 4, R("attn_o"),
+                 chunks, n, 0, c.heads};
     gpu_.dispatch(pipe_["attn_merge"], mg, c.heads);
     gpu_.barrier();
     stamp("attn.core");
@@ -436,13 +471,6 @@ std::vector<float> Model::layer_once(uint32_t layer, const std::vector<float> &x
   return out;
 }
 
-// Consume `ids` from position(); the logits of the last one stay current.
-// (Serial for now; the batched path replaces this body.)
-void Model::prefill(const std::vector<uint32_t> &ids) {
-  for (auto id : ids)
-    step(id);
-}
-
 void Model::snapshot(uint32_t slot) {
   if (slot >= snapshots_.size())
     snapshots_.resize(slot + 1);
@@ -502,21 +530,11 @@ std::vector<float> Model::step(uint32_t token, int stopAfter) {
     if (opt_.trace)
       gpu_.copy(scratch_, off_["x"], io_, traceOff + uint64_t(i) * H * 4, H * 4);
   }
-  uint64_t logitsOff = H * 4 + 256;
+  const uint64_t logitsOff = ioLogitsOff_;
   if (stopAfter >= 0) {
     gpu_.copy(scratch_, off_["x"], io_, 0, H * 4);
   } else {
-    record_norm(S + off_["x"], "text/final_norm", S + off_["xn"], H, 1, true);
-    gpu_.barrier();
-    const sq::Weight &hw = ck_.weight("text.output_head");
-    record_quant(S + off_["xn"], addr(hw.signs), addr(hw.inputScale), 0, H, 0, 0, 0, 1);
-    gpu_.barrier();
-    uint32_t headRows = uint32_t(hw.n);
-    if (const char *e = std::getenv("ENGINE_HEAD_ROWS"))
-      headRows = uint32_t(std::stoul(e));
-    GemvSqPush hd{addr(hw.core), S + off_["a8"], addr(hw.outputScale), io_.address + logitsOff, 0,
-                  H, headRows, A8Stride, 0};
-    gpu_.dispatch(sq_pipe(hw), hd, headRows / 4, 1);
+    record_head();
     stamp("head");
   }
   gpu_.host_barrier();

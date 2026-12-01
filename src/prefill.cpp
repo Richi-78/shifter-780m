@@ -1,0 +1,279 @@
+// Batched prefill: chunks of up to Options::chunk tokens go through each layer
+// together. Projections are INT8 cooperative-matrix GEMMs over A8 records;
+// experts run grouped (tokens gathered per expert); the GDN conv/recurrence
+// and the attention cache append stay ordered per token. The result is the
+// state and last-token logits of the same tokens fed one at a time with
+// step(), up to floating-point summation order.
+#include "model.hpp"
+
+#include <cstdlib>
+#include <chrono>
+#include <cstring>
+
+namespace eng {
+
+namespace {
+struct QuantPush { uint64_t x, signs, scaleIn, sel, scaleMap, tok, out; uint32_t K, xStride, rowBase, rowStride, outStride; };
+struct GemmPush { uint64_t w, a8, scaleOut, y, cnt, off; uint32_t K, rows, rowsPerExpert, rowBase, T, ldy, yCol; };
+struct NormPush { uint64_t x, w, y, gate; uint32_t n, offset; float eps; };
+struct Bf16Push { uint64_t w, x, y; uint32_t K, rows; };
+struct PrepPush { uint64_t x, qnorm, knorm, q, kcache, vcache; uint32_t nh, nkv, pos0, capacity, rot, xStride; float eps, theta; };
+struct AttnPush { uint64_t q, kcache, vcache, part; uint32_t nh, nkv, n0, capacity, chunks; };
+struct MergePush { uint64_t part, gate, out; uint32_t chunks, n0, gateStride, nh; };
+struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K; };
+struct SwigluPush { uint64_t gu, act; uint32_t F; };
+struct CombinePush { uint64_t x, y, wts; uint32_t n, K; };
+struct GroupPush { uint64_t sel, cnt, off, tok, exp, pos; uint32_t T, K, E; };
+struct CombineMoePush { uint64_t x, yd, ys, wts, pos; uint32_t n, K; };
+struct ConvBPush { uint64_t x, w, ring, y; uint32_t C, qkHeads, dk, T, xStride; float eps; };
+struct RecBPush { uint64_t qkv, ab, alog, dtb, state, out; uint32_t qkHeads, vHeads, T, C; };
+constexpr uint32_t Rec = 4608;      // A8 record stride
+constexpr uint32_t AttnGroup = 32;  // tokens per batched attention dispatch
+std::string L(uint32_t i) { return "text/layers/" + std::to_string(i) + "/"; }
+std::string T(uint32_t i) { return "text.layers." + std::to_string(i) + "."; }
+} // namespace
+
+void Model::alloc_batch() {
+  const auto &c = ck_.config();
+  const uint64_t B = opt_.chunk, H = c.hidden, E = c.topK, F = c.expertFf;
+  const uint32_t maxChunks = (opt_.capacity + 255) / 256;
+  uint64_t at = 0;
+  auto region = [&](const char *name, uint64_t bytes) {
+    boff_[name] = at;
+    at += (bytes + 255) & ~uint64_t(255);
+  };
+  region("x", B * H * 4);
+  region("xn", B * H * 4);
+  region("recd", 4 * B * Rec);      // dense projections, up to 4 segments
+  region("rece", E * B * Rec);      // routed experts
+  region("big", B * 12288 * 4);
+  region("z", B * 4096 * 4);
+  region("conv", B * 8192 * 4);
+  region("ab", B * 64 * 4);
+  region("gdn_o", B * 4096 * 4);
+  region("gated", B * 4096 * 4);
+  region("q", B * c.heads * 256 * 4);
+  region("part", uint64_t(AttnGroup) * c.heads * maxChunks * 258 * 4);
+  region("attn_o", B * c.heads * 256 * 4);
+  region("tmp", B * H * 4);
+  region("rlog", B * (c.experts + 1) * 4);
+  region("sel", B * E * 4);
+  region("wts", B * (E + 1) * 4);
+  region("cnt", c.experts * 4);
+  region("off", c.experts * 4);
+  region("rtok", B * E * 4);
+  region("rexp", B * E * 4);
+  region("pos", B * E * 4);
+  region("gu", B * E * 2 * F * 4);
+  region("act", B * E * F * 4);
+  region("yd", B * E * H * 4);
+  region("gus", B * 2 * F * 4);
+  region("acts", B * F * 4);
+  region("ys", B * H * 4);
+  batch_ = gpu_.alloc(at, "prefill scratch");
+}
+
+// Dense INT8 projection of rows [0, n) over `in` ([T][K] FP32): one A8 record
+// set per input-scale segment, then one GEMM per (segment x destination).
+// Rows >= split go to y2 (ldy2, column r - split) instead of y (ldy, column r).
+void Model::batch_linear(const std::string &name, uint64_t in, uint32_t Tn, uint64_t y,
+                         uint32_t ldy, uint32_t split, uint64_t y2, uint32_t ldy2) {
+  const sq::Weight &w = ck_.weight(name);
+  if (w.codec != sq::Codec::I8 || w.rotated)
+    throw sq::Error("batch_linear expects unrotated INT8: " + name);
+  const uint64_t BA = batch_.address;
+  const uint64_t recs = BA + boff_["recd"];
+  uint32_t nseg = uint32_t(w.segments.size());
+  if (nseg > 4)
+    throw sq::Error("too many input-scale segments in " + name);
+  for (uint32_t s = 0; s < nseg; ++s) {
+    QuantPush q{in, 0, addr(w.inputScale), 0, 0, 0, recs + uint64_t(s) * Tn * Rec,
+                uint32_t(w.k), uint32_t(w.k), w.segments[s].scaleIndex, 0, Rec};
+    gpu_.dispatch(pipe_["quant"], q, Tn);
+  }
+  gpu_.barrier();
+  const std::string gp = "gemm8";
+  for (uint32_t s = 0; s < nseg; ++s) {
+    uint64_t r0 = w.segments[s].begin, r1 = w.segments[s].end;
+    auto run = [&](uint64_t a, uint64_t b, uint64_t dst, uint32_t ld, uint64_t origin) {
+      if (a >= b)
+        return;
+      GemmPush g{addr(w.core), recs + uint64_t(s) * Tn * Rec, addr(w.outputScale), dst, 0, 0,
+                 uint32_t(w.k), uint32_t(b - a), 0, uint32_t(a), Tn, ld, uint32_t(a - origin)};
+      gpu_.dispatch(pipe_[gp], g, uint32_t((b - a + 63) / 64), (Tn + 63) / 64, 1);
+    };
+    if (split == 0) {
+      run(r0, r1, y, ldy, 0);
+    } else {
+      run(r0, std::min<uint64_t>(r1, split), y, ldy, 0);
+      run(std::max<uint64_t>(r0, split), r1, y2, ldy2, split);
+    }
+  }
+}
+
+void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
+  const auto &c = ck_.config();
+  const uint64_t BA = batch_.address;
+  auto R = [&](const char *n) { return BA + boff_[n]; };
+  const uint32_t H = c.hidden, F = c.expertFf, E = c.topK;
+  std::string p = T(i);
+
+  NormPush nm{R("x"), addr(ck_.param_tensor(L(i) + "input_norm")), R("xn"), 0, H, 1, c.eps};
+  gpu_.dispatch(pipe_["rmsnorm"], nm, Tn);
+  gpu_.barrier();
+  if (!c.fullAttention[i]) {
+    uint32_t g = 0;
+    for (uint32_t j = 0; j < i; ++j)
+      g += !c.fullAttention[j];
+    uint64_t st = state_.address + uint64_t(g) * (uint64_t(c.linValueHeads) * 128 * 128 * 4 + 3 * 8192 * 4);
+    uint64_t ring = st + uint64_t(c.linValueHeads) * 128 * 128 * 4;
+    const uint32_t C = 2 * c.linKeyHeads * 128 + c.linValueHeads * 128;
+    batch_linear(p + "gdn.query", R("xn"), Tn, R("big"), C, C, R("z"), c.linValueHeads * 128);
+    Bf16Push ab{addr(p + "gdn.a_projection"), R("xn"), R("ab"), H, 2 * c.linValueHeads};
+    gpu_.dispatch(pipe_["gemv_bf16"], ab, (2 * c.linValueHeads + 3) / 4, Tn);
+    gpu_.barrier();
+    ConvBPush cv{R("big"), addr(p + "gdn.convolution"), ring, R("conv"), C, c.linKeyHeads, 128, Tn, C, c.eps};
+    gpu_.dispatch(pipe_["gdn_conv_b"], cv, C / 128);
+    gpu_.barrier();
+    RecBPush rc{R("conv"), R("ab"), addr(p + "gdn.a_log"), addr(p + "gdn.dt_bias"), st, R("gdn_o"),
+                c.linKeyHeads, c.linValueHeads, Tn, C};
+    gpu_.dispatch(pipe_["gdn_rec_b"], rc, c.linValueHeads);
+    gpu_.barrier();
+    NormPush gn{R("gdn_o"), addr(ck_.param_tensor(L(i) + "gdn/norm")), R("gated"), R("z"), 128, 0, c.eps};
+    gpu_.dispatch(pipe_["rmsnorm"], gn, Tn * c.linValueHeads);
+    gpu_.barrier();
+    batch_linear(p + "gdn.output", R("gated"), Tn, R("tmp"), H);
+    gpu_.barrier();
+  } else {
+    uint32_t a = 0;
+    for (uint32_t j = 0; j < i; ++j)
+      a += c.fullAttention[j];
+    uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2;
+    uint64_t kc = kv_.address + uint64_t(a) * 2 * kvBytes, vc = kc + kvBytes;
+    const uint32_t QW = (2 * c.heads + 2 * c.kvHeads) * 256; // 9216 projection rows
+    batch_linear(p + "attention.query", R("xn"), Tn, R("big"), QW);
+    gpu_.barrier();
+    PrepPush pp{R("big"), addr(ck_.param_tensor(L(i) + "attention/query_norm")),
+                addr(ck_.param_tensor(L(i) + "attention/key_norm")), R("q"), kc, vc,
+                c.heads, c.kvHeads, pos0, opt_.capacity, c.rotaryDim, QW, c.eps, c.ropeTheta};
+    gpu_.dispatch(pipe_["attn_prep"], pp, c.heads + 2 * c.kvHeads, Tn);
+    gpu_.barrier();
+    const uint32_t maxChunks = (opt_.capacity + 255) / 256;
+    for (uint32_t t0 = 0; t0 < Tn; t0 += AttnGroup) {
+      uint32_t nt = std::min(AttnGroup, Tn - t0);
+      uint32_t n0 = pos0 + t0 + 1, chunks = (n0 + nt - 1 + 255) / 256;
+      AttnPush at{R("q") + uint64_t(t0) * c.heads * 256 * 4, kc, vc, R("part"), c.heads, c.kvHeads,
+                  n0, opt_.capacity, maxChunks};
+      gpu_.dispatch(pipe_["attn"], at, c.heads, chunks, nt);
+      gpu_.barrier();
+      MergePush mg{R("part"), R("big") + (uint64_t(t0) * QW + c.heads * 256 + c.kvHeads * 256) * 4,
+                   R("attn_o") + uint64_t(t0) * c.heads * 256 * 4, maxChunks, n0, QW, c.heads};
+      gpu_.dispatch(pipe_["attn_merge"], mg, c.heads, nt);
+      gpu_.barrier();
+    }
+    batch_linear(p + "attention.output", R("attn_o"), Tn, R("tmp"), H);
+    gpu_.barrier();
+  }
+  CombinePush add{R("x"), R("tmp"), 0, Tn * H, 0};
+  gpu_.dispatch(pipe_["combine"], add, (Tn * H + 255) / 256);
+  gpu_.barrier();
+
+  // MoE.
+  NormPush pn{R("x"), addr(ck_.param_tensor(L(i) + "post_attention_norm")), R("xn"), 0, H, 1, c.eps};
+  gpu_.dispatch(pipe_["rmsnorm"], pn, Tn);
+  gpu_.barrier();
+  Bf16Push rt{addr(p + "moe.router"), R("xn"), R("rlog"), H, c.experts + 1};
+  gpu_.dispatch(pipe_["gemv_bf16"], rt, (c.experts + 1 + 3) / 4, Tn);
+  gpu_.barrier();
+  TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E};
+  gpu_.dispatch(pipe_["topk"], tk, Tn);
+  gpu_.barrier();
+  GroupPush gr{R("sel"), R("cnt"), R("off"), R("rtok"), R("rexp"), R("pos"), Tn, E, c.experts};
+  gpu_.dispatch(pipe_["group"], gr, 1);
+  gpu_.barrier();
+
+  const sq::Weight &gw = ck_.weight(p + "moe.experts.0.gate");
+  const sq::Weight &dw = ck_.weight(p + "moe.experts.0.down");
+  QuantPush q1{R("xn"), addr(gw.signs), addr(gw.inputScale), R("rexp"), scale_map(gw), R("rtok"),
+               R("rece"), H, H, 0, 0, Rec};
+  gpu_.dispatch(pipe_["quant"], q1, Tn * E);
+  gpu_.barrier();
+  GemmPush gu{addr(gw.core), R("rece"), addr(gw.outputScale), R("gu"), R("cnt"), R("off"),
+              H, 2 * F, 2 * F, 0, Tn, 2 * F, 0};
+  gpu_.dispatch(pipe_["gemm" + std::to_string(sq::codec_bits(gw.codec))], gu, 2 * F / 64,
+                (Tn + 63) / 64, c.experts);
+  batch_linear(p + "moe.shared.gate", R("xn"), Tn, R("gus"), 2 * F);
+  gpu_.barrier();
+  SwigluPush sw{R("gu"), R("act"), F};
+  gpu_.dispatch(pipe_["swiglu"], sw, (F + 255) / 256, Tn * E);
+  SwigluPush sws{R("gus"), R("acts"), F};
+  gpu_.dispatch(pipe_["swiglu"], sws, (F + 255) / 256, Tn);
+  gpu_.barrier();
+  QuantPush q2{R("act"), addr(dw.signs), addr(dw.inputScale), R("rexp"), scale_map(dw), 0,
+               R("rece"), F, F, 0, 0, Rec};
+  gpu_.dispatch(pipe_["quant"], q2, Tn * E);
+  gpu_.barrier();
+  GemmPush dn{addr(dw.core), R("rece"), addr(dw.outputScale), R("yd"), R("cnt"), R("off"),
+              F, H, H, 0, Tn, H, 0};
+  gpu_.dispatch(pipe_["gemm" + std::to_string(sq::codec_bits(dw.codec))], dn, H / 64,
+                (Tn + 63) / 64, c.experts);
+  batch_linear(p + "moe.shared.down", R("acts"), Tn, R("ys"), H);
+  gpu_.barrier();
+  CombineMoePush cb{R("x"), R("yd"), R("ys"), R("wts"), R("pos"), H, E};
+  gpu_.dispatch(pipe_["combine_moe"], cb, (H + 255) / 256, Tn);
+  gpu_.barrier();
+}
+
+// Consume `ids` from position(); the logits of the last one become current.
+void Model::prefill(const std::vector<uint32_t> &ids) {
+  const auto &c = ck_.config();
+  const uint32_t H = c.hidden;
+  if (pos_ + ids.size() > opt_.capacity)
+    throw sq::Error("context capacity exhausted");
+  if (ids.size() == 1 || std::getenv("ENGINE_SERIAL_PREFILL")) {
+    for (auto id : ids)
+      step(id);
+    return;
+  }
+  for (std::size_t s = 0; s < ids.size(); s += opt_.chunk) {
+    uint32_t Tn = uint32_t(std::min<std::size_t>(opt_.chunk, ids.size() - s));
+    float *x = reinterpret_cast<float *>(static_cast<char *>(io_.map) + ioEmbedOff_);
+    for (uint32_t t = 0; t < Tn; ++t) {
+      uint32_t token = ids[s + t];
+      if (token >= c.vocab)
+        throw sq::Error("token id out of range");
+      const int8_t *row = reinterpret_cast<const int8_t *>(embed_) + uint64_t(token) * H;
+      for (uint32_t k = 0; k < H; ++k)
+        x[uint64_t(t) * H + k] = float(row[k]) * embedScaleOut_[token] * embedScaleIn_[k];
+    }
+    bool last = s + Tn == ids.size();
+    gpu_.begin();
+    gpu_.copy(io_, ioEmbedOff_, batch_, boff_["x"], uint64_t(Tn) * H * 4);
+    gpu_.barrier();
+    // Several submits per chunk: a single multi-second GPU job trips the
+    // amdgpu ring timeout (observed at 256-token chunks beyond ~700 tokens).
+    auto t0 = std::chrono::steady_clock::now();
+    for (uint32_t i = 0; i < c.layers; ++i) {
+      batch_layer(i, Tn, pos_);
+      if ((i + 1) % opt_.layersPerSubmit == 0 && i + 1 < c.layers) {
+        gpu_.submit_wait();
+        gpu_.begin();
+      }
+    }
+    (void)t0;
+    if (last) {
+      // Logits of the final token only, through the decode head.
+      gpu_.copy(batch_, boff_["x"] + uint64_t(Tn - 1) * H * 4, scratch_, off_["x"], H * 4);
+      gpu_.barrier();
+      record_head();
+    }
+    gpu_.host_barrier();
+    gpu_.submit_wait();
+    pos_ += Tn;
+  }
+  lastLogits_.resize(c.vocab);
+  std::memcpy(lastLogits_.data(), static_cast<const char *>(io_.map) + ioLogitsOff_,
+              uint64_t(c.vocab) * 4);
+}
+
+} // namespace eng

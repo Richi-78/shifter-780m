@@ -1,5 +1,6 @@
 #version 460
-// y[r] = sum_k W[r,k] * x[k], W BF16 row-major, x FP32. One row per subgroup.
+// y[t][r] = sum_k W[r,k] * x[t][k], W BF16 row-major, x FP32. One row per
+// subgroup; gl_WorkGroupID.y = token t.
 #include "common.glsl"
 layout(local_size_x = 128) in;
 layout(push_constant, scalar) uniform P { uint64_t w, x, y; uint K, rows; } p;
@@ -7,12 +8,13 @@ void main() {
   uint row = gl_WorkGroupID.x * 4 + gl_SubgroupID;
   if (row >= p.rows) return;
   U32 W = U32(p.w + uint64_t(row) * p.K * 2);
-  F32 X = F32(p.x);
+  uint t = gl_WorkGroupID.y;
+  F32 X = F32(p.x + uint64_t(t) * p.K * 4);
   float s = 0;
   for (uint i = gl_SubgroupInvocationID; i < p.K / 2; i += 32) {
     uint w = W.v[i];
     s += uintBitsToFloat(w << 16) * X.v[2 * i] + uintBitsToFloat(w & 0xFFFF0000u) * X.v[2 * i + 1];
   }
   s = subgroupAdd(s);
-  if (subgroupElect()) F32(p.y).v[row] = s;
+  if (subgroupElect()) F32(p.y + uint64_t(t) * p.rows * 4).v[row] = s;
 }

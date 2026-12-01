@@ -1,18 +1,21 @@
 #version 460
-// Merge split-K partials for head h, apply the sigmoid output gate.
+// Merge split-K partials for head h of token t (gl_WorkGroupID.y), apply
+// the sigmoid output gate.
 #include "common.glsl"
 layout(local_size_x = 256) in;
-layout(push_constant, scalar) uniform P { uint64_t part, gate, out_; uint chunks; } p;
+layout(push_constant, scalar) uniform P { uint64_t part, gate, out_; uint chunks, n0, gateStride, nh; } p;
 void main() {
-  uint h = gl_WorkGroupID.x, d = gl_LocalInvocationID.x;
-  F32 part = F32(p.part + uint64_t(h) * p.chunks * 258 * 4);
+  uint h = gl_WorkGroupID.x, d = gl_LocalInvocationID.x, t = gl_WorkGroupID.y;
+  uint used = (p.n0 + t + 255) / 256;
+  F32 part = F32(p.part + (uint64_t(t) * p.nh + h) * p.chunks * 258 * 4);
   float m = -1e30;
-  for (uint c = 0; c < p.chunks; ++c) m = max(m, part.v[c * 258]);
+  for (uint c = 0; c < used; ++c) m = max(m, part.v[c * 258]);
   float l = 0, o = 0;
-  for (uint c = 0; c < p.chunks; ++c) {
+  for (uint c = 0; c < used; ++c) {
     float f = exp(part.v[c * 258] - m);
     l += part.v[c * 258 + 1] * f;
     o += part.v[c * 258 + 2 + d] * f;
   }
-  F32(p.out_).v[h * 256 + d] = o / l * sigmoid(F32(p.gate).v[h * 256 + d]);
+  F32(p.out_ + uint64_t(t) * p.nh * 256 * 4).v[h * 256 + d] =
+      o / l * sigmoid(F32(p.gate + uint64_t(t) * p.gateStride * 4).v[h * 256 + d]);
 }
