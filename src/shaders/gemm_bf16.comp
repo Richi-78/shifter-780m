@@ -1,0 +1,31 @@
+#version 460
+// Token-batched BF16 projection (router, GDN a/b): y[t][r] = sum_k W[r,k] x[t][k].
+// Workgroup = 16 rows (4 per subgroup), held in registers as BF16 pairs
+// (K = 2048: 32 words per lane per row); tokens [t0, t0 + 64) stream past them.
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform P { uint64_t w, x, y; uint K, rows, T; } p;
+void main() {
+  uint lane = gl_SubgroupInvocationID;
+  uint r0 = gl_WorkGroupID.x * 16 + gl_SubgroupID * 4;
+  uint t0 = gl_WorkGroupID.y * 64, t1 = min(p.T, t0 + 64);
+  uint w[4][32]; // BF16 pairs
+  for (uint r = 0; r < 4; ++r) {
+    uint row = min(r0 + r, p.rows - 1);
+    U32 W = U32(p.w + uint64_t(row) * p.K * 2);
+    for (uint i = 0; i < 32; ++i) w[r][i] = W.v[i * 32 + lane];
+  }
+  for (uint t = t0; t < t1; ++t) {
+    F32 X = F32(p.x + uint64_t(t) * p.K * 4);
+    float s[4] = float[4](0, 0, 0, 0);
+    for (uint i = 0; i < 32; ++i) {
+      vec2 x = vec2(X.v[2 * (i * 32 + lane)], X.v[2 * (i * 32 + lane) + 1]);
+      for (uint r = 0; r < 4; ++r)
+        s[r] += uintBitsToFloat(w[r][i] << 16) * x.x + uintBitsToFloat(w[r][i] & 0xFFFF0000u) * x.y;
+    }
+    for (uint r = 0; r < 4; ++r) {
+      float v = subgroupAdd(s[r]);
+      if (lane == r && r0 + r < p.rows) F32(p.y + (uint64_t(t) * p.rows + r0 + r) * 4).v[0] = v;
+    }
+  }
+}

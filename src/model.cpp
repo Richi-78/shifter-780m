@@ -60,12 +60,15 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   pipe_["swiglu"] = mk("swiglu", sizeof(SwigluPush));
   pipe_["combine"] = mk("combine", sizeof(CombinePush));
   for (uint32_t codec : {4u, 5u, 6u, 8u})
-    pipe_["gemm" + std::to_string(codec)] = mk("gemm", sizeof(GemmPush), {codec});
+    for (uint32_t rps : {16u, 32u})
+      pipe_["gemm" + std::to_string(codec) + "_" + std::to_string(rps)] =
+          mk("gemm", sizeof(GemmPush), {codec, rps});
   pipe_["group"] = mk("group", sizeof(GroupPush));
   pipe_["combine_moe"] = mk("combine_moe", sizeof(CombineMoePush));
   pipe_["gdn_conv_b"] = mk("gdn_conv_b", sizeof(ConvBPush));
   pipe_["gdn_rec_b"] = mk("gdn_rec_b", sizeof(RecBPush));
   pipe_["attn_fa"] = mk("attn_fa", 64);
+  pipe_["gemm_bf16"] = mk("gemm_bf16", 40);
 
   if (c.linKeyDim != 128 || c.linValueDim != 128 || c.headDim != 256 || c.experts != 256 ||
       c.hidden % 512 || c.topK + 1 > A8Slots)

@@ -27,6 +27,7 @@ struct GroupPush { uint64_t sel, cnt, off, tok, exp, pos; uint32_t T, K, E; };
 struct CombineMoePush { uint64_t x, yd, ys, wts, pos; uint32_t n, K; };
 struct ConvBPush { uint64_t x, w, ring, y; uint32_t C, qkHeads, dk, T, xStride; float eps; };
 struct FaPush { uint64_t qh, kcache, vcache, gate, out; uint32_t nh, nkv, pos0, capacity, T, gateStride; };
+struct Bf16BPush { uint64_t w, x, y; uint32_t K, rows, T; };
 struct RecBPush { uint64_t qkv, ab, alog, dtb, state, out; uint32_t qkHeads, vHeads, T, C; };
 constexpr uint32_t Rec = 4608;      // A8 record stride
 constexpr uint32_t AttnGroup = 32;  // tokens per batched attention dispatch
@@ -104,7 +105,9 @@ void Model::batch_linear(const std::string &name, uint64_t in, uint32_t Tn, uint
     gpu_.dispatch(pipe_["quant"], q, Tn);
   }
   gpu_.barrier();
-  const std::string gp = "gemm8";
+  // 64-row tiles for narrow projections (enough workgroups), 128 otherwise.
+  const uint32_t rps = w.n <= 4096 ? 16 : 32;
+  const std::string gp = "gemm8_" + std::to_string(rps);
   for (uint32_t s = 0; s < nseg; ++s) {
     uint64_t r0 = w.segments[s].begin, r1 = w.segments[s].end;
     auto run = [&](uint64_t a, uint64_t b, uint64_t dst, uint32_t ld, uint64_t origin) {
@@ -112,7 +115,7 @@ void Model::batch_linear(const std::string &name, uint64_t in, uint32_t Tn, uint
         return;
       GemmPush g{addr(w.core), recs + uint64_t(s) * Tn * Rec, addr(w.outputScale), dst, 0, 0,
                  uint32_t(w.k), uint32_t(b - a), 0, uint32_t(a), Tn, ld, uint32_t(a - origin)};
-      gpu_.dispatch(pipe_[gp], g, uint32_t((b - a + 63) / 64), (Tn + 63) / 64, 1);
+      gpu_.dispatch(pipe_[gp], g, uint32_t((b - a + 4 * rps - 1) / (4 * rps)), (Tn + 63) / 64, 1);
     };
     if (split == 0) {
       run(r0, r1, y, ldy, 0);
@@ -142,8 +145,8 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
     uint64_t ring = st + uint64_t(c.linValueHeads) * 128 * 128 * 4;
     const uint32_t C = 2 * c.linKeyHeads * 128 + c.linValueHeads * 128;
     batch_linear(p + "gdn.query", R("xn"), Tn, R("big"), C, C, R("z"), c.linValueHeads * 128);
-    Bf16Push ab{addr(p + "gdn.a_projection"), R("xn"), R("ab"), H, 2 * c.linValueHeads};
-    gpu_.dispatch(pipe_["gemv_bf16"], ab, (2 * c.linValueHeads + 3) / 4, Tn);
+    Bf16BPush ab{addr(p + "gdn.a_projection"), R("xn"), R("ab"), H, 2 * c.linValueHeads, Tn};
+    gpu_.dispatch(pipe_["gemm_bf16"], ab, (2 * c.linValueHeads + 15) / 16, (Tn + 63) / 64);
     gpu_.barrier();
     stamp("gdn.in");
     ConvBPush cv{R("big"), addr(p + "gdn.convolution"), ring, R("conv"), C, c.linKeyHeads, 128, Tn, C, c.eps};
@@ -209,9 +212,10 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
   NormPush pn{R("x"), addr(ck_.param_tensor(L(i) + "post_attention_norm")), R("xn"), 0, H, 1, c.eps};
   gpu_.dispatch(pipe_["rmsnorm"], pn, Tn);
   gpu_.barrier();
-  Bf16Push rt{addr(p + "moe.router"), R("xn"), R("rlog"), H, c.experts + 1};
-  gpu_.dispatch(pipe_["gemv_bf16"], rt, (c.experts + 1 + 3) / 4, Tn);
+  Bf16BPush rt{addr(p + "moe.router"), R("xn"), R("rlog"), H, c.experts + 1, Tn};
+  gpu_.dispatch(pipe_["gemm_bf16"], rt, (c.experts + 1 + 15) / 16, (Tn + 63) / 64);
   gpu_.barrier();
+  stamp("router.gemm");
   TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E};
   gpu_.dispatch(pipe_["topk"], tk, Tn);
   gpu_.barrier();
@@ -229,7 +233,7 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
   stamp("moe.quant1");
   GemmPush gu{addr(gw.core), R("rece"), addr(gw.outputScale), R("gu"), R("cnt"), R("off"),
               H, 2 * F, 2 * F, 0, Tn, 2 * F, 0};
-  gpu_.dispatch(pipe_["gemm" + std::to_string(sq::codec_bits(gw.codec))], gu, 2 * F / 64,
+  gpu_.dispatch(pipe_["gemm" + std::to_string(sq::codec_bits(gw.codec)) + "_32"], gu, (2 * F + 127) / 128,
                 (Tn + 63) / 64, c.experts);
   batch_linear(p + "moe.shared.gate", R("xn"), Tn, R("gus"), 2 * F);
   gpu_.barrier();
@@ -246,7 +250,7 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
   stamp("moe.quant2");
   GemmPush dn{addr(dw.core), R("rece"), addr(dw.outputScale), R("yd"), R("cnt"), R("off"),
               F, H, H, 0, Tn, H, 0};
-  gpu_.dispatch(pipe_["gemm" + std::to_string(sq::codec_bits(dw.codec))], dn, H / 64,
+  gpu_.dispatch(pipe_["gemm" + std::to_string(sq::codec_bits(dw.codec)) + "_32"], dn, (H + 127) / 128,
                 (Tn + 63) / 64, c.experts);
   batch_linear(p + "moe.shared.down", R("acts"), Tn, R("ys"), H);
   gpu_.barrier();
