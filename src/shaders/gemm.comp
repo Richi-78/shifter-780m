@@ -25,8 +25,8 @@ layout(push_constant, scalar) uniform P {
 
 const uint BB = CODEC == 8 ? 32 : 4 * CODEC + 1; // bytes per 32 weights
 
-shared int8_t Ws[64 * 32];
-shared int8_t As[64 * 32];
+shared uint Ws[64 * 8]; // [row][32 INT8 as 8 words]
+shared uint As[64 * 8]; // [token][32 INT8 as 8 words]
 shared int Cs[64 * 64];
 shared float tokScale[64];
 shared uint tokRec[64];
@@ -69,6 +69,17 @@ int weight_at(uint64_t row, uint c) {
   load_block(row * (p.K / 32) * BB + (c / 32) * BB, a);
   uint e = c % 32, s = (a[CODEC] >> (2 * (e / 8))) & 3u;
   return (2 * code_at(a, e) + int(s & 1u)) << (s >> 1);
+}
+
+uint sq4_expand(uint two) {
+  uint x = (two & 0xFFu) | ((two & 0xFF00u) << 8);
+  uint q = (x | (x << 4)) & 0x0F0F0F0Fu;
+  return q | ((q & 0x08080808u) * 30u);
+}
+// Packed per-byte (2q + a) << s for four operands sharing a group state.
+uint sq_apply(uint q, uint st) {
+  uint v = ((q << 1) & 0xFEFEFEFEu) | ((st & 1u) * 0x01010101u);
+  return (st >> 1) != 0 ? (v << 1) & 0xFEFEFEFEu : v;
 }
 
 void main() {
@@ -170,34 +181,44 @@ void main() {
     }
   } else
   for (uint k0 = 0; k0 < p.K; k0 += 32) {
-    // Weights: 16 INT8 values per thread into Ws[row][32].
-    if (CODEC == 8) {
-      uvec4 v = rowOk ? V4(p.w + wrow * p.K + k0 + lh * 16).v[0] : uvec4(0);
-      for (uint j = 0; j < 16; ++j)
-        Ws[lr * 32 + lh * 16 + j] = int8_t(int(v[j >> 2] << (24 - 8 * (j & 3))) >> 24);
-    } else {
+    // Weights: 16 INT8 operands (4 words) per thread into Ws[row].
+    {
       uint a[7];
       if (rowOk) load_block(wrow * (p.K / 32) * BB + (k0 / 32) * BB, a);
       uint states = rowOk ? (a[CODEC] & 0xFFu) : 0u;
-      for (uint j = 0; j < 16; ++j) {
-        uint e = lh * 16 + j, s = (states >> (2 * (e / 8))) & 3u;
-        int v = rowOk ? (2 * code_at(a, e) + int(s & 1u)) << (s >> 1) : 0;
-        Ws[lr * 32 + e] = int8_t(v);
+      for (uint gg = 0; gg < 2; ++gg) {
+        uint g = lh * 2 + gg, st = (states >> (2 * g)) & 3u;
+        uint w0 = 0, w1 = 0;
+        if (rowOk) {
+          if (CODEC == 4) {
+            w0 = sq_apply(sq4_expand(a[g]), st);
+            w1 = sq_apply(sq4_expand(a[g] >> 16), st);
+          } else {
+            for (uint e = 0; e < 4; ++e) {
+              w0 |= (uint((2 * code_at(a, g * 8 + e) + int(st & 1u)) << (st >> 1)) & 0xFFu) << (8 * e);
+              w1 |= (uint((2 * code_at(a, g * 8 + 4 + e) + int(st & 1u)) << (st >> 1)) & 0xFFu) << (8 * e);
+            }
+          }
+        }
+        Ws[lr * 8 + g * 2] = w0;
+        Ws[lr * 8 + g * 2 + 1] = w1;
       }
     }
-    // Activations: 16 codes per thread into As[token][32].
+    // Activations: 16 codes (one uvec4) per thread into As[token].
     {
       uvec4 v = tokOk ? V4(arec + k0 + lh * 16).v[0] : uvec4(0);
-      for (uint j = 0; j < 16; ++j)
-        As[lr * 32 + lh * 16 + j] = int8_t(int(v[j >> 2] << (24 - 8 * (j & 3))) >> 24);
+      As[lr * 8 + lh * 4 + 0] = v.x;
+      As[lr * 8 + lh * 4 + 1] = v.y;
+      As[lr * 8 + lh * 4 + 2] = v.z;
+      As[lr * 8 + lh * 4 + 3] = v.w;
     }
     barrier();
     for (uint kk = 0; kk < 32; kk += 16) {
       coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
-      coopMatLoad(b, Ws, sg * 16 * 32 + kk, 32, gl_CooperativeMatrixLayoutColumnMajor);
+      coopMatLoad(b, Ws, sg * 16 * 8 + kk / 4, 8, gl_CooperativeMatrixLayoutColumnMajor);
       for (uint i = 0; i < 4; ++i) {
         coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
-        coopMatLoad(a, As, i * 16 * 32 + kk, 32, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(a, As, i * 16 * 8 + kk / 4, 8, gl_CooperativeMatrixLayoutRowMajor);
         acc[i] = coopMatMulAdd(a, b, acc[i]);
       }
     }
