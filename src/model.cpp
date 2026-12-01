@@ -13,6 +13,7 @@ namespace {
 struct QuantPush { uint64_t x, signs, scaleIn, sel, scaleMap, tok, out; uint32_t K, xStride, rowBase, rowStride, outStride; };
 struct GemvI8Push { uint64_t w, a8, scaleOut, out; uint32_t K, rows, a8Stride, outStride; };
 struct GemvSqPush { uint64_t w, a8, scaleOut, out, sel; uint32_t K, rowsPerExpert, a8Stride, outStride; };
+struct GemvShi4Push { uint64_t w, corr, a8, scaleOut, out, sel; uint32_t K, rowsPerExpert, a8Stride, outStride; };
 struct NormPush { uint64_t x, w, y, gate; uint32_t n, offset; float eps; };
 struct Bf16Push { uint64_t w, x, y; uint32_t K, rows; };
 struct ConvPush { uint64_t x, w, ring, y; uint32_t C, qkHeads, dk; float eps; };
@@ -23,7 +24,7 @@ struct MergePush { uint64_t part, gate, out; uint32_t chunks, n0, gateStride, nh
 struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K; };
 struct SwigluPush { uint64_t gu, act; uint32_t F; };
 struct CombinePush { uint64_t x, y, wts; uint32_t n, K; };
-struct GemmPush { uint64_t w, a8, scaleOut, y, cnt, off; uint32_t K, rows, rowsPerExpert, rowBase, T, ldy, yCol; };
+struct GemmPush { uint64_t w, a8, scaleOut, y, cnt, off, corr; uint32_t K, rows, rowsPerExpert, rowBase, T, ldy, yCol; };
 struct GroupPush { uint64_t sel, cnt, off, tok, exp, pos; uint32_t T, K, E; };
 struct CombineMoePush { uint64_t x, yd, ys, wts, pos; uint32_t n, K; };
 struct ConvBPush { uint64_t x, w, ring, y; uint32_t C, qkHeads, dk, T, xStride; float eps; };
@@ -49,6 +50,8 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
     for (uint32_t lanes : {16u, 32u})
       pipe_["sq" + std::to_string(bits) + "_" + std::to_string(lanes)] =
           mk("gemv_sq", sizeof(GemvSqPush), {bits, lanes});
+  for (uint32_t lanes : {16u, 32u})
+    pipe_["shi4_" + std::to_string(lanes)] = mk("gemv_shi4", sizeof(GemvShi4Push), {lanes});
   pipe_["rmsnorm"] = mk("rmsnorm", sizeof(NormPush));
   pipe_["gemv_bf16"] = mk("gemv_bf16", sizeof(Bf16Push));
   pipe_["gdn_conv"] = mk("gdn_conv", sizeof(ConvPush));
@@ -60,7 +63,7 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   pipe_["topk"] = mk("topk", sizeof(TopkPush));
   pipe_["swiglu"] = mk("swiglu", sizeof(SwigluPush));
   pipe_["combine"] = mk("combine", sizeof(CombinePush));
-  for (uint32_t codec : {4u, 5u, 6u, 8u})
+  for (uint32_t codec : {4u, 5u, 6u, 8u, 14u})
     for (uint32_t rps : {16u, 32u})
       pipe_["gemm" + std::to_string(codec) + "_" + std::to_string(rps)] =
           mk("gemm", sizeof(GemmPush), {codec, rps});
@@ -70,6 +73,7 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   pipe_["gdn_rec_b"] = mk("gdn_rec_b", sizeof(RecBPush));
   pipe_["attn_fa"] = mk("attn_fa", 64);
   pipe_["gemm_bf16"] = mk("gemm_bf16", 40);
+  pipe_["logprob"] = mk("logprob", 32);
 
   if (c.linKeyDim != 128 || c.linValueDim != 128 || c.headDim != 256 || c.experts != 256 ||
       c.hidden % 512 || c.topK + 1 > A8Slots)
@@ -103,6 +107,7 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   region("gu", (c.topK + 1) * 2 * F * 4);
   region("act", (c.topK + 1) * F * 4);
   region("yd", (c.topK + 1) * H * 4);
+  region("lp", 32 * 4);
   scratch_ = gpu_.alloc(at, "scratch");
 
   // Recurrent and attention state.
@@ -154,7 +159,7 @@ void Model::upload_weights() {
   };
   for (const char *top : {"text.final_norm", "text.output_head"}) {
     auto &w = m.weight(top);
-    add(w.core), add(w.inputScale), add(w.outputScale), add(w.signs);
+    add(w.core), add(w.inputScale), add(w.outputScale), add(w.signs), add(w.corrections);
   }
   for (uint32_t i = 0; i < m.config().layers; ++i) {
     std::string p = T(i);
@@ -171,7 +176,7 @@ void Model::upload_weights() {
         ws.push_back(p + s);
     for (auto &n : ws) {
       auto &w = m.weight(n);
-      add(w.core), add(w.inputScale), add(w.outputScale), add(w.signs);
+      add(w.core), add(w.inputScale), add(w.outputScale), add(w.signs), add(w.corrections);
     }
   }
   for (uint32_t i = 0; i < m.config().layers; ++i)
@@ -273,29 +278,57 @@ void Model::record_norm(uint64_t x, const std::string &param, uint64_t y, uint32
 
 // A whole INT8 weight applied to `in` (FP32), all rows, into `out`.
 // One A8 record per input-scale segment (slots slotBase...).
+// A whole dense weight (INT8 or SHI4, rotated or not) applied to `in` (FP32),
+// all rows, into `out`: one A8 record per input-scale segment (slots
+// slotBase...), then one GEMV per segment.
 void Model::record_linear(const std::string &name, uint64_t in, uint64_t out, uint32_t slotBase) {
   const sq::Weight &w = ck_.weight(name);
-  if (w.codec != sq::Codec::I8 || w.rotated)
-    throw sq::Error("record_linear expects unrotated INT8: " + name);
-  uint32_t nseg = uint32_t(w.segments.size());
+  if (w.codec != sq::Codec::I8 && w.codec != sq::Codec::SHI4P)
+    throw sq::Error("record_linear: unsupported codec on " + name);
+  const uint32_t nseg = uint32_t(w.segments.size());
+  if (slotBase + nseg > A8Slots)
+    throw sq::Error("too many input-scale segments in " + name);
+  const uint64_t signs = w.rotated ? addr(w.signs) : 0;
   for (uint32_t s = 0; s < nseg; ++s)
-    if (w.segments[s].scaleIndex != s)
-      throw sq::Error("unexpected segment order in " + name);
-  record_quant(in, 0, addr(w.inputScale), 0, uint32_t(w.k), 0, 0, slotBase, nseg);
+    record_quant(in, signs, addr(w.inputScale), 0, uint32_t(w.k), 0, w.segments[s].scaleIndex,
+                 slotBase + s, 1);
   gpu_.barrier();
   for (uint32_t s = 0; s < nseg; ++s) {
     const auto &seg = w.segments[s];
     uint32_t rows = uint32_t(seg.end - seg.begin);
-    GemvI8Push p{addr(w.core) + seg.begin * w.k,
-                 scratch_.address + off_["a8"] + uint64_t(slotBase + s) * A8Stride,
-                 addr(w.outputScale) + seg.begin * 2, out + seg.begin * 4,
-                 uint32_t(w.k), rows, 0, 0};
-    gpu_.dispatch(pipe_["gemv_i8"], p, (rows + 3) / 4);
+    uint64_t a8 = scratch_.address + off_["a8"] + uint64_t(slotBase + s) * A8Stride;
+    if (w.codec == sq::Codec::I8) {
+      GemvI8Push p{addr(w.core) + seg.begin * w.k, a8, addr(w.outputScale) + seg.begin * 2,
+                   out + seg.begin * 4, uint32_t(w.k), rows, 0, 0};
+      gpu_.dispatch(pipe_["gemv_i8"], p, (rows + 3) / 4);
+    } else {
+      GemvShi4Push p{addr(w.core) + seg.begin * (w.k / 2), addr(w.corrections) + seg.begin * (w.k / 16),
+                     a8, addr(w.outputScale) + seg.begin * 2, out + seg.begin * 4, 0,
+                     uint32_t(w.k), rows, 0, 0};
+      uint32_t lanes = w.k == 512 ? 16 : 32;
+      gpu_.dispatch(pipe_["shi4_" + std::to_string(lanes)], p, rows / (4 * 32 / lanes), 1);
+    }
   }
 }
 
-// SQ pipeline for a weight: bits from its codec, 16 lanes per row when a row
-// has fewer than 32 blocks (K = 512).
+// Routed-expert projection for the E selected experts (slot y = expert sel[y]):
+// A8 records at a8 + y*A8Stride, output rows at out + y*outStride floats.
+void Model::record_expert_gemv(const sq::Weight &w, uint64_t a8, uint64_t out, uint32_t outStride,
+                               uint32_t E) {
+  const uint32_t rows = uint32_t(w.n / ck_.config().experts);
+  const uint32_t lanes = w.k == 512 ? 16 : 32;
+  const uint64_t sel = scratch_.address + off_["sel"];
+  if (w.codec == sq::Codec::SHI4P) {
+    GemvShi4Push p{addr(w.core), addr(w.corrections), a8, addr(w.outputScale), out, sel,
+                   uint32_t(w.k), rows, A8Stride, outStride};
+    gpu_.dispatch(pipe_["shi4_" + std::to_string(lanes)], p, rows / (4 * 32 / lanes), E);
+  } else {
+    GemvSqPush p{addr(w.core), a8, addr(w.outputScale), out, sel, uint32_t(w.k), rows, A8Stride,
+                 outStride};
+    gpu_.dispatch(sq_pipe(w), p, rows / (4 * 32 / lanes), E);
+  }
+}
+
 const vk::Pipeline &Model::sq_pipe(const sq::Weight &w) {
   int bits = sq::codec_bits(w.codec);
   if (bits < 4 || bits > 6 || (w.k != 512 && w.k % 1024))
@@ -392,9 +425,7 @@ void Model::record_layer(uint32_t i) {
                scale_map(gw));
   gpu_.barrier();
   stamp("moe.quant1");
-  GemvSqPush gu{addr(gw.core), S + off_["a8"], addr(gw.outputScale), R("gu"), R("sel"),
-                H, 2 * F, A8Stride, 2 * F};
-  gpu_.dispatch(sq_pipe(gw), gu, 2 * F / 4, E);
+  record_expert_gemv(gw, S + off_["a8"], R("gu"), 2 * F, E);
   // Shared expert: generic segment handling (layouts differ between layers).
   record_linear(sg.name, R("xn"), R("gu") + uint64_t(E) * 2 * F * 4, E);
   gpu_.barrier();
@@ -406,9 +437,7 @@ void Model::record_layer(uint32_t i) {
                scale_map(dw));
   gpu_.barrier();
   stamp("moe.quant2");
-  GemvSqPush dn{addr(dw.core), S + off_["a8"], addr(dw.outputScale), R("yd"), R("sel"),
-                F, H, A8Stride, H};
-  gpu_.dispatch(sq_pipe(dw), dn, H / 8, E);
+  record_expert_gemv(dw, S + off_["a8"], R("yd"), H, E);
   record_linear(sd.name, R("act") + uint64_t(E) * F * 4, R("yd") + uint64_t(E) * H * 4, E);
   gpu_.barrier();
   stamp("moe.down");

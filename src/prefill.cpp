@@ -7,14 +7,16 @@
 #include "model.hpp"
 
 #include <cstdlib>
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 
 namespace eng {
 
 namespace {
 struct QuantPush { uint64_t x, signs, scaleIn, sel, scaleMap, tok, out; uint32_t K, xStride, rowBase, rowStride, outStride; };
-struct GemmPush { uint64_t w, a8, scaleOut, y, cnt, off; uint32_t K, rows, rowsPerExpert, rowBase, T, ldy, yCol; };
+struct GemmPush { uint64_t w, a8, scaleOut, y, cnt, off, corr; uint32_t K, rows, rowsPerExpert, rowBase, T, ldy, yCol; };
 struct NormPush { uint64_t x, w, y, gate; uint32_t n, offset; float eps; };
 struct Bf16Push { uint64_t w, x, y; uint32_t K, rows; };
 struct PrepPush { uint64_t x, qnorm, knorm, q, kcache, vcache, qh; uint32_t nh, nkv, pos0, capacity, rot, xStride; float eps, theta; };
@@ -28,6 +30,7 @@ struct CombineMoePush { uint64_t x, yd, ys, wts, pos; uint32_t n, K; };
 struct ConvBPush { uint64_t x, w, ring, y; uint32_t C, qkHeads, dk, T, xStride; float eps; };
 struct FaPush { uint64_t qh, kcache, vcache, gate, out; uint32_t nh, nkv, pos0, capacity, T, gateStride; };
 struct Bf16BPush { uint64_t w, x, y; uint32_t K, rows, T; };
+struct LogprobPush { uint64_t logits, out; uint32_t n, target, slot; };
 struct RecBPush { uint64_t qkv, ab, alog, dtb, state, out; uint32_t qkHeads, vHeads, T, C; };
 constexpr uint32_t Rec = 4608;      // A8 record stride
 constexpr uint32_t AttnGroup = 32;  // tokens per batched attention dispatch
@@ -92,28 +95,31 @@ void Model::collect_timing() {
 void Model::batch_linear(const std::string &name, uint64_t in, uint32_t Tn, uint64_t y,
                          uint32_t ldy, uint32_t split, uint64_t y2, uint32_t ldy2) {
   const sq::Weight &w = ck_.weight(name);
-  if (w.codec != sq::Codec::I8 || w.rotated)
-    throw sq::Error("batch_linear expects unrotated INT8: " + name);
+  if (w.codec != sq::Codec::I8 && w.codec != sq::Codec::SHI4P)
+    throw sq::Error("batch_linear: unsupported codec on " + name);
+  const bool shi4 = w.codec == sq::Codec::SHI4P;
+  const uint64_t signs = w.rotated ? addr(w.signs) : 0;
+  const uint64_t corr = shi4 ? addr(w.corrections) : 0;
   const uint64_t BA = batch_.address;
   const uint64_t recs = BA + boff_["recd"];
   uint32_t nseg = uint32_t(w.segments.size());
   if (nseg > 4)
     throw sq::Error("too many input-scale segments in " + name);
   for (uint32_t s = 0; s < nseg; ++s) {
-    QuantPush q{in, 0, addr(w.inputScale), 0, 0, 0, recs + uint64_t(s) * Tn * Rec,
+    QuantPush q{in, signs, addr(w.inputScale), 0, 0, 0, recs + uint64_t(s) * Tn * Rec,
                 uint32_t(w.k), uint32_t(w.k), w.segments[s].scaleIndex, 0, Rec};
     gpu_.dispatch(pipe_["quant"], q, Tn);
   }
   gpu_.barrier();
   // 64-row tiles for narrow projections (enough workgroups), 128 otherwise.
   const uint32_t rps = w.n <= 4096 ? 16 : 32;
-  const std::string gp = "gemm8_" + std::to_string(rps);
+  const std::string gp = std::string(shi4 ? "gemm14_" : "gemm8_") + std::to_string(rps);
   for (uint32_t s = 0; s < nseg; ++s) {
     uint64_t r0 = w.segments[s].begin, r1 = w.segments[s].end;
     auto run = [&](uint64_t a, uint64_t b, uint64_t dst, uint32_t ld, uint64_t origin) {
       if (a >= b)
         return;
-      GemmPush g{addr(w.core), recs + uint64_t(s) * Tn * Rec, addr(w.outputScale), dst, 0, 0,
+      GemmPush g{addr(w.core), recs + uint64_t(s) * Tn * Rec, addr(w.outputScale), dst, 0, 0, corr,
                  uint32_t(w.k), uint32_t(b - a), 0, uint32_t(a), Tn, ld, uint32_t(a - origin)};
       gpu_.dispatch(pipe_[gp], g, uint32_t((b - a + 4 * rps - 1) / (4 * rps)), (Tn + 63) / 64, 1);
     };
@@ -231,9 +237,13 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
   gpu_.dispatch(pipe_["quant"], q1, Tn * E);
   gpu_.barrier();
   stamp("moe.quant1");
-  GemmPush gu{addr(gw.core), R("rece"), addr(gw.outputScale), R("gu"), R("cnt"), R("off"),
+  auto gemmName = [](const sq::Weight &w) {
+    return "gemm" + std::to_string(w.codec == sq::Codec::SHI4P ? 14 : sq::codec_bits(w.codec)) + "_32";
+  };
+  auto corrOf = [&](const sq::Weight &w) { return w.codec == sq::Codec::SHI4P ? addr(w.corrections) : 0; };
+  GemmPush gu{addr(gw.core), R("rece"), addr(gw.outputScale), R("gu"), R("cnt"), R("off"), corrOf(gw),
               H, 2 * F, 2 * F, 0, Tn, 2 * F, 0};
-  gpu_.dispatch(pipe_["gemm" + std::to_string(sq::codec_bits(gw.codec)) + "_32"], gu, (2 * F + 127) / 128,
+  gpu_.dispatch(pipe_[gemmName(gw)], gu, (2 * F + 127) / 128,
                 (Tn + 63) / 64, c.experts);
   batch_linear(p + "moe.shared.gate", R("xn"), Tn, R("gus"), 2 * F);
   gpu_.barrier();
@@ -248,9 +258,9 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
   gpu_.dispatch(pipe_["quant"], q2, Tn * E);
   gpu_.barrier();
   stamp("moe.quant2");
-  GemmPush dn{addr(dw.core), R("rece"), addr(dw.outputScale), R("yd"), R("cnt"), R("off"),
+  GemmPush dn{addr(dw.core), R("rece"), addr(dw.outputScale), R("yd"), R("cnt"), R("off"), corrOf(dw),
               F, H, H, 0, Tn, H, 0};
-  gpu_.dispatch(pipe_["gemm" + std::to_string(sq::codec_bits(dw.codec)) + "_32"], dn, (H + 127) / 128,
+  gpu_.dispatch(pipe_[gemmName(dw)], dn, (H + 127) / 128,
                 (Tn + 63) / 64, c.experts);
   batch_linear(p + "moe.shared.down", R("acts"), Tn, R("ys"), H);
   gpu_.barrier();
@@ -260,6 +270,20 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
   gpu_.barrier();
 }
 
+std::vector<float> Model::prefill_logprobs(const std::vector<uint32_t> &ids,
+                                          const std::vector<uint32_t> &targets) {
+  lpTargets_ = &targets;
+  lpOut_.clear();
+  try {
+    prefill(ids);
+  } catch (...) {
+    lpTargets_ = nullptr;
+    throw;
+  }
+  lpTargets_ = nullptr;
+  return std::move(lpOut_);
+}
+
 // Consume `ids` from position(); the logits of the last one become current.
 void Model::prefill(const std::vector<uint32_t> &ids) {
   const auto &c = ck_.config();
@@ -267,8 +291,14 @@ void Model::prefill(const std::vector<uint32_t> &ids) {
   if (pos_ + ids.size() > opt_.capacity)
     throw sq::Error("context capacity exhausted");
   if (ids.size() == 1 || std::getenv("ENGINE_SERIAL_PREFILL")) {
-    for (auto id : ids)
-      step(id);
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+      auto logits = step(ids[i]);
+      if (lpTargets_) {
+        double m = *std::max_element(logits.begin(), logits.end()), z = 0;
+        for (float v : logits) z += std::exp(double(v) - m);
+        lpOut_.push_back(float(logits[(*lpTargets_)[i]] - m - std::log(z)));
+      }
+    }
     return;
   }
   timing_.clear();
@@ -302,6 +332,32 @@ void Model::prefill(const std::vector<uint32_t> &ids) {
       }
     }
     (void)t0;
+    if (lpTargets_) {
+      // Per-token next-token log-probabilities (evaluation): the head for every
+      // token of the chunk, in several submits (the head is ~5 ms per token).
+      gpu_.host_barrier();
+      gpu_.submit_wait();
+      collect_timing();
+      for (uint32_t t = 0; t < Tn; ++t) {
+        if (t % 32 == 0) gpu_.begin();
+        gpu_.copy(batch_, boff_["x"] + uint64_t(t) * H * 4, scratch_, off_["x"], H * 4);
+        gpu_.barrier();
+        record_head();
+        gpu_.barrier();
+        LogprobPush lp{io_.address + ioLogitsOff_, scratch_.address + off_["lp"], c.vocab,
+                       (*lpTargets_)[s + t], t % 32};
+        gpu_.dispatch(pipe_["logprob"], lp, 1);
+        gpu_.barrier();
+        if (t % 32 == 31 || t + 1 == Tn) {
+          gpu_.host_barrier();
+          gpu_.submit_wait();
+          float v[32];
+          gpu_.download(scratch_, off_["lp"], v, 32 * 4);
+          for (uint32_t i = 0; i <= t % 32; ++i) lpOut_.push_back(v[i]);
+        }
+      }
+      gpu_.begin();
+    }
     if (last) {
       // Logits of the final token only, through the decode head.
       gpu_.copy(batch_, boff_["x"] + uint64_t(Tn - 1) * H * 4, scratch_, off_["x"], H * 4);

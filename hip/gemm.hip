@@ -29,8 +29,14 @@ struct A4Args {
   const u8 *au;   // [T][K/16]  activation group corrections
   const u8 *az;   // [T][K/16]  4-bit group sums of the fitted activations
   const float *s, *gs;          // [T]
-  float *y;       // [T][ldy]
+  float *y;       // [T or records][ldy]
   u32 N, K, T, ldy;
+  // Engine addressing: weight rows rowBase + n (dense) written at column
+  // yCol + n; expert mode (cnt != 0): workgroup z = expert, its activation
+  // rows are records off[e] .. off[e]+cnt[e]-1 (also the output rows) and its
+  // weight rows e*N + n.
+  const u32 *cnt, *off;
+  u32 rowBase, yCol;
 };
 
 struct A8Args {
@@ -61,15 +67,24 @@ void gemm_a4_3p(A4Args p) {
   const u32 n0 = bid_x() * 128, t0 = bid_y() * 64;
   const u32 wn = (wave & 3) * 32, wt = (wave >> 2) * 32;
   const u32 r16 = lane & 15;
+  u32 count = p.T, base = 0;
+  u64 wrow0 = p.rowBase;
+  if (p.cnt) {
+    count = p.cnt[bid_z()];
+    base = p.off[bid_z()];
+    wrow0 = u64(bid_z()) * p.N;
+  }
+  if (t0 >= count) return;
+  // Clamped activation row for local token t (records are contiguous).
+  auto arow = [&](u32 t) { return base + (t0 + t < count ? t0 + t : count - 1); };
 
   v8i d1[2][2] = {}, d2[2][2] = {}, d3[2][2] = {};
   // Loader roles: weights 128 rows x 64 B = 2 x 16 B per thread (rows tid/4
   // and tid/4 + 64); activations 64 tokens x 64 B = 1 x 16 B per thread.
   const u32 lr = tid >> 2, lq = tid & 3;
-  const u8 *w0 = p.wq + u64(n0 + lr) * (p.K / 2) + lq * 16;
+  const u8 *w0 = p.wq + (wrow0 + n0 + lr) * (p.K / 2) + lq * 16;
   const u8 *w1 = w0 + u64(64) * (p.K / 2);
-  const u32 tok = t0 + lr < p.T ? t0 + lr : p.T - 1;
-  const u8 *as = p.aa + u64(tok) * (p.K / 2) + lq * 16;
+  const u8 *as = p.aa + u64(arow(lr)) * (p.K / 2) + lq * 16;
 
   v4i nw0 = *reinterpret_cast<const v4i *>(w0), nw1 = *reinterpret_cast<const v4i *>(w1);
   v4i na = *reinterpret_cast<const v4i *>(as);
@@ -100,10 +115,8 @@ void gemm_a4_3p(A4Args p) {
 
   // Correction products over K/8 groups, operands straight from memory.
   const u32 G2 = p.K / 16; // bytes per row of a group plane
-  u32 tr0 = t0 + wt + r16, tr1 = tr0 + 16;
-  tr0 = tr0 < p.T ? tr0 : p.T - 1;
-  tr1 = tr1 < p.T ? tr1 : p.T - 1;
-  const u64 nr0 = n0 + wn + r16, nr1 = nr0 + 16;
+  const u32 tr0 = arow(wt + r16), tr1 = arow(wt + 16 + r16);
+  const u64 nr0 = wrow0 + n0 + wn + r16, nr1 = nr0 + 16;
   for (u32 g = 0; g < G2; g += 8) {
     v2i qs0 = ldg2(p.wqs + nr0 * G2 + g), qs1 = ldg2(p.wqs + nr1 * G2 + g);
     v2i rr0 = ldg2(p.wr + nr0 * G2 + g), rr1 = ldg2(p.wr + nr1 * G2 + g);
@@ -124,15 +137,17 @@ void gemm_a4_3p(A4Args p) {
 #pragma unroll
     for (u32 j = 0; j < 2; ++j) {
       u32 n = n0 + wn + j * 16 + r16;
-      float so = p.so[n], wsc = p.wsc[n];
+      u64 wr = wrow0 + n;
+      float so = p.so[wr], wsc = p.wsc[wr];
 #pragma unroll
       for (u32 e = 0; e < 8; ++e) {
-        u32 t = t0 + wt + i * 16 + 2 * e + (lane >> 4);
-        if (t < p.T) {
-          float st = p.s[t];
+        u32 t = wt + i * 16 + 2 * e + (lane >> 4);
+        if (t0 + t < count && n < p.N) {
+          u32 rec = base + t0 + t;
+          float st = p.s[rec];
           float v = 256.0f * st * float(d1[i][j][e]) + 16.0f * st * wsc * float(d2[i][j][e]) +
-                    p.gs[t] * float(d3[i][j][e]);
-          p.y[u64(t) * p.ldy + n] = so * v;
+                    p.gs[rec] * float(d3[i][j][e]);
+          p.y[u64(rec) * p.ldy + p.yCol + n] = so * v;
         }
       }
     }

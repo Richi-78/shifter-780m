@@ -16,6 +16,8 @@ struct A4Args {
   const float *s, *gs;
   float *y;
   uint32_t N, K, T, ldy;
+  const uint32_t *cnt, *off;
+  uint32_t rowBase, yCol;
 };
 struct A8Args {
   const void *w;
@@ -67,7 +69,7 @@ int main(int argc, char **argv) {
     float *y4 = static_cast<float *>(rt.alloc_device(size_t(T) * N * 4));
     A4Args a4{upload(rt, wq), upload(rt, wr), upload(rt, wqs), upload(rt, wsc), upload(rt, so),
               upload(rt, aa), upload(rt, au), upload(rt, az), upload(rt, s), upload(rt, gs),
-              y4, N, K, T, N};
+              y4, N, K, T, N, nullptr, nullptr, 0, 0};
     // INT8 operands.
     auto w8 = bytes(size_t(N) * K), x8 = bytes(size_t(T) * K);
     float *y8 = static_cast<float *>(rt.alloc_device(size_t(T) * N * 4));

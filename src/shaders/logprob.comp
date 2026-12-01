@@ -1,0 +1,28 @@
+#version 460
+// out[slot] = logits[target] - logsumexp(logits) over n logits. One workgroup.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P { uint64_t logits, out_; uint n, target, slot; } p;
+shared float red[8];
+void main() {
+  uint t = gl_LocalInvocationID.x;
+  F32 L = F32(p.logits);
+  float m = -1e30;
+  for (uint i = t; i < p.n; i += 256) m = max(m, L.v[i]);
+  m = subgroupMax(m);
+  if (subgroupElect()) red[gl_SubgroupID] = m;
+  barrier();
+  m = red[0];
+  for (uint i = 1; i < gl_NumSubgroups; ++i) m = max(m, red[i]);
+  barrier();
+  float s = 0;
+  for (uint i = t; i < p.n; i += 256) s += exp(L.v[i] - m);
+  s = subgroupAdd(s);
+  if (subgroupElect()) red[gl_SubgroupID] = s;
+  barrier();
+  if (t == 0) {
+    float z = 0;
+    for (uint i = 0; i < gl_NumSubgroups; ++i) z += red[i];
+    F32(p.out_).v[p.slot] = L.v[p.target] - m - log(z);
+  }
+}

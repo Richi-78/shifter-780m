@@ -6,6 +6,7 @@
 #include "serve.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -27,6 +28,9 @@ int main(int argc, char **argv) try {
   std::string model, spv, logitsFile, hiddenFile, traceFile, probeW, probeIn, probeOut;
   uint32_t probeE = 0;
   bool serve = false, prefillMode = false;
+  std::string pplFile;
+  uint32_t pplCtx = 512;
+  int pplChunks = 0;
   std::string layersIn, layersOut;
   std::vector<uint32_t> ids;
   int gen = 0, hiddenLayer = -1;
@@ -47,6 +51,9 @@ int main(int argc, char **argv) try {
     else if (a == "--probe") { probeW = next(); probeE = uint32_t(std::stoul(next())); probeIn = next(); probeOut = next(); }
     else if (a == "--layers") { layersIn = next(); layersOut = next(); }
     else if (a == "--serve") serve = true;
+    else if (a == "--ppl") pplFile = next();
+    else if (a == "--ppl-ctx") pplCtx = uint32_t(std::stoul(next()));
+    else if (a == "--ppl-chunks") pplChunks = std::stoi(next());
     else if (a == "--timing") o.timing = true;
     else if (a == "--trace") { o.trace = true; traceFile = next(); }
     else if (a == "--capacity") o.capacity = uint32_t(std::stoul(next()));
@@ -75,6 +82,33 @@ int main(int argc, char **argv) try {
       for (auto e : ex) std::fprintf(stderr, " %u", e);
       std::fprintf(stderr, "\n");
     }
+    return 0;
+  }
+  if (!pplFile.empty()) {
+    // Perplexity as llama-perplexity: chunks of pplCtx tokens, each from a
+    // fresh state, scoring positions [ctx/2, ctx) (predicting tokens ctx/2+1..).
+    if (spv.empty()) spv = (std::filesystem::path(argv[0]).parent_path() / "spv").string();
+    std::ifstream in(pplFile, std::ios::binary | std::ios::ate);
+    std::vector<uint32_t> toks(size_t(in.tellg()) / 4);
+    in.seekg(0);
+    in.read(reinterpret_cast<char *>(toks.data()), std::streamsize(toks.size() * 4));
+    o.capacity = std::max(o.capacity, pplCtx);
+    eng::Model pm(model, spv, o);
+    size_t chunks = toks.size() / pplCtx;
+    if (pplChunks > 0) chunks = std::min<size_t>(chunks, size_t(pplChunks));
+    double nll = 0;
+    size_t count = 0;
+    auto t0 = std::chrono::steady_clock::now();
+    for (size_t ch = 0; ch < chunks; ++ch) {
+      std::vector<uint32_t> ids(toks.begin() + ch * pplCtx, toks.begin() + (ch + 1) * pplCtx - 1);
+      std::vector<uint32_t> tg(toks.begin() + ch * pplCtx + 1, toks.begin() + (ch + 1) * pplCtx);
+      pm.reset();
+      auto lp = pm.prefill_logprobs(ids, tg);
+      for (size_t i = pplCtx / 2 - 1; i < lp.size(); ++i) nll -= lp[i], ++count;
+      std::fprintf(stderr, "[%zu/%zu] ppl %.4f  (%.0f s)\n", ch + 1, chunks, std::exp(nll / double(count)),
+                   std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    }
+    std::printf("PPL %.4f over %zu tokens (%zu chunks of %u)\n", std::exp(nll / double(count)), count, chunks, pplCtx);
     return 0;
   }
   if (!probeW.empty()) {

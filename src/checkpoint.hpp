@@ -16,7 +16,9 @@ struct Error : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
-enum class Codec { BF16, F32, I8, SQ4, SQ5, SQ6, Resource };
+// SHI4P: shi4-g8-planar-v1, P = clamp(16q + r): codes [N][K/2] in `core`,
+// group corrections [N][K/16] in `corrections`.
+enum class Codec { BF16, F32, I8, SQ4, SQ5, SQ6, SHI4P, Resource };
 int codec_bits(Codec c); // 4/5/6 for SQ, 8 for I8, 0 otherwise
 std::size_t row_bytes(Codec c, uint64_t k);
 
@@ -36,6 +38,7 @@ struct Weight {
   Codec codec;
   uint64_t n = 0, k = 0; // rows, columns (BF16 vectors: n = 1)
   std::string core, inputScale, outputScale, signs; // tensor names ("" if absent)
+  std::string corrections;                          // SHI4P group corrections
   std::vector<Segment> segments;
   bool rotated = false; // signs -> normalized H512 -> input scale
 };

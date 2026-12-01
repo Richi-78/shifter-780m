@@ -9,6 +9,8 @@
 // K advances 64 columns per stage: weights (SQ decoded to INT8, SQ4 with a
 // SWAR expand) and activations are staged in shared memory as words and fed
 // to 16x16x16 INT8 cooperative matrices.
+// CODEC 14: SHI4-G8 planar (codes [N][K/2] at w, corrections [N][K/16] at
+// corr), operand clamp(16q + r, -128, 127), staged exactly with SWAR bytes.
 //
 // Expert mode (cnt != 0): gl_WorkGroupID.z is the expert; its tokens are the
 // records [off[e], off[e] + cnt[e]) and its weight rows e*rowsPerExpert + n.
@@ -26,12 +28,14 @@ layout(constant_id = 1) const uint RPS = 32; // weight rows per subgroup (16 or 
 const uint NB = RPS / 16;
 
 layout(push_constant, scalar) uniform P {
-  uint64_t w, a8, scaleOut, y, cnt, off;
+  uint64_t w, a8, scaleOut, y, cnt, off, corr;
   uint K, rows, rowsPerExpert, rowBase, T, ldy, yCol;
 } p;
 
 const uint TN = 4 * RPS, TM = 64, KS = 64, KW = KS / 4; // KW words per staged row
-const uint BB = CODEC == 8 ? 32 : 4 * CODEC + 1;   // bytes per 32 weights
+const bool SHI4 = CODEC == 14;
+const uint BITS = SHI4 ? 4 : CODEC;
+const uint BB = CODEC == 8 ? 32 : 4 * BITS + 1;    // bytes per 32 weights (SQ)
 
 shared uint Ws[128 * KW];
 shared uint As[TM * KW];
@@ -50,11 +54,11 @@ shared uint tokCol[TM * 32];
 shared float tokVal[TM * 32];
 
 int code_at(uint a[7], uint e) {
-  uint pos = e * CODEC, wi = pos >> 5, bo = pos & 31;
+  uint pos = e * BITS, wi = pos >> 5, bo = pos & 31;
   uint v = a[wi] >> bo;
-  if (bo + CODEC > 32) v |= a[wi + 1] << (32 - bo);
-  v &= (1u << CODEC) - 1;
-  const uint sign = 1u << (CODEC - 1);
+  if (bo + BITS > 32) v |= a[wi + 1] << (32 - bo);
+  v &= (1u << BITS) - 1;
+  const uint sign = 1u << (BITS - 1);
   return int(v ^ sign) - int(sign);
 }
 
@@ -70,6 +74,11 @@ void load_block(uint64_t off, out uint a[7]) {
 
 int weight_at(uint64_t row, uint c) {
   if (CODEC == 8) return int(I8(p.w + row * p.K).v[c]);
+  if (SHI4) {
+    uint q = (uint(U8(p.w + row * (p.K / 2)).v[c / 2]) >> (4 * (c % 2))) & 15u;
+    uint r = (uint(U8(p.corr + row * (p.K / 16)).v[c / 16]) >> (4 * ((c / 8) % 2))) & 15u;
+    return clamp(16 * (int(q) - (q >= 8u ? 16 : 0)) + int(r) - (r >= 8u ? 16 : 0), -128, 127);
+  }
   uint a[7];
   load_block(row * (p.K / 32) * BB + (c / 32) * BB, a);
   uint e = c % 32, s = (a[CODEC] >> (2 * (e / 8))) & 3u;
@@ -81,6 +90,23 @@ uint sq4_expand(uint two) {
   uint q = (x | (x << 4)) & 0x0F0F0F0Fu;
   return q | ((q & 0x08080808u) * 30u);
 }
+// SHI4: four unsigned nibbles u (one per byte) and the group correction r ->
+// clamp(16q + r) per byte. 16q is the nibble moved up; the byte add is
+// carry-free; q = -8 with r < 0 saturates to -128.
+uint shi4_apply(uint u, int r) {
+  uint v = (u << 4) & 0xF0F0F0F0u;
+  uint rr = (uint(r) & 0xFFu) * 0x01010101u;
+  uint sum = ((v & 0x7F7F7F7Fu) + (rr & 0x7F7F7F7Fu)) ^ ((v ^ rr) & 0x80808080u);
+  if (r < 0) {
+    uint m = (((u >> 3) & ~(u | (u >> 1) | (u >> 2))) & 0x01010101u) * 0xFFu;
+    sum = (sum & ~m) | (0x80808080u & m);
+  }
+  return sum;
+}
+uint nib_spread(uint two) {
+  uint x = (two & 0xFFu) | ((two & 0xFF00u) << 8);
+  return (x | (x << 4)) & 0x0F0F0F0Fu;
+}
 uint sq_apply(uint q, uint st) {
   uint v = ((q << 1) & 0xFEFEFEFEu) | ((st & 1u) * 0x01010101u);
   return (st >> 1) != 0 ? (v << 1) & 0xFEFEFEFEu : v;
@@ -88,6 +114,17 @@ uint sq_apply(uint q, uint st) {
 
 // One SQ block (32 operands) of `row` into Ws[r][wordBase..wordBase+8).
 void stage_sq_block(uint64_t row, bool ok, uint blk, uint r, uint wordBase) {
+  if (SHI4) {
+    uvec4 cw = ok ? V4(p.w + row * (p.K / 2) + blk * 16).v[0] : uvec4(0);
+    uint rr = ok ? uint(U16(p.corr + row * (p.K / 16) + blk * 2).v[0]) : 0u;
+    for (uint g = 0; g < 4; ++g) {
+      uint rn = (rr >> (4 * g)) & 15u;
+      int ri = int(rn) - (rn >= 8u ? 16 : 0);
+      Ws[r * KW + wordBase + g * 2] = ok ? shi4_apply(nib_spread(cw[g]), ri) : 0u;
+      Ws[r * KW + wordBase + g * 2 + 1] = ok ? shi4_apply(nib_spread(cw[g] >> 16), ri) : 0u;
+    }
+    return;
+  }
   uint a[7];
   if (ok) load_block(row * (p.K / 32) * BB + blk * BB, a);
   uint states = ok ? (a[CODEC] & 0xFFu) : 0u;

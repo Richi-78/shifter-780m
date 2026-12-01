@@ -1,0 +1,77 @@
+#version 460
+// SHI4-G8 (planar) projection against A8 activation records, decode path.
+// Codes [N][K/2] (element k at bits 4*(k%2)), corrections [N][K/16] (group g
+// at bits 4*(g%2)). Operand P = clamp(16q + r, -128, 127); per group of eight
+//   sum P*x = 16*dot(q,x) + r*sum(x) - r*sum(x where q == -8)   (r < 0 only)
+// the last term undoing 16q + r < -128 (the only clamped case). Exact.
+// LANES lanes per row (32, or 16 when K = 512); gl_WorkGroupID.y is the batch
+// slot: expert = sel ? sel[y] : y.
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint LANES = 32;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t w, corr, a8, scaleOut, out_, sel;
+  uint K, rowsPerExpert, a8Stride, outStride;
+} p;
+
+// Two code bytes -> four unsigned nibbles in element order, one per byte.
+uint spread(uint two) {
+  uint x = (two & 0xFFu) | ((two & 0xFF00u) << 8);
+  return (x | (x << 4)) & 0x0F0F0F0Fu;
+}
+uint sext(uint u) { return u | ((u & 0x08080808u) * 30u); }
+uint is8(uint u) { return ((u >> 3) & ~(u | (u >> 1) | (u >> 2))) & 0x01010101u; }
+
+int weight_at(uint64_t row, uint c) {
+  uint q = (uint(U8(p.w + row * (p.K / 2)).v[c / 2]) >> (4 * (c % 2))) & 15u;
+  uint r = (uint(U8(p.corr + row * (p.K / 16)).v[c / 16]) >> (4 * ((c / 8) % 2))) & 15u;
+  int qi = int(q) - (q >= 8u ? 16 : 0), ri = int(r) - (r >= 8u ? 16 : 0);
+  return clamp(16 * qi + ri, -128, 127);
+}
+
+void main() {
+  uint lane = gl_SubgroupInvocationID;
+  uint sub = lane / LANES, l = lane % LANES;
+  uint r = (gl_WorkGroupID.x * 4 + gl_SubgroupID) * (32 / LANES) + sub;
+  if (r >= p.rowsPerExpert) return;
+  uint slot = gl_WorkGroupID.y;
+  uint expert = p.sel != 0 ? U32(p.sel).v[slot] : slot;
+  uint64_t g = uint64_t(expert) * p.rowsPerExpert + r;
+  uint blocks = p.K / 32;
+  V4 C = V4(p.w + g * (p.K / 2));
+  U16 R = U16(p.corr + g * (p.K / 16));
+  uint64_t a8 = p.a8 + uint64_t(slot) * p.a8Stride;
+  V2 X = V2(a8 + A8_CODES);
+
+  int acc = 0;
+  for (uint b = l; b < blocks; b += LANES) {
+    uvec4 cw = C.v[b];
+    uint rr = uint(R.v[b]);
+    for (uint gi = 0; gi < 4; ++gi) {
+      uint word = cw[gi];
+      uint u0 = spread(word), u1 = spread(word >> 16);
+      uvec2 x = X.v[b * 4 + gi];
+      int dot = dotPacked4x8EXT(int(sext(u0)), int(x.x)) + dotPacked4x8EXT(int(sext(u1)), int(x.y));
+      int xs = dotPacked4x8EXT(0x01010101, int(x.x)) + dotPacked4x8EXT(0x01010101, int(x.y));
+      uint rn = (rr >> (4 * gi)) & 15u;
+      int ri = int(rn) - (rn >= 8u ? 16 : 0);
+      acc += 16 * dot + ri * xs;
+      if (ri < 0)
+        acc -= ri * (dotPacked4x8EXT(int(is8(u0)), int(x.x)) + dotPacked4x8EXT(int(is8(u1)), int(x.y)));
+    }
+  }
+  for (uint o = LANES / 2; o >= 1; o >>= 1) acc += subgroupShuffleXor(acc, o);
+
+  uint n = U32(a8).v[1];
+  float sparse = 0;
+  for (uint j = l; j < n; j += LANES)
+    sparse += float(weight_at(g, U32(a8).v[2 + j])) * F32(a8).v[34 + j];
+  for (uint o = LANES / 2; o >= 1; o >>= 1) sparse += subgroupShuffleXor(sparse, o);
+
+  if (l == 0) {
+    float sc = F32(a8).v[0];
+    F32(p.out_ + uint64_t(slot) * p.outStride * 4).v[r] =
+        (float(acc) * sc + sparse) * bf16_at(p.scaleOut, uint(g));
+  }
+}

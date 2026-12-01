@@ -23,6 +23,7 @@ import numpy as np
 SCALARS = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?",
            10: "Q", 11: "q", 12: "d"}
 SQ_BITS = {"sq4-g8-a1s1-v1": 4, "sq5-g8-a1s1-v1": 5, "sq6-g8-a1s1-v1": 6}
+SHI4P = "shi4-g8-planar-v1"  # codes [N][K/2] + corrections [N][K/16]; P = clamp(16q + r)
 
 
 # ---------------------------------------------------------------- container
@@ -78,7 +79,8 @@ class Gguf:
         self.storage = {}
         layers = self.map["model_components"]["text"]["config"]["num_hidden_layers"]
         for e in self.map["storage"]:
-            self.storage[e["name"]] = dict(e, offset=self.table[gguf_name(e["name"], layers)])
+            name = e["name"] if e["name"] in self.table else gguf_name(e["name"], layers)
+            self.storage[e["name"]] = dict(e, offset=self.table[name])
 
     def raw(self, name):
         e = self.storage[name]
@@ -176,6 +178,8 @@ class Projection:
         if "rotation" in rec:
             assert rec["rotation"]["block"] == 512
             assert rec["rotation"]["order"] == "signs_then_hadamard_then_input_scale"
+        if self.codec == SHI4P:
+            self.corr = rec["corrections"]
         if self.codec in SQ_BITS:
             q = rec["quantization"]
             assert (q["group"], q["append_bits"], q["shift_bits"], q["drop_lsb_bits"],
@@ -192,6 +196,14 @@ class Projection:
             return w.reshape(self.n, self.k)[r0:r1].astype(np.float64)
         if self.codec.startswith("int8-channel"):
             return raw.view(np.int8).reshape(self.n, self.k)[r0:r1]
+        if self.codec == SHI4P:
+            codes = raw.reshape(self.n, self.k // 2)[r0:r1].astype(np.int32)
+            q = np.stack([codes & 15, codes >> 4], axis=2).reshape(r1 - r0, self.k)
+            q = np.where(q >= 8, q - 16, q)
+            cb = self.g.raw(self.corr).reshape(self.n, self.k // 16)[r0:r1].astype(np.int32)
+            r = np.stack([cb & 15, cb >> 4], axis=2).reshape(r1 - r0, self.k // 8)
+            r = np.where(r >= 8, r - 16, r)
+            return np.clip(16 * q + np.repeat(r, 8, axis=1), -128, 127).astype(np.int8)
         bits = SQ_BITS[self.codec]
         bpr = self.k // 32 * (4 * bits + 1)
         blocks = raw[r0 * bpr:r1 * bpr].reshape(-1, 4 * bits + 1)

@@ -18,6 +18,7 @@ int codec_bits(Codec c) {
   case Codec::SQ4: return 4;
   case Codec::SQ5: return 5;
   case Codec::SQ6: return 6;
+  case Codec::SHI4P: return 4;
   case Codec::I8: return 8;
   default: return 0;
   }
@@ -29,6 +30,7 @@ std::size_t row_bytes(Codec c, uint64_t k) {
   case Codec::SQ5:
   case Codec::SQ6: return k / 32 * (4 * codec_bits(c) + 1);
   case Codec::I8: return k;
+  case Codec::SHI4P: return k / 2;
   case Codec::BF16: return k * 2;
   case Codec::F32: return k * 4;
   default: throw Error("row_bytes: unsupported codec");
@@ -43,6 +45,7 @@ Codec parse_codec(const std::string &s) {
   if (s == "sq4-g8-a1s1-v1") return Codec::SQ4;
   if (s == "sq5-g8-a1s1-v1") return Codec::SQ5;
   if (s == "sq6-g8-a1s1-v1") return Codec::SQ6;
+  if (s == "shi4-g8-planar-v1") return Codec::SHI4P;
   if (s == "resource") return Codec::Resource;
   throw Error("unsupported codec " + s);
 }
@@ -181,8 +184,10 @@ void Checkpoint::parse_map(const std::string &text) {
 
   for (auto &e : m["storage"]) {
     std::string name = e["name"];
-    auto g = gguf_name(name, k.layers);
-    auto it = table_.find(g);
+    auto it = table_.find(name);
+    if (it == table_.end())
+      it = table_.find(gguf_name(name, k.layers));
+    std::string g = gguf_name(name, k.layers);
     if (it == table_.end())
       throw Error("tensor missing from GGUF table: " + g);
     uint64_t off = dataStart_ + it->second, bytes = e["bytes"];
@@ -206,6 +211,7 @@ void Checkpoint::parse_map(const std::string &text) {
     if (w.contains("input_scale")) x.inputScale = w["input_scale"];
     if (w.contains("output_scale")) x.outputScale = w["output_scale"];
     if (w.contains("signs")) x.signs = w["signs"];
+    if (w.contains("corrections")) x.corrections = w["corrections"];
     if (w.contains("rotation")) {
       auto &r = w["rotation"];
       if (r["block"] != 512 || r["kind"] != "normalized_signed_hadamard" ||
@@ -213,7 +219,12 @@ void Checkpoint::parse_map(const std::string &text) {
         throw Error("unsupported rotation on " + x.name);
       x.rotated = true;
     }
-    if (w.contains("quantization")) {
+    if (x.codec == Codec::SHI4P) {
+      auto &q = w["quantization"];
+      if (q["bits"] != 4 || q["group"] != 8 || q["append_bits"] != 4 || q["shift_bits"] != 0 ||
+          q["saturation"] != "int8" || q["layout"] != "planar" || x.corrections.empty())
+        throw Error("unsupported SHI4 layout on " + x.name);
+    } else if (w.contains("quantization")) {
       auto &q = w["quantization"];
       if (q["group"] != 8 || q["append_bits"] != 1 || q["shift_bits"] != 1 ||
           q["drop_lsb_bits"] != 0 || q["saturation"] != "none" ||

@@ -34,6 +34,9 @@ public:
   // logits of the last step) in a GPU-side slot.
   void snapshot(uint32_t slot);
   void prefill(const std::vector<uint32_t> &ids);
+  // Prefill `ids`, returning log p(targets[i] | ids[0..i]) for every position.
+  std::vector<float> prefill_logprobs(const std::vector<uint32_t> &ids,
+                                      const std::vector<uint32_t> &targets);
   bool restore(uint32_t slot);
   const std::vector<float> &current_logits() const { return lastLogits_; }
   // Debug: run one layer at position() on residual x (state as it stands).
@@ -72,6 +75,8 @@ private:
                     uint32_t ldy, uint32_t split = 0, uint64_t y2 = 0, uint32_t ldy2 = 0);
   void U32Set(uint32_t expert);
   const vk::Pipeline &sq_pipe(const sq::Weight &w);
+  void record_expert_gemv(const sq::Weight &w, uint64_t a8, uint64_t out, uint32_t outStride,
+                          uint32_t E);
 
   sq::Checkpoint ck_;
   Options opt_;
@@ -88,6 +93,8 @@ private:
   std::map<std::string, double> timing_;
   std::vector<float> trace_;
   std::vector<float> lastLogits_;
+  const std::vector<uint32_t> *lpTargets_ = nullptr;
+  std::vector<float> lpOut_;
   struct Snapshot {
     vk::Buffer state;
     uint32_t pos = 0;
