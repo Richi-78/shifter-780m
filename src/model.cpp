@@ -55,6 +55,7 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   pipe_["gdn_rec"] = mk("gdn_rec", sizeof(RecPush));
   pipe_["attn_prep"] = mk("attn_prep", sizeof(PrepPush));
   pipe_["attn"] = mk("attn", sizeof(AttnPush));
+  pipe_["attn_dec"] = mk("attn_dec", sizeof(AttnPush));
   pipe_["attn_merge"] = mk("attn_merge", sizeof(MergePush));
   pipe_["topk"] = mk("topk", sizeof(TopkPush));
   pipe_["swiglu"] = mk("swiglu", sizeof(SwigluPush));
@@ -355,7 +356,9 @@ void Model::record_layer(uint32_t i) {
     gpu_.barrier();
     uint32_t n = pos_ + 1, chunks = (n + AttnChunk - 1) / AttnChunk;
     AttnPush at{R("q"), kc, vc, R("part"), c.heads, c.kvHeads, n, opt_.capacity, chunks};
-    gpu_.dispatch(pipe_["attn"], at, c.heads, chunks);
+    if (c.heads / c.kvHeads != 8)
+      throw sq::Error("attn_dec assumes 8 query heads per KV head");
+    gpu_.dispatch(pipe_["attn_dec"], at, c.kvHeads, chunks);
     gpu_.barrier();
     MergePush mg{R("part"), R("big") + uint64_t(c.heads * 256 + c.kvHeads * 256) * 4, R("attn_o"),
                  chunks, n, 0, c.heads};

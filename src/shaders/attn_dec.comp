@@ -1,0 +1,75 @@
+#version 460
+// Decode attention, GQA-shared: workgroup (KV head, 256-position chunk)
+// handles all G = nh/nkv query heads of that KV head, so each K row and V
+// element is read once. Thread t scores position chunk*256 + t for every
+// head; thread d then accumulates output dim d for every head. Writes split-K
+// partials (max, sum, out[256]) per (head, chunk), merged by attn_merge.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t q, kcache, vcache, part;
+  uint nh, nkv, n, capacity, chunks;
+} p;
+const uint G = 8;
+shared float qs[G][256];
+shared float pr[G][256];
+shared float red[G][8];
+void main() {
+  uint kvh = gl_WorkGroupID.x, chunk = gl_WorkGroupID.y, t = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+  for (uint h = 0; h < G; ++h) qs[h][t] = F32(p.q).v[(kvh * G + h) * 256 + t];
+  barrier();
+  uint pos = chunk * 256 + t;
+  float sc[G];
+  for (uint h = 0; h < G; ++h) sc[h] = -1e30;
+  if (pos < p.n) {
+    V4 K = V4(p.kcache + (uint64_t(kvh) * p.capacity + pos) * 512);
+    for (uint h = 0; h < G; ++h) sc[h] = 0;
+    for (uint i = 0; i < 32; ++i) {
+      uvec4 w = K.v[i];
+      vec2 k0 = unpackHalf2x16(w.x), k1 = unpackHalf2x16(w.y), k2 = unpackHalf2x16(w.z), k3 = unpackHalf2x16(w.w);
+      for (uint h = 0; h < G; ++h) {
+        uint b = i * 8;
+        sc[h] += qs[h][b] * k0.x + qs[h][b + 1] * k0.y + qs[h][b + 2] * k1.x + qs[h][b + 3] * k1.y +
+                 qs[h][b + 4] * k2.x + qs[h][b + 5] * k2.y + qs[h][b + 6] * k3.x + qs[h][b + 7] * k3.y;
+      }
+    }
+    for (uint h = 0; h < G; ++h) sc[h] *= 1.0 / 16.0;
+  }
+  float m[G];
+  for (uint h = 0; h < G; ++h) {
+    float v = subgroupMax(sc[h]);
+    if (subgroupElect()) red[h][sg] = v;
+  }
+  barrier();
+  for (uint h = 0; h < G; ++h) {
+    m[h] = red[h][0];
+    for (uint i = 1; i < gl_NumSubgroups; ++i) m[h] = max(m[h], red[h][i]);
+  }
+  barrier();
+  for (uint h = 0; h < G; ++h) {
+    float e = pos < p.n ? exp(sc[h] - m[h]) : 0.0;
+    pr[h][t] = e;
+    float s = subgroupAdd(e);
+    if (subgroupElect()) red[h][sg] = s;
+  }
+  barrier();
+  uint count = min(256u, p.n - chunk * 256);
+  F16 V = F16(p.vcache + (uint64_t(kvh) * p.capacity + chunk * 256) * 512);
+  float o[G];
+  for (uint h = 0; h < G; ++h) o[h] = 0;
+  for (uint i = 0; i < count; ++i) {
+    float v = float(V.v[i * 256 + t]);
+    for (uint h = 0; h < G; ++h) o[h] += pr[h][i] * v;
+  }
+  for (uint h = 0; h < G; ++h) {
+    F32 part = F32(p.part + (uint64_t(kvh * G + h) * p.chunks + chunk) * 258 * 4);
+    if (t == 0) {
+      float l = 0;
+      for (uint i = 0; i < gl_NumSubgroups; ++i) l += red[h][i];
+      part.v[0] = m[h];
+      part.v[1] = l;
+    }
+    part.v[2 + t] = o[h];
+  }
+}

@@ -55,27 +55,36 @@ class Engine:
         self.p.stdin.flush()
         return self.read()
 
-    def prepare(self, prompt):
-        """Bring the engine to the state after `prompt`; return tokens prefilled."""
+    def prepare(self, prompt, split=None):
+        """Bring the engine to the state after `prompt`; return tokens prefilled.
+
+        `split` is where the conversation ends and the generation prefix
+        (assistant header, empty think block) begins: the snapshot is taken
+        there, because the next turn re-renders history without that prefix."""
         if len(prompt) >= self.capacity:
             raise ValueError(f"prompt of {len(prompt)} tokens exceeds capacity {self.capacity}")
-        if self.snap is not None and prompt == self.snap:
-            self.call(op="restore", slot=0)
-            self.tokens = list(prompt)
-            return 0
-        if len(prompt) > len(self.tokens) and prompt[:len(self.tokens)] == self.tokens and self.tokens:
-            rest = prompt[len(self.tokens):]
+        if split is None or not 0 < split <= len(prompt):
+            split = len(prompt)
+        if self.tokens and len(prompt) > len(self.tokens) and prompt[:len(self.tokens)] == self.tokens:
+            done = len(self.tokens)
         elif self.snap is not None and len(prompt) > len(self.snap) and prompt[:len(self.snap)] == self.snap:
             self.call(op="restore", slot=0)
-            rest = prompt[len(self.snap):]
+            done = len(self.snap)
         else:
             self.call(op="reset")
-            rest = prompt
-        self.call(op="feed", ids=rest)
+            done = 0
+        fed = 0
+        if done < split:
+            self.call(op="feed", ids=prompt[done:split])
+            fed += split - done
+            done = split
+            self.call(op="snapshot", slot=0)
+            self.snap = list(prompt[:split])
+        if done < len(prompt):
+            self.call(op="feed", ids=prompt[done:])
+            fed += len(prompt) - done
         self.tokens = list(prompt)
-        self.call(op="snapshot", slot=0)
-        self.snap = list(prompt)
-        return len(rest)
+        return fed
 
     def generate(self, max_tokens, sampling):
         """Yield generated token ids. A stop token is yielded last, not consumed;
@@ -142,7 +151,18 @@ class Model:
             s["seed"] = int(body["seed"])
         return s
 
-    def run(self, prompt_ids, body):
+    def split_point(self, body, ids):
+        """Token count of the conversation without the generation prefix."""
+        try:
+            kwargs = dict(body.get("chat_template_kwargs") or {})
+            base = self.template.render(messages=body["messages"], tools=body.get("tools"),
+                                        add_generation_prompt=False, **kwargs)
+        except Exception:
+            return None
+        b = self.tok.encode(base, add_special_tokens=False).ids
+        return len(b) if ids[:len(b)] == b else None
+
+    def run(self, prompt_ids, body, split=None):
         """Yield (delta_text, finish) pieces; holds the engine lock throughout."""
         max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or 4096)
         stops = body.get("stop") or []
@@ -151,7 +171,7 @@ class Model:
         e = self.engine
         with e.lock:
             t0 = time.time()
-            fed = e.prepare(prompt_ids)
+            fed = e.prepare(prompt_ids, split)
             t1 = time.time()
             out, text, finish = [], "", "length"
             for tok in e.generate(min(max_tokens, e.capacity - len(prompt_ids) - 1), self.sampling(body)):
@@ -242,7 +262,7 @@ class Handler(BaseHTTPRequestHandler):
             self.start_stream()
             self.sse(dict(base, choices=[{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]))
         text, in_think, held, finish = "", thinking, "", None
-        for delta, fin in m.run(ids, body):
+        for delta, fin in m.run(ids, body, m.split_point(body, ids)):
             text += delta
             if fin:
                 finish = fin
