@@ -1,0 +1,46 @@
+#version 460
+// Full-attention layer prep, one token at position pos. Workgroup per head:
+// heads [0, nh) are query heads, [nh, nh+nkv) key heads, [nh+nkv, nh+2nkv)
+// value heads. q/k: RMSNorm (w+1) over 256, NEOX RoPE on the first rot dims.
+// k/v are stored as FP16 into the cache at [kvHead][pos][256].
+// Input layout (projection rows): q [0,4096) k [4096,4608) gate [4608,8704) v [8704,9216).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t x, qnorm, knorm, q, kcache, vcache;
+  uint nh, nkv, pos, capacity, rot;
+  float eps, theta;
+} p;
+shared float red[8];
+shared float vals[256];
+void main() {
+  uint h = gl_WorkGroupID.x, d = gl_LocalInvocationID.x;
+  F32 x = F32(p.x);
+  uint qOff = 0, kOff = p.nh * 256, vOff = kOff + p.nkv * 256 + p.nh * 256;
+  if (h >= p.nh + p.nkv) {
+    uint vh = h - p.nh - p.nkv;
+    F16(p.vcache + (uint64_t(vh) * p.capacity + p.pos) * 512).v[d] = float16_t(x.v[vOff + vh * 256 + d]);
+    return;
+  }
+  bool isQ = h < p.nh;
+  uint src = isQ ? qOff + h * 256 : kOff + (h - p.nh) * 256;
+  float a = x.v[src + d];
+  float s = subgroupAdd(a * a);
+  if (subgroupElect()) red[gl_SubgroupID] = s;
+  barrier();
+  float t = 0;
+  for (uint i = 0; i < gl_NumSubgroups; ++i) t += red[i];
+  a = a * inversesqrt(t / 256.0 + p.eps) * (bf16_at(isQ ? p.qnorm : p.knorm, d) + 1.0);
+  vals[d] = a;
+  barrier();
+  uint half_ = p.rot / 2;
+  if (d < p.rot) {
+    uint i = d % half_;
+    float freq = pow(p.theta, -2.0 * float(i) / float(p.rot));
+    float ang = float(p.pos) * freq;
+    float c = cos(ang), sn = sin(ang);
+    a = d < half_ ? vals[d] * c - vals[d + half_] * sn : vals[d] * c + vals[d - half_] * sn;
+  }
+  if (isQ) F32(p.q).v[h * 256 + d] = a;
+  else F16(p.kcache + (uint64_t(h - p.nh) * p.capacity + p.pos) * 512).v[d] = float16_t(a);
+}

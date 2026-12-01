@@ -1,0 +1,18 @@
+#version 460
+// Merge split-K partials for head h, apply the sigmoid output gate.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P { uint64_t part, gate, out_; uint chunks; } p;
+void main() {
+  uint h = gl_WorkGroupID.x, d = gl_LocalInvocationID.x;
+  F32 part = F32(p.part + uint64_t(h) * p.chunks * 258 * 4);
+  float m = -1e30;
+  for (uint c = 0; c < p.chunks; ++c) m = max(m, part.v[c * 258]);
+  float l = 0, o = 0;
+  for (uint c = 0; c < p.chunks; ++c) {
+    float f = exp(part.v[c * 258] - m);
+    l += part.v[c * 258 + 1] * f;
+    o += part.v[c * 258 + 2 + d] * f;
+  }
+  F32(p.out_).v[h * 256 + d] = o / l * sigmoid(F32(p.gate).v[h * 256 + d]);
+}

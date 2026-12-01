@@ -1,0 +1,35 @@
+#version 460
+// Causal depthwise conv (kernel 4) + SiLU over the q,k,v channels, rolling the
+// 3-deep history ring, then L2-normalizes each q and k head (q also / sqrt(dk)).
+// Workgroup per head: 16 q heads, 16 k heads, then v channels in 128-chunks.
+// Ring layout: [3][C] oldest first.  w: BF16 [4][C], tap 3 = current token.
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t x, w, ring, y;
+  uint C, qkHeads, dk;
+  float eps;
+} p;
+shared float red[4];
+void main() {
+  uint head = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+  uint c = head * 128 + tid; // dk = dv = 128
+  F32 ring = F32(p.ring);
+  float xc = F32(p.x).v[c];
+  float h0 = ring.v[c], h1 = ring.v[p.C + c], h2 = ring.v[2 * p.C + c];
+  float o = bf16_at(p.w, c) * h0 + bf16_at(p.w, p.C + c) * h1 +
+            bf16_at(p.w, 2 * p.C + c) * h2 + bf16_at(p.w, 3 * p.C + c) * xc;
+  ring.v[c] = h1;
+  ring.v[p.C + c] = h2;
+  ring.v[2 * p.C + c] = xc;
+  o = silu(o);
+  if (head < 2 * p.qkHeads) {
+    float s = subgroupAdd(o * o);
+    if (subgroupElect()) red[gl_SubgroupID] = s;
+    barrier();
+    float t = red[0] + red[1] + red[2] + red[3];
+    o *= inversesqrt(t + p.eps);
+    if (head < p.qkHeads) o *= inversesqrt(float(p.dk));
+  }
+  F32(p.y).v[c] = o;
+}

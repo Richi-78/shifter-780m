@@ -1,0 +1,97 @@
+// Shifter "qwen35-mapped-sq" GGUF: mmap, tensor table and model map.
+// See README.md for the format rules this reader enforces.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace sq {
+
+struct Error : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
+enum class Codec { BF16, F32, I8, SQ4, SQ5, SQ6, Resource };
+int codec_bits(Codec c); // 4/5/6 for SQ, 8 for I8, 0 otherwise
+std::size_t row_bytes(Codec c, uint64_t k);
+
+struct Bytes {
+  const uint8_t *data = nullptr;
+  std::size_t size = 0;
+};
+
+struct Segment {
+  uint64_t begin, end; // rows
+  uint32_t scaleIndex;
+};
+
+// One stored weight record ("weights" in the model map).
+struct Weight {
+  std::string name;
+  Codec codec;
+  uint64_t n = 0, k = 0; // rows, columns (BF16 vectors: n = 1)
+  std::string core, inputScale, outputScale, signs; // tensor names ("" if absent)
+  std::vector<Segment> segments;
+  bool rotated = false; // signs -> normalized H512 -> input scale
+};
+
+// A logical parameter's row slice of one weight.
+struct Slice {
+  const Weight *weight;
+  uint64_t row0, row1;
+};
+
+struct Config {
+  uint32_t hidden = 0, layers = 0, heads = 0, kvHeads = 0, headDim = 0, rotaryDim = 0;
+  uint32_t linKeyHeads = 0, linValueHeads = 0, linKeyDim = 0, linValueDim = 0, convKernel = 0;
+  uint32_t experts = 0, topK = 0, expertFf = 0, sharedFf = 0, vocab = 0;
+  float eps = 0, ropeTheta = 0;
+  std::vector<bool> fullAttention; // per layer
+};
+
+class Checkpoint {
+public:
+  explicit Checkpoint(const std::filesystem::path &path);
+  ~Checkpoint();
+  Checkpoint(const Checkpoint &) = delete;
+  Checkpoint &operator=(const Checkpoint &) = delete;
+
+  const Config &config() const { return config_; }
+  Bytes tensor(const std::string &name) const; // by model-map storage name
+  const Weight &weight(const std::string &name) const;
+  // Logical parameter ("text/layers/0/gdn/query") -> slices.
+  std::vector<Slice> slices(const std::string &param) const;
+  // Name of the tensor behind a whole-tensor parameter (norms, vectors).
+  const std::string &param_tensor(const std::string &param) const;
+  std::vector<float> bf16_vector(const std::string &tensor) const;
+  std::vector<float> f32_vector(const std::string &tensor) const;
+  std::string resource(const std::string &name) const;
+  std::size_t file_size() const { return size_; }
+
+private:
+  void parse_header();
+  void parse_map(const std::string &json);
+
+  const uint8_t *base_ = nullptr;
+  std::size_t size_ = 0;
+  int fd_ = -1;
+  std::size_t dataStart_ = 0;
+  std::string mapJson_;
+  std::map<std::string, uint64_t> table_;               // GGUF name -> offset
+  std::map<std::string, std::pair<uint64_t, uint64_t>> storage_; // map name -> (abs offset, bytes)
+  std::map<std::string, Weight> weights_;
+  struct Part {
+    std::string tensor;
+    uint64_t e0, e1;
+  };
+  std::map<std::string, std::vector<Part>> params_;
+  std::map<std::string, std::string> paramTensor_;
+  Config config_;
+};
+
+} // namespace sq

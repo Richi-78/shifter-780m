@@ -1,0 +1,19 @@
+#version 460
+// x[d] += sum_k wts[k] * y[k][d] + wts[K] * y[K][d]   (K routed slots + shared)
+// With K = 0 and wts = 0 this is a plain residual add of y[0] (weight 1).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P { uint64_t x, y, wts; uint n, K; } p;
+void main() {
+  uint d = gl_GlobalInvocationID.x;
+  if (d >= p.n) return;
+  F32 y = F32(p.y);
+  float s = 0;
+  if (p.wts == 0) {
+    s = y.v[d];
+  } else {
+    F32 w = F32(p.wts);
+    for (uint k = 0; k <= p.K; ++k) s += w.v[k] * y.v[k * p.n + d];
+  }
+  F32(p.x).v[d] += s;
+}

@@ -1,0 +1,91 @@
+#version 460
+// SQ{4,5,6}-G8A1S1 projection against A8 activation records.
+// Block of 32 weights: 4*BITS bytes of signed codes (LSB-first bitstream) then
+// one byte with four 2-bit group states s. Operand P = (2q + (s&1)) << (s>>1).
+// Per group of eight:  sum P*x = (2*dot(q,x) + (s&1)*sum(x)) << (s>>1)  (exact).
+//
+// LANES lanes per row (32, or 16 when K = 512), 4 subgroups per workgroup.
+// gl_WorkGroupID.y is the batch slot: expert = sel ? sel[y] : y; the A8 record
+// and output advance per slot.
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint BITS = 4;
+layout(constant_id = 1) const uint LANES = 32;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t w, a8, scaleOut, out_, sel;
+  uint K, rowsPerExpert, a8Stride, outStride;
+} p;
+
+const uint BB = 4 * BITS + 1;      // bytes per block
+const uint NA = (BB + 3) / 4;       // aligned words per block
+
+void load_block(uint64_t off, out uint a[7]) {
+  uint64_t woff = off & ~uint64_t(3);
+  uint sh = uint(off & 3) * 8;
+  U32 src = U32(p.w + woff);
+  uint w[8];
+  for (uint j = 0; j <= NA; ++j) w[j] = src.v[j];
+  for (uint j = 0; j < NA; ++j) a[j] = sh == 0 ? w[j] : (w[j] >> sh) | (w[j + 1] << (32 - sh));
+}
+
+int code_at(uint a[7], uint e) {
+  uint pos = e * BITS, wi = pos >> 5, bo = pos & 31;
+  uint v = a[wi] >> bo;
+  if (bo + BITS > 32) v |= a[wi + 1] << (32 - bo);
+  v &= (1u << BITS) - 1;
+  const uint sign = 1u << (BITS - 1);
+  return int(v ^ sign) - int(sign);
+}
+
+void main() {
+  uint lane = gl_SubgroupInvocationID;
+  uint sub = lane / LANES, l = lane % LANES;
+  uint r = (gl_WorkGroupID.x * 4 + gl_SubgroupID) * (32 / LANES) + sub;
+  if (r >= p.rowsPerExpert) return;
+  uint slot = gl_WorkGroupID.y;
+  uint expert = p.sel != 0 ? U32(p.sel).v[slot] : slot;
+  uint64_t g = uint64_t(expert) * p.rowsPerExpert + r;
+  uint blocks = p.K / 32;
+  uint64_t rowBase = g * blocks * BB;
+  uint64_t a8 = p.a8 + uint64_t(slot) * p.a8Stride;
+  V2 X = V2(a8 + A8_CODES);
+
+  int acc = 0;
+  for (uint b = l; b < blocks; b += LANES) {
+    uint a[7];
+    load_block(rowBase + b * BB, a);
+    uint states = (a[BITS] & 0xFFu);
+    for (uint gi = 0; gi < 4; ++gi) {
+      uint q0 = 0, q1 = 0;
+      for (uint e = 0; e < 4; ++e) {
+        q0 |= (uint(code_at(a, gi * 8 + e)) & 0xFFu) << (8 * e);
+        q1 |= (uint(code_at(a, gi * 8 + 4 + e)) & 0xFFu) << (8 * e);
+      }
+      uvec2 x = X.v[b * 4 + gi];
+      int dot = dotPacked4x8EXT(int(q0), int(x.x)) + dotPacked4x8EXT(int(q1), int(x.y));
+      int xs = dotPacked4x8EXT(0x01010101, int(x.x)) + dotPacked4x8EXT(0x01010101, int(x.y));
+      uint s = (states >> (2 * gi)) & 3u;
+      acc += (2 * dot + int(s & 1u) * xs) << (s >> 1);
+    }
+  }
+  for (uint o = LANES / 2; o >= 1; o >>= 1) acc += subgroupShuffleXor(acc, o);
+
+  uint n = U32(a8).v[1];
+  float sparse = 0;
+  for (uint j = l; j < n; j += LANES) {
+    uint c = U32(a8).v[2 + j];
+    uint a[7];
+    load_block(rowBase + (c / 32) * BB, a);
+    uint e = c % 32, s = (a[BITS] >> (2 * (e / 8))) & 3u;
+    int P = (2 * code_at(a, e) + int(s & 1u)) << (s >> 1);
+    sparse += float(P) * F32(a8).v[34 + j];
+  }
+  for (uint o = LANES / 2; o >= 1; o >>= 1) sparse += subgroupShuffleXor(sparse, o);
+
+  if (l == 0) {
+    float sc = F32(a8).v[0];
+    F32(p.out_ + uint64_t(slot) * p.outStride * 4).v[r] =
+        (float(acc) * sc + sparse) * bf16_at(p.scaleOut, uint(g));
+  }
+}

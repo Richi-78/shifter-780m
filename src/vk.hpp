@@ -74,6 +74,7 @@ public:
   void dispatch(const Pipeline &p, const void *push, uint32_t gx, uint32_t gy = 1,
                 uint32_t gz = 1);
   void barrier(); // compute -> compute/transfer memory barrier
+  void host_barrier(); // make shader/transfer writes visible to host reads
   void copy(const Buffer &src, std::size_t so, const Buffer &dst, std::size_t dof, std::size_t n);
   void submit_wait();
   // Timestamps (GPU ticks to ns), for profiling: write_ts(i) inside a recording.

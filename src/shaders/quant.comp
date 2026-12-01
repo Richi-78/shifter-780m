@@ -1,0 +1,127 @@
+#version 460
+// Shifter protected-A8 activation quantization (channel_quant.cuh), with the
+// optional signed H512 rotation and per-assignment input channel scale.
+// One workgroup per assignment (gl_WorkGroupID.x).
+//   v = x                      (x of this assignment: x + id*xStride)
+//   v = H512(v * signs)/sqrt(512)    if signs != 0
+//   v = v * scaleIn[row]       row = sel ? sel[id] : rowBase + id, then
+//                              row = scaleMap[row] when given (expert ->
+//                              input-scale segment; experts may share one)
+// then threshold = 6*RMS(v), doubled until at most 32 values exceed it; those
+// stay FP32 (sorted by column), the rest round-to-even to INT8 with
+// scale = max(peak/127, 1e-30).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t x, signs, scaleIn, sel, scaleMap, out_;
+  uint K, xStride, rowBase, outStride;
+} p;
+
+shared float v[4096];
+shared float red[8];
+shared uint redc[8];
+shared float thr, scl;
+shared uint cnt, slots;
+shared uint ocol[32];
+shared float oval[32];
+
+float block_sum(float s) {
+  s = subgroupAdd(s);
+  uint sg = gl_SubgroupID;
+  if (subgroupElect()) red[sg] = s;
+  barrier();
+  float t = 0;
+  for (uint i = 0; i < gl_NumSubgroups; ++i) t += red[i];
+  barrier();
+  return t;
+}
+
+void main() {
+  uint id = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x, K = p.K;
+  F32 x = F32(p.x + uint64_t(id) * p.xStride * 4);
+  for (uint c = tid; c < K; c += 256) {
+    float a = x.v[c];
+    if (p.signs != 0) a *= bf16_at(p.signs, c);
+    v[c] = a;
+  }
+  barrier();
+  if (p.signs != 0) {
+    for (uint h = 1; h < 512; h <<= 1) {
+      for (uint j = tid; j < K / 2; j += 256) {
+        uint i = (j / h) * 2 * h + (j % h);
+        float a = v[i], b = v[i + h];
+        v[i] = a + b;
+        v[i + h] = a - b;
+      }
+      barrier();
+    }
+  }
+  uint row = p.sel != 0 ? U32(p.sel).v[id] : p.rowBase + id;
+  if (p.scaleMap != 0) row = U32(p.scaleMap).v[row];
+  float norm = p.signs != 0 ? inversesqrt(512.0) : 1.0;
+  float e = 0;
+  for (uint c = tid; c < K; c += 256) {
+    float a = v[c] * norm * bf16_at(p.scaleIn, row * K + c);
+    v[c] = a;
+    e += a * a;
+  }
+  float energy = block_sum(e);
+  if (tid == 0) thr = 6.0 * sqrt(energy / float(K));
+  barrier();
+  for (int it = 0; it < 32; ++it) {
+    uint n = 0;
+    float peak = 0;
+    for (uint c = tid; c < K; c += 256) {
+      float a = abs(v[c]);
+      if (a > thr) ++n;
+      else peak = max(peak, a);
+    }
+    n = subgroupAdd(n);
+    peak = subgroupMax(peak);
+    if (subgroupElect()) { redc[gl_SubgroupID] = n; red[gl_SubgroupID] = peak; }
+    barrier();
+    if (tid == 0) {
+      uint total = 0;
+      float m = 0;
+      for (uint i = 0; i < gl_NumSubgroups; ++i) { total += redc[i]; m = max(m, red[i]); }
+      cnt = total;
+      scl = max(m / 127.0, 1e-30);
+      if (total > 32) thr *= 2.0;
+      slots = 0;
+    }
+    barrier();
+    if (cnt <= 32) break;
+  }
+  uint64_t base = p.out_ + uint64_t(id) * p.outStride;
+  I8 codes = I8(base + A8_CODES);
+  for (uint c = tid; c < K; c += 256) {
+    float a = v[c];
+    bool out_ = abs(a) > thr;
+    codes.v[c] = int8_t(out_ ? 0 : int(clamp(roundEven(a / scl), -127.0, 127.0)));
+    if (out_) {
+      uint s = atomicAdd(slots, 1u);
+      ocol[s] = c;
+      oval[s] = a;
+    }
+  }
+  barrier();
+  if (tid == 0) {
+    uint n = slots;
+    for (uint i = 1; i < n; ++i) {
+      uint c = ocol[i];
+      float a = oval[i];
+      uint j = i;
+      while (j > 0 && ocol[j - 1] > c) { ocol[j] = ocol[j - 1]; oval[j] = oval[j - 1]; --j; }
+      ocol[j] = c;
+      oval[j] = a;
+    }
+    F32 hdr = F32(base);
+    hdr.v[0] = scl;
+    U32(base).v[1] = n;
+    for (uint i = 0; i < n; ++i) {
+      U32(base).v[2 + i] = ocol[i];
+      hdr.v[34 + i] = oval[i];
+    }
+  }
+}

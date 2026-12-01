@@ -1,0 +1,52 @@
+#version 460
+// Router: softmax over E expert logits, top-K (ties -> lower index), weights
+// renormalized over the K. logits[E] is the shared-expert score: its sigmoid
+// goes to wts[K]. One workgroup of 256 threads (E = 256).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P { uint64_t logits, sel, wts; uint E, K; } p;
+shared float pv[256];
+shared float bv[8];
+shared uint bi[8];
+shared float total;
+void main() {
+  uint t = gl_LocalInvocationID.x;
+  F32 L = F32(p.logits);
+  float x = t < p.E ? L.v[t] : -1e30;
+  float m = subgroupMax(x);
+  if (subgroupElect()) bv[gl_SubgroupID] = m;
+  barrier();
+  m = bv[0];
+  for (uint i = 1; i < gl_NumSubgroups; ++i) m = max(m, bv[i]);
+  barrier();
+  float e = t < p.E ? exp(x - m) : 0.0;
+  pv[t] = e;
+  float s = subgroupAdd(e);
+  if (subgroupElect()) bv[gl_SubgroupID] = s;
+  barrier();
+  if (t == 0) { float z = 0; for (uint i = 0; i < gl_NumSubgroups; ++i) z += bv[i]; total = z; }
+  barrier();
+  float picked = 0;
+  for (uint k = 0; k < p.K; ++k) {
+    float v = pv[t];
+    float best = subgroupMax(v);
+    uint idx = subgroupMin(v == best ? t : 0xFFFFFFFFu);
+    if (subgroupElect()) { bv[gl_SubgroupID] = best; bi[gl_SubgroupID] = idx; }
+    barrier();
+    if (t == 0) {
+      float b = -1.0; uint id = 0xFFFFFFFFu;
+      for (uint i = 0; i < gl_NumSubgroups; ++i)
+        if (bv[i] > b || (bv[i] == b && bi[i] < id)) { b = bv[i]; id = bi[i]; }
+      U32(p.sel).v[k] = id;
+      F32(p.wts).v[k] = b;
+      pv[id] = -1.0;
+    }
+    barrier();
+  }
+  if (t == 0) {
+    float z = 0;
+    for (uint k = 0; k < p.K; ++k) z += F32(p.wts).v[k];
+    for (uint k = 0; k < p.K; ++k) F32(p.wts).v[k] /= z;
+    F32(p.wts).v[p.K] = sigmoid(L.v[p.E]);
+  }
+}

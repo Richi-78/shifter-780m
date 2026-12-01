@@ -1,0 +1,47 @@
+#version 460
+// Split-K decode attention. Workgroup (head, chunk) covers positions
+// [chunk*256, min(+256, n)). Thread t scores position t; thread d then
+// accumulates output dim d. Writes partial (max, sum, out[256]) per chunk.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t q, kcache, vcache, part;
+  uint nh, nkv, n, capacity, chunks;
+} p;
+shared float qs[256];
+shared float pr[256];
+shared float red[8];
+void main() {
+  uint h = gl_WorkGroupID.x, chunk = gl_WorkGroupID.y, t = gl_LocalInvocationID.x;
+  uint kvh = h / (p.nh / p.nkv);
+  qs[t] = F32(p.q).v[h * 256 + t];
+  barrier();
+  uint pos = chunk * 256 + t;
+  float score = -1e30;
+  if (pos < p.n) {
+    F16 K = F16(p.kcache + (uint64_t(kvh) * p.capacity + pos) * 512);
+    float s = 0;
+    for (uint i = 0; i < 256; ++i) s += qs[i] * float(K.v[i]);
+    score = s * inversesqrt(256.0);
+  }
+  float m = subgroupMax(score);
+  if (subgroupElect()) red[gl_SubgroupID] = m;
+  barrier();
+  m = red[0];
+  for (uint i = 1; i < gl_NumSubgroups; ++i) m = max(m, red[i]);
+  barrier();
+  float e = pos < p.n ? exp(score - m) : 0.0;
+  pr[t] = e;
+  float l = subgroupAdd(e);
+  if (subgroupElect()) red[gl_SubgroupID] = l;
+  barrier();
+  l = 0;
+  for (uint i = 0; i < gl_NumSubgroups; ++i) l += red[i];
+  uint count = min(256u, p.n - chunk * 256);
+  F16 V = F16(p.vcache + (uint64_t(kvh) * p.capacity + chunk * 256) * 512);
+  float o = 0;
+  for (uint i = 0; i < count; ++i) o += pr[i] * float(V.v[i * 256 + t]);
+  F32 part = F32(p.part + (uint64_t(h) * p.chunks + chunk) * 258 * 4);
+  if (t == 0) { part.v[0] = m; part.v[1] = l; }
+  part.v[2 + t] = o;
+}

@@ -1,0 +1,509 @@
+#include "model.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+namespace eng {
+
+namespace {
+// Push-constant blocks; field order and types mirror the shaders (scalar layout).
+struct QuantPush { uint64_t x, signs, scaleIn, sel, scaleMap, out; uint32_t K, xStride, rowBase, outStride; };
+struct GemvI8Push { uint64_t w, a8, scaleOut, out; uint32_t K, rows, a8Stride, outStride; };
+struct GemvSqPush { uint64_t w, a8, scaleOut, out, sel; uint32_t K, rowsPerExpert, a8Stride, outStride; };
+struct NormPush { uint64_t x, w, y, gate; uint32_t n, offset; float eps; };
+struct Bf16Push { uint64_t w, x, y; uint32_t K, rows; };
+struct ConvPush { uint64_t x, w, ring, y; uint32_t C, qkHeads, dk; float eps; };
+struct RecPush { uint64_t qkv, ab, alog, dtb, state, out; uint32_t qkHeads, vHeads; };
+struct PrepPush { uint64_t x, qnorm, knorm, q, kcache, vcache; uint32_t nh, nkv, pos, capacity, rot; float eps, theta; };
+struct AttnPush { uint64_t q, kcache, vcache, part; uint32_t nh, nkv, n, capacity, chunks; };
+struct MergePush { uint64_t part, gate, out; uint32_t chunks; };
+struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K; };
+struct SwigluPush { uint64_t gu, act; uint32_t F; };
+struct CombinePush { uint64_t x, y, wts; uint32_t n, K; };
+
+constexpr uint32_t A8Stride = 4608; // 512-byte header + up to 4096 codes
+constexpr uint32_t A8Slots = 16;
+constexpr uint32_t AttnChunk = 256;
+
+std::string L(uint32_t i) { return "text/layers/" + std::to_string(i) + "/"; }
+std::string T(uint32_t i) { return "text.layers." + std::to_string(i) + "."; }
+} // namespace
+
+Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv, Options o)
+    : ck_(gguf), opt_(o), gpu_(o.verbose) {
+  const auto &c = ck_.config();
+  auto mk = [&](const char *name, uint32_t push, std::vector<uint32_t> spec = {}) {
+    return gpu_.pipeline(spv / (std::string(name) + ".spv"), push, std::move(spec));
+  };
+  pipe_["quant"] = mk("quant", sizeof(QuantPush));
+  pipe_["gemv_i8"] = mk("gemv_i8", sizeof(GemvI8Push));
+  for (uint32_t bits : {4u, 5u, 6u})
+    for (uint32_t lanes : {16u, 32u})
+      pipe_["sq" + std::to_string(bits) + "_" + std::to_string(lanes)] =
+          mk("gemv_sq", sizeof(GemvSqPush), {bits, lanes});
+  pipe_["rmsnorm"] = mk("rmsnorm", sizeof(NormPush));
+  pipe_["gemv_bf16"] = mk("gemv_bf16", sizeof(Bf16Push));
+  pipe_["gdn_conv"] = mk("gdn_conv", sizeof(ConvPush));
+  pipe_["gdn_rec"] = mk("gdn_rec", sizeof(RecPush));
+  pipe_["attn_prep"] = mk("attn_prep", sizeof(PrepPush));
+  pipe_["attn"] = mk("attn", sizeof(AttnPush));
+  pipe_["attn_merge"] = mk("attn_merge", sizeof(MergePush));
+  pipe_["topk"] = mk("topk", sizeof(TopkPush));
+  pipe_["swiglu"] = mk("swiglu", sizeof(SwigluPush));
+  pipe_["combine"] = mk("combine", sizeof(CombinePush));
+
+  if (c.linKeyDim != 128 || c.linValueDim != 128 || c.headDim != 256 || c.experts != 256 ||
+      c.hidden % 512 || c.topK + 1 > A8Slots)
+    throw sq::Error("model geometry differs from the kernels' assumptions");
+
+  upload_weights();
+
+  // Scratch regions.
+  uint64_t at = 0;
+  auto region = [&](const char *name, uint64_t bytes) {
+    off_[name] = at;
+    at += (bytes + 255) & ~uint64_t(255);
+  };
+  const uint32_t H = c.hidden, F = c.expertFf;
+  const uint32_t maxChunks = (opt_.capacity + AttnChunk - 1) / AttnChunk;
+  region("x", H * 4);
+  region("xn", H * 4);
+  region("a8", uint64_t(A8Slots) * A8Stride);
+  region("big", 12288 * 4);
+  region("conv", 8192 * 4);
+  region("ab", 64 * 4);
+  region("gdn_o", 4096 * 4);
+  region("gated", 4096 * 4);
+  region("q", c.heads * 256 * 4);
+  region("part", uint64_t(c.heads) * maxChunks * 258 * 4);
+  region("attn_o", c.heads * 256 * 4);
+  region("tmp", H * 4);
+  region("rlog", (c.experts + 1) * 4);
+  region("sel", 16 * 4);
+  region("wts", 16 * 4);
+  region("gu", (c.topK + 1) * 2 * F * 4);
+  region("act", (c.topK + 1) * F * 4);
+  region("yd", (c.topK + 1) * H * 4);
+  scratch_ = gpu_.alloc(at, "scratch");
+
+  // Recurrent and attention state.
+  uint32_t gdnLayers = 0, attnLayers = 0;
+  for (bool full : c.fullAttention)
+    (full ? attnLayers : gdnLayers)++;
+  uint64_t gdnBytes = uint64_t(c.linValueHeads) * 128 * 128 * 4 + 3 * 8192 * 4;
+  uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2 * 2;
+  state_ = gpu_.alloc(gdnLayers * gdnBytes, "gdn state");
+  kv_ = gpu_.alloc(attnLayers * kvBytes, "kv cache");
+  io_ = gpu_.alloc_host(uint64_t(c.vocab) * 4 + H * 4 + 4096 + uint64_t(c.layers) * H * 4, "io");
+
+  auto emb = ck_.weight("text.token_embedding");
+  embed_ = ck_.tensor(emb.core).data;
+  embedScaleOut_ = ck_.bf16_vector(emb.outputScale);
+  embedScaleIn_ = ck_.bf16_vector(emb.inputScale);
+  reset();
+  if (opt_.verbose)
+    std::fprintf(stderr,
+                 "model: %u layers, weights %.2f GiB, state %.1f MiB, kv %.1f MiB (%u positions)\n",
+                 c.layers, gpu_.allocated() / 1073741824.0, state_.size / 1048576.0,
+                 kv_.size / 1048576.0, opt_.capacity);
+}
+
+Model::~Model() {
+  for (auto &[n, b] : weights_)
+    gpu_.free(b);
+  for (auto &[n, b] : scaleMaps_)
+    gpu_.free(b);
+  gpu_.free(scratch_);
+  gpu_.free(state_);
+  gpu_.free(kv_);
+  gpu_.free(io_);
+}
+
+void Model::upload_weights() {
+  std::vector<std::string> names;
+  const auto &m = ck_;
+  // Every text weight except the host-side embedding: core and companions.
+  auto add = [&](const std::string &t) {
+    if (!t.empty() && !weights_.count(t))
+      names.push_back(t), weights_[t] = {};
+  };
+  for (const char *top : {"text.final_norm", "text.output_head"}) {
+    auto &w = m.weight(top);
+    add(w.core), add(w.inputScale), add(w.outputScale), add(w.signs);
+  }
+  for (uint32_t i = 0; i < m.config().layers; ++i) {
+    std::string p = T(i);
+    std::vector<std::string> ws = {p + "input_norm", p + "post_attention_norm", p + "moe.router",
+                                   p + "moe.experts.0.gate", p + "moe.experts.0.down",
+                                   p + "moe.shared.gate", p + "moe.shared.down"};
+    if (m.config().fullAttention[i])
+      for (auto s : {"attention.query", "attention.output", "attention.query_norm",
+                     "attention.key_norm"})
+        ws.push_back(p + s);
+    else
+      for (auto s : {"gdn.query", "gdn.output", "gdn.a_projection", "gdn.a_log", "gdn.dt_bias",
+                     "gdn.convolution", "gdn.norm"})
+        ws.push_back(p + s);
+    for (auto &n : ws) {
+      auto &w = m.weight(n);
+      add(w.core), add(w.inputScale), add(w.outputScale), add(w.signs);
+    }
+  }
+  for (uint32_t i = 0; i < m.config().layers; ++i)
+    for (auto s : {"moe.experts.0.gate", "moe.experts.0.down"}) {
+      auto &w = m.weight(T(i) + s);
+      auto map = expert_scale_rows(w);
+      vk::Buffer b = gpu_.alloc(map.size() * 4, "scale map");
+      gpu_.upload(b, 0, map.data(), map.size() * 4);
+      scaleMaps_[w.name] = b;
+    }
+  for (auto &n : names) {
+    auto b = m.tensor(n);
+    vk::Buffer buf = gpu_.alloc(b.size + 64, n.c_str());
+    gpu_.upload(buf, 0, b.data, b.size);
+    weights_[n] = buf;
+  }
+}
+
+// Expert -> input-scale row for a stacked expert weight. Each expert's rows
+// must lie inside one segment; several experts may share a segment.
+std::vector<uint32_t> Model::expert_scale_rows(const sq::Weight &w) const {
+  const uint32_t experts = ck_.config().experts;
+  const uint64_t rows = w.n / experts;
+  std::vector<uint32_t> map(experts);
+  for (uint32_t e = 0; e < experts; ++e) {
+    bool found = false;
+    for (auto &s : w.segments)
+      if (s.begin <= e * rows && (e + 1) * rows <= s.end) {
+        map[e] = s.scaleIndex;
+        found = true;
+      }
+    if (!found)
+      throw sq::Error("expert " + std::to_string(e) + " straddles input-scale segments in " + w.name);
+  }
+  return map;
+}
+
+uint64_t Model::scale_map(const sq::Weight &w) {
+  auto it = scaleMaps_.find(w.name);
+  if (it == scaleMaps_.end())
+    throw sq::Error("no scale map for " + w.name);
+  return it->second.address;
+}
+
+uint64_t Model::addr(const std::string &tensor) {
+  auto it = weights_.find(tensor);
+  if (it == weights_.end() || !it->second.buffer)
+    throw sq::Error("weight not resident: " + tensor);
+  return it->second.address;
+}
+
+void Model::reset() {
+  pos_ = 0;
+  gpu_.fill_zero(state_);
+  gpu_.fill_zero(kv_);
+}
+
+void Model::stamp(const char *what) {
+  if (!opt_.timing)
+    return;
+  gpu_.write_ts(uint32_t(stamps_.size()));
+  stamps_.push_back(what);
+}
+
+void Model::record_quant(uint64_t x, uint64_t signs, uint64_t scaleIn, uint64_t sel, uint32_t K,
+                         uint32_t xStride, uint32_t rowBase, uint32_t slot, uint32_t count,
+                         uint64_t scaleMap) {
+  QuantPush q{x, signs, scaleIn, sel, scaleMap,
+              scratch_.address + off_["a8"] + uint64_t(slot) * A8Stride,
+              K, xStride, rowBase, A8Stride};
+  gpu_.dispatch(pipe_["quant"], q, count);
+}
+
+void Model::record_norm(uint64_t x, const std::string &param, uint64_t y, uint32_t n,
+                        uint32_t rows, bool offset, uint64_t gate) {
+  NormPush p{x, addr(ck_.param_tensor(param)), y, gate, n, offset ? 1u : 0u, ck_.config().eps};
+  gpu_.dispatch(pipe_["rmsnorm"], p, rows);
+}
+
+// A whole INT8 weight applied to `in` (FP32), all rows, into `out`.
+// One A8 record per input-scale segment (slots slotBase...).
+void Model::record_linear(const std::string &name, uint64_t in, uint64_t out, uint32_t slotBase) {
+  const sq::Weight &w = ck_.weight(name);
+  if (w.codec != sq::Codec::I8 || w.rotated)
+    throw sq::Error("record_linear expects unrotated INT8: " + name);
+  uint32_t nseg = uint32_t(w.segments.size());
+  for (uint32_t s = 0; s < nseg; ++s)
+    if (w.segments[s].scaleIndex != s)
+      throw sq::Error("unexpected segment order in " + name);
+  record_quant(in, 0, addr(w.inputScale), 0, uint32_t(w.k), 0, 0, slotBase, nseg);
+  gpu_.barrier();
+  for (uint32_t s = 0; s < nseg; ++s) {
+    const auto &seg = w.segments[s];
+    uint32_t rows = uint32_t(seg.end - seg.begin);
+    GemvI8Push p{addr(w.core) + seg.begin * w.k,
+                 scratch_.address + off_["a8"] + uint64_t(slotBase + s) * A8Stride,
+                 addr(w.outputScale) + seg.begin * 2, out + seg.begin * 4,
+                 uint32_t(w.k), rows, 0, 0};
+    gpu_.dispatch(pipe_["gemv_i8"], p, (rows + 3) / 4);
+  }
+}
+
+// SQ pipeline for a weight: bits from its codec, 16 lanes per row when a row
+// has fewer than 32 blocks (K = 512).
+const vk::Pipeline &Model::sq_pipe(const sq::Weight &w) {
+  int bits = sq::codec_bits(w.codec);
+  if (bits < 4 || bits > 6 || (w.k != 512 && w.k % 1024))
+    throw sq::Error("no SQ kernel for " + w.name);
+  bool narrow = w.k == 512 || std::getenv("ENGINE_FORCE16");
+  return pipe_["sq" + std::to_string(bits) + (narrow ? "_16" : "_32")];
+}
+
+void Model::record_layer(uint32_t i) {
+  const auto &c = ck_.config();
+  const uint64_t S = scratch_.address;
+  auto R = [&](const char *n) { return S + off_[n]; };
+  const uint32_t H = c.hidden;
+  std::string p = T(i);
+
+  record_norm(R("x"), L(i) + "input_norm", R("xn"), H, 1, true);
+  gpu_.barrier();
+  stamp("norm");
+  if (!c.fullAttention[i]) {
+    uint32_t g = 0;
+    for (uint32_t j = 0; j < i; ++j)
+      g += !c.fullAttention[j];
+    uint64_t st = state_.address + uint64_t(g) * (uint64_t(c.linValueHeads) * 128 * 128 * 4 + 3 * 8192 * 4);
+    uint64_t ring = st + uint64_t(c.linValueHeads) * 128 * 128 * 4;
+    record_linear(p + "gdn.query", R("xn"), R("big"), 0);
+    Bf16Push ab{addr(p + "gdn.a_projection"), R("xn"), R("ab"), H, 2 * c.linValueHeads};
+    gpu_.dispatch(pipe_["gemv_bf16"], ab, (2 * c.linValueHeads + 3) / 4);
+    gpu_.barrier();
+    stamp("gdn.in");
+    uint32_t C = 2 * c.linKeyHeads * 128 + c.linValueHeads * 128;
+    ConvPush cv{R("big"), addr(p + "gdn.convolution"), ring, R("conv"), C, c.linKeyHeads, 128, c.eps};
+    gpu_.dispatch(pipe_["gdn_conv"], cv, C / 128);
+    gpu_.barrier();
+    RecPush rc{R("conv"), R("ab"), addr(p + "gdn.a_log"), addr(p + "gdn.dt_bias"), st, R("gdn_o"),
+               c.linKeyHeads, c.linValueHeads};
+    gpu_.dispatch(pipe_["gdn_rec"], rc, c.linValueHeads);
+    gpu_.barrier();
+    record_norm(R("gdn_o"), L(i) + "gdn/norm", R("gated"), 128, c.linValueHeads, false,
+                R("big") + uint64_t(C) * 4);
+    gpu_.barrier();
+    stamp("gdn.core");
+    record_linear(p + "gdn.output", R("gated"), R("tmp"), 0);
+    gpu_.barrier();
+    stamp("gdn.out");
+  } else {
+    uint32_t a = 0;
+    for (uint32_t j = 0; j < i; ++j)
+      a += c.fullAttention[j];
+    uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2;
+    uint64_t kc = kv_.address + uint64_t(a) * 2 * kvBytes, vc = kc + kvBytes;
+    record_linear(p + "attention.query", R("xn"), R("big"), 0);
+    gpu_.barrier();
+    stamp("attn.in");
+    PrepPush pp{R("big"), addr(ck_.param_tensor(L(i) + "attention/query_norm")),
+                addr(ck_.param_tensor(L(i) + "attention/key_norm")), R("q"), kc, vc,
+                c.heads, c.kvHeads, pos_, opt_.capacity, c.rotaryDim, c.eps, c.ropeTheta};
+    gpu_.dispatch(pipe_["attn_prep"], pp, c.heads + 2 * c.kvHeads);
+    gpu_.barrier();
+    uint32_t n = pos_ + 1, chunks = (n + AttnChunk - 1) / AttnChunk;
+    AttnPush at{R("q"), kc, vc, R("part"), c.heads, c.kvHeads, n, opt_.capacity, chunks};
+    gpu_.dispatch(pipe_["attn"], at, c.heads, chunks);
+    gpu_.barrier();
+    MergePush mg{R("part"), R("big") + uint64_t(c.heads * 256 + c.kvHeads * 256) * 4, R("attn_o"), chunks};
+    gpu_.dispatch(pipe_["attn_merge"], mg, c.heads);
+    gpu_.barrier();
+    stamp("attn.core");
+    record_linear(p + "attention.output", R("attn_o"), R("tmp"), 0);
+    gpu_.barrier();
+    stamp("attn.out");
+  }
+  CombinePush add{R("x"), R("tmp"), 0, H, 0};
+  gpu_.dispatch(pipe_["combine"], add, (H + 255) / 256);
+  gpu_.barrier();
+
+  // MoE.
+  record_norm(R("x"), L(i) + "post_attention_norm", R("xn"), H, 1, true);
+  gpu_.barrier();
+  Bf16Push rt{addr(p + "moe.router"), R("xn"), R("rlog"), H, c.experts + 1};
+  gpu_.dispatch(pipe_["gemv_bf16"], rt, (c.experts + 1 + 3) / 4);
+  gpu_.barrier();
+  TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, c.topK};
+  gpu_.dispatch(pipe_["topk"], tk, 1);
+  gpu_.barrier();
+  stamp("router");
+  const sq::Weight &gw = ck_.weight(p + "moe.experts.0.gate");
+  const sq::Weight &dw = ck_.weight(p + "moe.experts.0.down");
+  const sq::Weight &sg = ck_.weight(p + "moe.shared.gate");
+  const sq::Weight &sd = ck_.weight(p + "moe.shared.down");
+  const uint32_t F = c.expertFf, E = c.topK;
+  record_quant(R("xn"), addr(gw.signs), addr(gw.inputScale), R("sel"), H, 0, 0, 0, E,
+               scale_map(gw));
+  gpu_.barrier();
+  stamp("moe.quant1");
+  GemvSqPush gu{addr(gw.core), S + off_["a8"], addr(gw.outputScale), R("gu"), R("sel"),
+                H, 2 * F, A8Stride, 2 * F};
+  gpu_.dispatch(sq_pipe(gw), gu, 2 * F / 4, E);
+  // Shared expert: generic segment handling (layouts differ between layers).
+  record_linear(sg.name, R("xn"), R("gu") + uint64_t(E) * 2 * F * 4, E);
+  gpu_.barrier();
+  stamp("moe.gateup");
+  SwigluPush sw{R("gu"), R("act"), F};
+  gpu_.dispatch(pipe_["swiglu"], sw, (F + 255) / 256, E + 1);
+  gpu_.barrier();
+  record_quant(R("act"), addr(dw.signs), addr(dw.inputScale), R("sel"), F, F, 0, 0, E,
+               scale_map(dw));
+  gpu_.barrier();
+  stamp("moe.quant2");
+  GemvSqPush dn{addr(dw.core), S + off_["a8"], addr(dw.outputScale), R("yd"), R("sel"),
+                F, H, A8Stride, H};
+  gpu_.dispatch(sq_pipe(dw), dn, H / 8, E);
+  record_linear(sd.name, R("act") + uint64_t(E) * F * 4, R("yd") + uint64_t(E) * H * 4, E);
+  gpu_.barrier();
+  stamp("moe.down");
+  CombinePush cb{R("x"), R("yd"), R("wts"), H, E};
+  gpu_.dispatch(pipe_["combine"], cb, (H + 255) / 256);
+  gpu_.barrier();
+}
+
+std::vector<float> Model::probe(const std::string &name, uint32_t expert,
+                                const std::vector<float> &input) {
+  const sq::Weight &w = ck_.weight(name);
+  const uint64_t S = scratch_.address;
+  bool stacked = w.name.find(".moe.experts.") != std::string::npos;
+  uint32_t rows = stacked ? uint32_t(w.n / ck_.config().experts) : uint32_t(w.n);
+  uint32_t scaleRow = stacked ? expert_scale_rows(w)[expert] : 0;
+  if (input.size() != w.k || (!stacked && expert))
+    throw sq::Error("probe: bad expert or input size");
+  std::memcpy(io_.map, input.data(), input.size() * 4);
+  U32Set(expert);
+  gpu_.begin();
+  gpu_.copy(io_, 0, scratch_, off_["big"], w.k * 4);
+  gpu_.barrier();
+  record_quant(S + off_["big"], w.rotated ? addr(w.signs) : 0, addr(w.inputScale), 0,
+               uint32_t(w.k), 0, scaleRow, 0, 1);
+  gpu_.barrier();
+  uint64_t outOff = uint64_t(w.k) * 4 + 256;
+  if (w.codec == sq::Codec::I8) {
+    GemvI8Push p{addr(w.core) + uint64_t(expert) * rows * w.k, S + off_["a8"],
+                 addr(w.outputScale) + uint64_t(expert) * rows * 2, io_.address + outOff,
+                 uint32_t(w.k), rows, 0, 0};
+    gpu_.dispatch(pipe_["gemv_i8"], p, (rows + 3) / 4);
+  } else {
+    GemvSqPush p{addr(w.core), S + off_["a8"], addr(w.outputScale), io_.address + outOff,
+                 0, uint32_t(w.k), rows, A8Stride, 0};
+    // slot 0 holds the record; expert selects the weight rows through sel.
+    p.sel = S + off_["sel"];
+    gpu_.dispatch(sq_pipe(w), p, (w.k == 512 || std::getenv("ENGINE_FORCE16")) ? rows / 8 : rows / 4, 1);
+  }
+  gpu_.host_barrier();
+  gpu_.submit_wait();
+  std::vector<float> out(rows);
+  std::memcpy(out.data(), static_cast<const char *>(io_.map) + outOff, rows * 4);
+  return out;
+}
+
+std::vector<float> Model::layer_once(uint32_t layer, const std::vector<float> &x,
+                                     std::vector<uint32_t> *experts) {
+  const uint32_t H = ck_.config().hidden;
+  std::memcpy(io_.map, x.data(), H * 4);
+  gpu_.begin();
+  gpu_.copy(io_, 0, scratch_, off_["x"], H * 4);
+  gpu_.barrier();
+  record_layer(layer);
+  gpu_.copy(scratch_, off_["x"], io_, 0, H * 4);
+  gpu_.copy(scratch_, off_["sel"], io_, H * 4, 64);
+  gpu_.copy(scratch_, off_["tmp"], io_, H * 4 + 256, H * 4);
+  gpu_.host_barrier();
+  gpu_.submit_wait();
+  std::vector<float> out(H);
+  std::memcpy(out.data(), io_.map, H * 4);
+  lastMixer_.resize(H);
+  std::memcpy(lastMixer_.data(), static_cast<const char *>(io_.map) + H * 4 + 256, H * 4);
+  if (experts) {
+    experts->resize(ck_.config().topK);
+    std::memcpy(experts->data(), static_cast<const char *>(io_.map) + H * 4, experts->size() * 4);
+  }
+  return out;
+}
+
+void Model::U32Set(uint32_t expert) {
+  // sel[0] = expert, for probes.
+  gpu_.upload(scratch_, off_["sel"], &expert, 4);
+}
+
+std::vector<float> Model::step(uint32_t token, int stopAfter) {
+  const auto &c = ck_.config();
+  if (pos_ >= opt_.capacity)
+    throw sq::Error("context capacity exhausted");
+  if (token >= c.vocab)
+    throw sq::Error("token id out of range");
+  const uint32_t H = c.hidden;
+  std::vector<float> x(H);
+  const int8_t *row = reinterpret_cast<const int8_t *>(embed_) + uint64_t(token) * H;
+  for (uint32_t k = 0; k < H; ++k)
+    x[k] = float(row[k]) * embedScaleOut_[token] * embedScaleIn_[k];
+  std::memcpy(io_.map, x.data(), H * 4);
+
+  const uint64_t S = scratch_.address;
+  stamps_.clear();
+  gpu_.begin();
+  stamp("start");
+  gpu_.copy(io_, 0, scratch_, off_["x"], H * 4);
+  gpu_.barrier();
+  uint32_t last = stopAfter >= 0 ? uint32_t(stopAfter) : c.layers - 1;
+  const uint64_t traceOff = H * 4 + 256 + uint64_t(c.vocab) * 4;
+  for (uint32_t i = 0; i <= last; ++i) {
+    record_layer(i);
+    if (opt_.trace)
+      gpu_.copy(scratch_, off_["x"], io_, traceOff + uint64_t(i) * H * 4, H * 4);
+  }
+  uint64_t logitsOff = H * 4 + 256;
+  if (stopAfter >= 0) {
+    gpu_.copy(scratch_, off_["x"], io_, 0, H * 4);
+  } else {
+    record_norm(S + off_["x"], "text/final_norm", S + off_["xn"], H, 1, true);
+    gpu_.barrier();
+    const sq::Weight &hw = ck_.weight("text.output_head");
+    record_quant(S + off_["xn"], addr(hw.signs), addr(hw.inputScale), 0, H, 0, 0, 0, 1);
+    gpu_.barrier();
+    uint32_t headRows = uint32_t(hw.n);
+    if (const char *e = std::getenv("ENGINE_HEAD_ROWS"))
+      headRows = uint32_t(std::stoul(e));
+    GemvSqPush hd{addr(hw.core), S + off_["a8"], addr(hw.outputScale), io_.address + logitsOff, 0,
+                  H, headRows, A8Stride, 0};
+    gpu_.dispatch(sq_pipe(hw), hd, headRows / 4, 1);
+    stamp("head");
+  }
+  gpu_.host_barrier();
+  gpu_.submit_wait();
+  ++pos_;
+
+  if (opt_.timing) {
+    auto ts = gpu_.read_ts(uint32_t(stamps_.size()));
+    timing_.clear();
+    for (std::size_t k = 1; k < stamps_.size(); ++k)
+      timing_[stamps_[k]] += (ts[k] - ts[k - 1]) / 1e6;
+    timing_["total"] = ts.back() / 1e6;
+  }
+  if (opt_.trace) {
+    trace_.resize(uint64_t(last + 1) * H);
+    std::memcpy(trace_.data(), static_cast<const char *>(io_.map) + traceOff, trace_.size() * 4);
+  }
+  if (stopAfter >= 0) {
+    std::vector<float> out(H);
+    std::memcpy(out.data(), io_.map, H * 4);
+    return out;
+  }
+  std::vector<float> logits(c.vocab);
+  std::memcpy(logits.data(), static_cast<const char *>(io_.map) + logitsOff, uint64_t(c.vocab) * 4);
+  return logits;
+}
+
+} // namespace eng

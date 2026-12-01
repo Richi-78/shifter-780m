@@ -306,6 +306,7 @@ class Model:
         return bool(abs(np.mean(w)) < 0.5)  # stored as (w - 1): zero-centred
 
     def reset(self):
+        self.trace = None
         self.pos = 0
         self.kv = {}
         self.conv = {}
@@ -418,6 +419,8 @@ class Model:
             x = x + (self.gdn(i, h) if t == "linear_attention" else self.attention(i, h))
             h = self.norm(f"text/layers/{i}/post_attention_norm", x)
             x = x + self.moe(i, h)
+            if self.trace is not None:
+                self.trace.append(x.copy())
             if upto == i:
                 self.pos += 1
                 return x

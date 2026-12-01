@@ -1,0 +1,29 @@
+#version 460
+// y[row] = x[row] / sqrt(mean(x^2) + eps) * (w + offset); one workgroup per row.
+// gated != 0: GDN norm, y *= silu(gate[row]).  addTo != 0: also write x into
+// nothing; residual handling is separate.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t x, w, y, gate;
+  uint n, offset;
+  float eps;
+} p;
+shared float red[8];
+void main() {
+  uint row = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+  F32 x = F32(p.x + uint64_t(row) * p.n * 4), y = F32(p.y + uint64_t(row) * p.n * 4);
+  float s = 0;
+  for (uint i = tid; i < p.n; i += 256) { float a = x.v[i]; s += a * a; }
+  s = subgroupAdd(s);
+  if (subgroupElect()) red[gl_SubgroupID] = s;
+  barrier();
+  float t = 0;
+  for (uint i = 0; i < gl_NumSubgroups; ++i) t += red[i];
+  float inv = inversesqrt(t / float(p.n) + p.eps);
+  for (uint i = tid; i < p.n; i += 256) {
+    float v = x.v[i] * inv * (bf16_at(p.w, i) + float(p.offset));
+    if (p.gate != 0) v *= silu(F32(p.gate + uint64_t(row) * p.n * 4).v[i]);
+    y.v[i] = v;
+  }
+}

@@ -1,0 +1,82 @@
+// Qwen3.6-35B-A3B decode on Vulkan from a Shifter SQ4 checkpoint.
+#pragma once
+
+#include "checkpoint.hpp"
+#include "vk.hpp"
+
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace eng {
+
+struct Options {
+  uint32_t capacity = 8192; // KV positions
+  bool verbose = false;
+  bool timing = false; // per-stage GPU timestamps
+  bool trace = false;  // keep the residual after every layer (last_trace)
+};
+
+class Model {
+public:
+  Model(const std::filesystem::path &gguf, const std::filesystem::path &spvDir, Options o);
+  ~Model();
+
+  const sq::Config &config() const { return ck_.config(); }
+  const sq::Checkpoint &checkpoint() const { return ck_; }
+  uint32_t position() const { return pos_; }
+  uint32_t capacity() const { return opt_.capacity; }
+  void reset();
+  // Debug: run one layer at position() on residual x (state as it stands).
+  std::vector<float> layer_once(uint32_t layer, const std::vector<float> &x,
+                                std::vector<uint32_t> *experts = nullptr);
+  // Debug: one projection (A8 quant + GEMV) of weight `name`, expert slice
+  // `expert` (its input-scale segment), on an FP32 input.
+  std::vector<float> probe(const std::string &name, uint32_t expert, const std::vector<float> &input);
+  // Feed one token at position(); returns the logits (vocab floats). With
+  // stopAfter >= 0, returns the residual stream after that layer instead
+  // (debug), and the position still advances.
+  std::vector<float> step(uint32_t token, int stopAfter = -1);
+  // GPU time of the last step in ms, by stage, when Options::timing is set.
+  std::map<std::string, double> last_timing() const { return timing_; }
+  const std::vector<float> &last_trace() const { return trace_; }
+
+private:
+  struct Seg;
+  uint64_t addr(const std::string &tensor);
+  void upload_weights();
+  void record_layer(uint32_t layer);
+  void record_linear(const std::string &weight, uint64_t in, uint64_t out, uint32_t slotBase);
+  void record_quant(uint64_t x, uint64_t signs, uint64_t scaleIn, uint64_t sel, uint32_t K,
+                    uint32_t xStride, uint32_t rowBase, uint32_t slot, uint32_t count,
+                    uint64_t scaleMap = 0);
+  std::vector<uint32_t> expert_scale_rows(const sq::Weight &w) const;
+  uint64_t scale_map(const sq::Weight &w);
+  void record_norm(uint64_t x, const std::string &param, uint64_t y, uint32_t n, uint32_t rows,
+                   bool offset, uint64_t gate = 0);
+  void stamp(const char *what);
+  void U32Set(uint32_t expert);
+  const vk::Pipeline &sq_pipe(const sq::Weight &w);
+
+  sq::Checkpoint ck_;
+  Options opt_;
+  vk::Gpu gpu_;
+  std::map<std::string, vk::Pipeline> pipe_;
+  std::map<std::string, vk::Buffer> weights_;
+  std::map<std::string, vk::Buffer> scaleMaps_; // expert -> input-scale row
+  vk::Buffer scratch_, state_, kv_, io_;
+  std::map<std::string, uint64_t> off_; // scratch regions (byte offsets)
+  uint32_t pos_ = 0;
+  std::vector<std::string> stamps_;
+  std::map<std::string, double> timing_;
+  std::vector<float> trace_;
+ public:
+  std::vector<float> lastMixer_; // layer_once: attention/GDN output
+ private:
+  // Embedding stays on the host: one INT8 row per token.
+  const uint8_t *embed_ = nullptr;
+  std::vector<float> embedScaleOut_, embedScaleIn_;
+};
+
+} // namespace eng

@@ -304,6 +304,18 @@ void Gpu::barrier() {
   vkCmdPipelineBarrier2(cmd_, &di);
 }
 
+void Gpu::host_barrier() {
+  VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+  mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+  mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+  mb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+  mb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+  VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+  di.memoryBarrierCount = 1;
+  di.pMemoryBarriers = &mb;
+  vkCmdPipelineBarrier2(cmd_, &di);
+}
+
 void Gpu::copy(const Buffer &src, std::size_t so, const Buffer &dst, std::size_t dof, std::size_t n) {
   VkBufferCopy c{so, dof, n};
   vkCmdCopyBuffer(cmd_, src.buffer, dst.buffer, 1, &c);
@@ -337,6 +349,7 @@ void Gpu::download(const Buffer &src, std::size_t offset, void *dst, std::size_t
     std::size_t step = std::min(n, staging_.size);
     begin();
     copy(src, offset, staging_, 0, step);
+    host_barrier();
     submit_wait();
     std::memcpy(p, staging_.map, step);
     p += step;

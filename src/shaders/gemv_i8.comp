@@ -1,0 +1,42 @@
+#version 460
+// INT8-per-channel projection against an A8 activation record:
+//   y[r] = (scale * sum_k W[r,k]*code[k] + sum_outliers W[r,c]*v_c) * scaleOut[r]
+// One row per 32-lane subgroup, four rows per workgroup. K % 512 == 0.
+// gl_WorkGroupID.y selects a batch column: weights are shared, the A8 record,
+// and output advance by a8Stride / outStride.
+#include "common.glsl"
+layout(local_size_x = 128) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t w, a8, scaleOut, out_;
+  uint K, rows, a8Stride, outStride;
+} p;
+
+void main() {
+  uint lane = gl_SubgroupInvocationID;
+  uint row = gl_WorkGroupID.x * 4 + gl_SubgroupID;
+  if (row >= p.rows) return;
+  uint64_t a8 = p.a8 + uint64_t(gl_WorkGroupID.y) * p.a8Stride;
+  uint words = p.K / 16; // uvec4 per row
+  V4 W = V4(p.w + uint64_t(row) * p.K);
+  V4 X = V4(a8 + A8_CODES);
+  int acc = 0;
+  for (uint i = lane; i < words; i += 32) {
+    uvec4 w = W.v[i], x = X.v[i];
+    acc += dotPacked4x8EXT(int(w.x), int(x.x)) + dotPacked4x8EXT(int(w.y), int(x.y)) +
+           dotPacked4x8EXT(int(w.z), int(x.z)) + dotPacked4x8EXT(int(w.w), int(x.w));
+  }
+  acc = subgroupAdd(acc);
+  uint n = U32(a8).v[1];
+  float sparse = 0;
+  if (lane < n) {
+    uint c = U32(a8).v[2 + lane];
+    sparse = float(I8(p.w + uint64_t(row) * p.K).v[c]) * F32(a8).v[34 + lane];
+  }
+  sparse = subgroupAdd(sparse);
+  if (lane == 0) {
+    float s = F32(a8).v[0];
+    F32(p.out_ + uint64_t(gl_WorkGroupID.y) * p.outStride * 4).v[row] =
+        (float(acc) * s + sparse) * bf16_at(p.scaleOut, row);
+  }
+}

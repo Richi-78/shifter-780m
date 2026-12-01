@@ -1,0 +1,303 @@
+#include "checkpoint.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <cstring>
+#include <fcntl.h>
+#include <regex>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace sq {
+
+using json = nlohmann::json;
+
+int codec_bits(Codec c) {
+  switch (c) {
+  case Codec::SQ4: return 4;
+  case Codec::SQ5: return 5;
+  case Codec::SQ6: return 6;
+  case Codec::I8: return 8;
+  default: return 0;
+  }
+}
+
+std::size_t row_bytes(Codec c, uint64_t k) {
+  switch (c) {
+  case Codec::SQ4:
+  case Codec::SQ5:
+  case Codec::SQ6: return k / 32 * (4 * codec_bits(c) + 1);
+  case Codec::I8: return k;
+  case Codec::BF16: return k * 2;
+  case Codec::F32: return k * 4;
+  default: throw Error("row_bytes: unsupported codec");
+  }
+}
+
+namespace {
+Codec parse_codec(const std::string &s) {
+  if (s == "bf16") return Codec::BF16;
+  if (s == "fp32") return Codec::F32;
+  if (s == "int8-channel-v1" || s == "int8-channel-h512-v1") return Codec::I8;
+  if (s == "sq4-g8-a1s1-v1") return Codec::SQ4;
+  if (s == "sq5-g8-a1s1-v1") return Codec::SQ5;
+  if (s == "sq6-g8-a1s1-v1") return Codec::SQ6;
+  if (s == "resource") return Codec::Resource;
+  throw Error("unsupported codec " + s);
+}
+
+// The map's storage names for expert stacks differ from the GGUF's.
+std::string gguf_name(const std::string &name, uint32_t layers) {
+  static const std::regex re(R"((text|mtp)\.layers\.(\d+)\.moe\.experts\.0\.(gate|down)\.weight)");
+  std::smatch m;
+  if (!std::regex_match(name, m, re))
+    return name;
+  uint32_t layer = uint32_t(std::stoul(m[2])) + (m[1] == "mtp" ? layers : 0);
+  return "blk." + std::to_string(layer) + (m[3] == "gate" ? ".ffn_gate_up_exps.weight"
+                                                          : ".ffn_down_exps.weight");
+}
+
+struct Cursor {
+  const uint8_t *p, *end;
+  template <class T> T get() {
+    if (p + sizeof(T) > end)
+      throw Error("truncated GGUF header");
+    T v;
+    std::memcpy(&v, p, sizeof(T));
+    p += sizeof(T);
+    return v;
+  }
+  std::string str() {
+    auto n = get<uint64_t>();
+    if (p + n > end)
+      throw Error("truncated GGUF string");
+    std::string s(reinterpret_cast<const char *>(p), n);
+    p += n;
+    return s;
+  }
+  void skip_value(uint32_t kind) {
+    static const int sizes[] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
+    if (kind == 8) {
+      str();
+    } else if (kind == 9) {
+      auto sub = get<uint32_t>();
+      auto n = get<uint64_t>();
+      for (uint64_t i = 0; i < n; ++i)
+        skip_value(sub);
+    } else if (kind < 13) {
+      p += sizes[kind];
+    } else {
+      throw Error("unknown GGUF value type");
+    }
+  }
+};
+} // namespace
+
+Checkpoint::Checkpoint(const std::filesystem::path &path) {
+  fd_ = ::open(path.c_str(), O_RDONLY);
+  if (fd_ < 0)
+    throw Error("cannot open " + path.string());
+  struct stat st;
+  fstat(fd_, &st);
+  size_ = std::size_t(st.st_size);
+  void *m = mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd_, 0);
+  if (m == MAP_FAILED)
+    throw Error("mmap failed for " + path.string());
+  base_ = static_cast<const uint8_t *>(m);
+  parse_header();
+}
+
+Checkpoint::~Checkpoint() {
+  if (base_)
+    munmap(const_cast<uint8_t *>(base_), size_);
+  if (fd_ >= 0)
+    ::close(fd_);
+}
+
+void Checkpoint::parse_header() {
+  Cursor c{base_, base_ + size_};
+  if (std::memcmp(c.p, "GGUF", 4))
+    throw Error("not a GGUF file");
+  c.p += 4;
+  if (c.get<uint32_t>() != 3)
+    throw Error("GGUF version must be 3");
+  auto nt = c.get<uint64_t>(), nf = c.get<uint64_t>();
+  std::string schema, profile;
+  for (uint64_t i = 0; i < nf; ++i) {
+    auto key = c.str();
+    auto kind = c.get<uint32_t>();
+    if (kind == 8 && (key == "shifter.model_map" || key == "shifter.schema" ||
+                      key == "shifter.profile")) {
+      auto v = c.str();
+      if (key == "shifter.model_map") mapJson_ = std::move(v);
+      else if (key == "shifter.schema") schema = v;
+      else profile = v;
+    } else {
+      c.skip_value(kind);
+    }
+  }
+  if (schema != "shifter-ggml-0.1" || profile != "qwen35-mapped-sq")
+    throw Error("unsupported Shifter profile '" + profile + "' / schema '" + schema + "'");
+  for (uint64_t i = 0; i < nt; ++i) {
+    auto name = c.str();
+    auto rank = c.get<uint32_t>();
+    for (uint32_t r = 0; r < rank; ++r)
+      c.get<uint64_t>();
+    c.get<uint32_t>(); // type: the map's codec is authoritative
+    table_[name] = c.get<uint64_t>();
+  }
+  dataStart_ = (std::size_t(c.p - base_) + 31) / 32 * 32;
+  parse_map(mapJson_);
+}
+
+void Checkpoint::parse_map(const std::string &text) {
+  json m = json::parse(text);
+  if (m["contract"]["format_version"] != "ggml-qwen35-mapped-0.1" ||
+      m["contract"]["execution_profile"] != "protected-a8")
+    throw Error("unsupported model-map contract");
+  const json &c = m["model_components"]["text"]["config"];
+  Config &k = config_;
+  k.hidden = c["hidden_size"];
+  k.layers = c["num_hidden_layers"];
+  k.heads = c["num_attention_heads"];
+  k.kvHeads = c["num_key_value_heads"];
+  k.headDim = c["head_dim"];
+  k.rotaryDim = uint32_t(k.headDim * c["rope_parameters"]["partial_rotary_factor"].get<double>());
+  k.ropeTheta = c["rope_parameters"]["rope_theta"].get<float>();
+  k.linKeyHeads = c["linear_num_key_heads"];
+  k.linValueHeads = c["linear_num_value_heads"];
+  k.linKeyDim = c["linear_key_head_dim"];
+  k.linValueDim = c["linear_value_head_dim"];
+  k.convKernel = c["linear_conv_kernel_dim"];
+  k.experts = c["num_experts"];
+  k.topK = c["num_experts_per_tok"];
+  k.expertFf = c["moe_intermediate_size"];
+  k.sharedFf = c["shared_expert_intermediate_size"];
+  k.vocab = c["vocab_size"];
+  k.eps = c["rms_norm_eps"].get<float>();
+  for (auto &t : c["layer_types"])
+    k.fullAttention.push_back(t == "full_attention");
+
+  for (auto &e : m["storage"]) {
+    std::string name = e["name"];
+    auto g = gguf_name(name, k.layers);
+    auto it = table_.find(g);
+    if (it == table_.end())
+      throw Error("tensor missing from GGUF table: " + g);
+    uint64_t off = dataStart_ + it->second, bytes = e["bytes"];
+    if (off + bytes > size_)
+      throw Error("tensor beyond end of file: " + name);
+    storage_[name] = {off, bytes};
+  }
+  for (auto &w : m["weights"]) {
+    Weight x;
+    x.name = w["name"];
+    x.codec = parse_codec(w["codec"]);
+    x.core = w["core"];
+    auto &shape = w["shape"];
+    if (shape.size() == 2) {
+      x.n = shape[0];
+      x.k = shape[1];
+    } else {
+      x.n = 1;
+      x.k = shape[0];
+    }
+    if (w.contains("input_scale")) x.inputScale = w["input_scale"];
+    if (w.contains("output_scale")) x.outputScale = w["output_scale"];
+    if (w.contains("signs")) x.signs = w["signs"];
+    if (w.contains("rotation")) {
+      auto &r = w["rotation"];
+      if (r["block"] != 512 || r["kind"] != "normalized_signed_hadamard" ||
+          r["order"] != "signs_then_hadamard_then_input_scale")
+        throw Error("unsupported rotation on " + x.name);
+      x.rotated = true;
+    }
+    if (w.contains("quantization")) {
+      auto &q = w["quantization"];
+      if (q["group"] != 8 || q["append_bits"] != 1 || q["shift_bits"] != 1 ||
+          q["drop_lsb_bits"] != 0 || q["saturation"] != "none" ||
+          q["order"] != "append_then_shift" || q["base_signed"] != true ||
+          q["correction"] != "unsigned_append" || q["bits"] != codec_bits(x.codec))
+        throw Error("unsupported SQ reconstruction on " + x.name);
+    }
+    if (w.contains("input_scale_segments"))
+      for (auto &s : w["input_scale_segments"])
+        x.segments.push_back({s["begin"], s["end"], s["scale_index"]});
+    weights_[x.name] = std::move(x);
+  }
+  for (auto &[name, p] : m["parameters"].items()) {
+    if (p.contains("tensor")) {
+      paramTensor_[name] = p["tensor"];
+    } else {
+      std::vector<Part> parts;
+      for (auto &part : p["parts"])
+        parts.push_back({part["tensor"], part["range"][0], part["range"][1]});
+      params_[name] = std::move(parts);
+    }
+  }
+}
+
+Bytes Checkpoint::tensor(const std::string &name) const {
+  auto it = storage_.find(name);
+  if (it == storage_.end())
+    throw Error("no tensor " + name);
+  return {base_ + it->second.first, it->second.second};
+}
+
+const Weight &Checkpoint::weight(const std::string &name) const {
+  auto it = weights_.find(name);
+  if (it == weights_.end())
+    throw Error("no weight " + name);
+  return it->second;
+}
+
+std::vector<Slice> Checkpoint::slices(const std::string &param) const {
+  std::vector<Slice> out;
+  if (auto t = paramTensor_.find(param); t != paramTensor_.end()) {
+    const Weight &w = weight(t->second);
+    out.push_back({&w, 0, w.n});
+    return out;
+  }
+  auto it = params_.find(param);
+  if (it == params_.end())
+    throw Error("no parameter " + param);
+  for (auto &p : it->second) {
+    const Weight &w = weight(p.tensor);
+    if (p.e0 % w.k || p.e1 % w.k)
+      throw Error("parameter slice not row aligned: " + param);
+    out.push_back({&w, p.e0 / w.k, p.e1 / w.k});
+  }
+  return out;
+}
+
+const std::string &Checkpoint::param_tensor(const std::string &param) const {
+  auto it = paramTensor_.find(param);
+  if (it == paramTensor_.end())
+    throw Error("no whole-tensor parameter " + param);
+  return weight(it->second).core;
+}
+
+std::vector<float> Checkpoint::bf16_vector(const std::string &name) const {
+  Bytes b = tensor(name);
+  std::vector<float> v(b.size / 2);
+  for (std::size_t i = 0; i < v.size(); ++i) {
+    uint32_t u = uint32_t(b.data[2 * i] | (b.data[2 * i + 1] << 8)) << 16;
+    std::memcpy(&v[i], &u, 4);
+  }
+  return v;
+}
+
+std::vector<float> Checkpoint::f32_vector(const std::string &name) const {
+  Bytes b = tensor(name);
+  std::vector<float> v(b.size / 4);
+  std::memcpy(v.data(), b.data, b.size);
+  return v;
+}
+
+std::string Checkpoint::resource(const std::string &name) const {
+  Bytes b = tensor(name);
+  return std::string(reinterpret_cast<const char *>(b.data), b.size);
+}
+
+} // namespace sq

@@ -1,0 +1,11 @@
+#version 460
+// act[s][j] = silu(gu[s][j]) * gu[s][F + j] for each slot s (gl_WorkGroupID.y).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P { uint64_t gu, act; uint F; } p;
+void main() {
+  uint s = gl_WorkGroupID.y, j = gl_GlobalInvocationID.x;
+  if (j >= p.F) return;
+  F32 gu = F32(p.gu + uint64_t(s) * 2 * p.F * 4);
+  F32(p.act + uint64_t(s) * p.F * 4).v[j] = silu(gu.v[j]) * gu.v[p.F + j];
+}
