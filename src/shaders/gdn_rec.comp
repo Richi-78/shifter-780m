@@ -1,6 +1,8 @@
 #version 460
-// Gated delta rule, one token. Workgroup per value head h, thread j owns
-// column j of the state S[h][i][j] (i = key dim). Key/query head = h / group.
+// Gated delta rule, one token. Workgroup = (value head h, 32-column slice);
+// thread (j, part) owns state rows i in [part*32, part*32+32) of column j,
+// partial dot products are reduced over the four parts in shared memory.
+// S[h][i][j], i = key dim, j = value dim. Key/query head = h / group.
 //   S *= exp(g);  delta = (v - k.S) * beta;  S += k (x) delta;  o = q.S
 // g = -exp(A_log) * softplus(a + dt_bias), beta = sigmoid(b).
 #include "common.glsl"
@@ -10,30 +12,38 @@ layout(push_constant, scalar) uniform P {
   uint qkHeads, vHeads;
 } p;
 shared float kq[256];
+shared float red[4][32];
 void main() {
-  uint h = gl_WorkGroupID.x, j = gl_LocalInvocationID.x;
+  uint h = gl_WorkGroupID.x, slice = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
+  uint jl = tid & 31, part = tid >> 5, j = slice * 32 + jl, i0 = part * 32;
   uint kh = h / (p.vHeads / p.qkHeads);
   F32 qkv = F32(p.qkv);
-  kq[j] = qkv.v[kh * 128 + j];                       // q
-  kq[128 + j] = qkv.v[p.qkHeads * 128 + kh * 128 + j]; // k
+  kq[tid] = qkv.v[kh * 128 + tid];
+  kq[128 + tid] = qkv.v[p.qkHeads * 128 + kh * 128 + tid];
   barrier();
   float a = F32(p.ab).v[h], b = F32(p.ab).v[p.vHeads + h];
   float g = exp(-exp(F32(p.alog).v[h]) * softplus(a + F32(p.dtb).v[h]));
   float beta = sigmoid(b);
-  float v = qkv.v[2 * p.qkHeads * 128 + h * 128 + j];
   F32 S = F32(p.state + uint64_t(h) * 128 * 128 * 4);
-  float s[128];
+  float s[32];
   float kv = 0;
-  for (uint i = 0; i < 128; ++i) {
-    s[i] = S.v[i * 128 + j] * g;
-    kv += kq[128 + i] * s[i];
+  for (uint i = 0; i < 32; ++i) {
+    s[i] = S.v[(i0 + i) * 128 + j] * g;
+    kv += kq[128 + i0 + i] * s[i];
   }
+  red[part][jl] = kv;
+  barrier();
+  kv = red[0][jl] + red[1][jl] + red[2][jl] + red[3][jl];
+  float v = qkv.v[2 * p.qkHeads * 128 + h * 128 + j];
   float delta = (v - kv) * beta;
   float o = 0;
-  for (uint i = 0; i < 128; ++i) {
-    s[i] += kq[128 + i] * delta;
-    o += kq[i] * s[i];
-    S.v[i * 128 + j] = s[i];
+  for (uint i = 0; i < 32; ++i) {
+    s[i] += kq[128 + i0 + i] * delta;
+    o += kq[i0 + i] * s[i];
+    S.v[(i0 + i) * 128 + j] = s[i];
   }
-  F32(p.out_).v[h * 128 + j] = o;
+  barrier();
+  red[part][jl] = o;
+  barrier();
+  if (part == 0) F32(p.out_).v[h * 128 + j] = red[0][jl] + red[1][jl] + red[2][jl] + red[3][jl];
 }

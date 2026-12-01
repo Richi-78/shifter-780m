@@ -327,7 +327,7 @@ void Model::record_layer(uint32_t i) {
     gpu_.barrier();
     RecPush rc{R("conv"), R("ab"), addr(p + "gdn.a_log"), addr(p + "gdn.dt_bias"), st, R("gdn_o"),
                c.linKeyHeads, c.linValueHeads};
-    gpu_.dispatch(pipe_["gdn_rec"], rc, c.linValueHeads);
+    gpu_.dispatch(pipe_["gdn_rec"], rc, c.linValueHeads, 4);
     gpu_.barrier();
     record_norm(R("gdn_o"), L(i) + "gdn/norm", R("gated"), 128, c.linValueHeads, false,
                 R("big") + uint64_t(C) * 4);

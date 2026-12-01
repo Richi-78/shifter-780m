@@ -1,55 +1,42 @@
 #version 460
-// Router: softmax over E expert logits, top-K (ties -> lower index), weights
-// renormalized over the K. logits[E] is the shared-expert score: its sigmoid
-// goes to wts[K]. One workgroup of 256 threads (E = 256) per token: logits
-// [t][E+1], sel [t][K], wts [t][K+1].
+// Router: softmax over E = 256 expert logits, top-K (ties -> lower index),
+// weights renormalized over the K; logits[E] is the shared-expert score, its
+// sigmoid goes to wts[K]. One 32-lane subgroup per token (gl_WorkGroupID.x),
+// eight logits per lane, no barriers. logits [t][E+1], sel [t][K], wts [t][K+1].
 #include "common.glsl"
-layout(local_size_x = 256) in;
+layout(local_size_x = 32) in;
 layout(push_constant, scalar) uniform P { uint64_t logits, sel, wts; uint E, K; } p;
-shared float pv[256];
-shared float bv[8];
-shared uint bi[8];
-shared float total;
 void main() {
-  uint t = gl_LocalInvocationID.x, tok = gl_WorkGroupID.x;
+  uint lane = gl_SubgroupInvocationID, tok = gl_WorkGroupID.x;
   F32 L = F32(p.logits + uint64_t(tok) * (p.E + 1) * 4);
   U32 SEL = U32(p.sel + uint64_t(tok) * p.K * 4);
   F32 WTS = F32(p.wts + uint64_t(tok) * (p.K + 1) * 4);
-  float x = t < p.E ? L.v[t] : -1e30;
-  float m = subgroupMax(x);
-  if (subgroupElect()) bv[gl_SubgroupID] = m;
-  barrier();
-  m = bv[0];
-  for (uint i = 1; i < gl_NumSubgroups; ++i) m = max(m, bv[i]);
-  barrier();
-  float e = t < p.E ? exp(x - m) : 0.0;
-  pv[t] = e;
-  float s = subgroupAdd(e);
-  if (subgroupElect()) bv[gl_SubgroupID] = s;
-  barrier();
-  if (t == 0) { float z = 0; for (uint i = 0; i < gl_NumSubgroups; ++i) z += bv[i]; total = z; }
-  barrier();
-  float picked = 0;
+  float v[8];
+  float m = -1e30;
+  for (uint i = 0; i < 8; ++i) { v[i] = L.v[i * 32 + lane]; m = max(m, v[i]); }
+  m = subgroupMax(m);
+  // Softmax numerators; the common denominator cancels in the renormalization.
+  for (uint i = 0; i < 8; ++i) v[i] = exp(v[i] - m);
+  float z = 0, picked[8];
+  uint ids[8];
   for (uint k = 0; k < p.K; ++k) {
-    float v = pv[t];
-    float best = subgroupMax(v);
-    uint idx = subgroupMin(v == best ? t : 0xFFFFFFFFu);
-    if (subgroupElect()) { bv[gl_SubgroupID] = best; bi[gl_SubgroupID] = idx; }
-    barrier();
-    if (t == 0) {
-      float b = -1.0; uint id = 0xFFFFFFFFu;
-      for (uint i = 0; i < gl_NumSubgroups; ++i)
-        if (bv[i] > b || (bv[i] == b && bi[i] < id)) { b = bv[i]; id = bi[i]; }
-      SEL.v[k] = id;
-      WTS.v[k] = b;
-      pv[id] = -1.0;
-    }
-    barrier();
+    float best = -1.0;
+    uint bi = 0xFFFFFFFFu;
+    for (uint i = 0; i < 8; ++i)
+      if (v[i] > best) { best = v[i]; bi = i * 32 + lane; }
+    float g = subgroupMax(best);
+    uint id = subgroupMin(best == g ? bi : 0xFFFFFFFFu);
+    if (id % 32 == lane) v[id / 32] = -1.0;
+    picked[k] = g;
+    ids[k] = id;
+    z += g;
   }
-  if (t == 0) {
-    float z = 0;
-    for (uint k = 0; k < p.K; ++k) z += WTS.v[k];
-    for (uint k = 0; k < p.K; ++k) WTS.v[k] /= z;
-    WTS.v[p.K] = sigmoid(L.v[p.E]);
+  if (lane < p.K) {
+    float w = 0;
+    uint id = 0;
+    for (uint k = 0; k < 8; ++k) if (k == lane) { w = picked[k]; id = ids[k]; }
+    SEL.v[lane] = id;
+    WTS.v[lane] = w / z;
   }
+  if (lane == 0) WTS.v[p.K] = sigmoid(L.v[p.E]);
 }

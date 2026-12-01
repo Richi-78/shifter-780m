@@ -38,6 +38,14 @@ int code_at(uint a[7], uint e) {
   return int(v ^ sign) - int(sign);
 }
 
+// SQ4: two code bytes (four nibbles, element order low-high) -> four signed
+// INT8 lanes in element order. x = [b0, 0, b1, 0]; nibbles spread by <<4.
+uint sq4_expand(uint two) {
+  uint x = (two & 0xFFu) | ((two & 0xFF00u) << 8);
+  uint q = (x | (x << 4)) & 0x0F0F0F0Fu;
+  return q | ((q & 0x08080808u) * 30u); // sign-extend each nibble
+}
+
 void main() {
   uint lane = gl_SubgroupInvocationID;
   uint sub = lane / LANES, l = lane % LANES;
@@ -58,9 +66,14 @@ void main() {
     uint states = (a[BITS] & 0xFFu);
     for (uint gi = 0; gi < 4; ++gi) {
       uint q0 = 0, q1 = 0;
-      for (uint e = 0; e < 4; ++e) {
-        q0 |= (uint(code_at(a, gi * 8 + e)) & 0xFFu) << (8 * e);
-        q1 |= (uint(code_at(a, gi * 8 + 4 + e)) & 0xFFu) << (8 * e);
+      if (BITS == 4) {
+        q0 = sq4_expand(a[gi]);
+        q1 = sq4_expand(a[gi] >> 16);
+      } else {
+        for (uint e = 0; e < 4; ++e) {
+          q0 |= (uint(code_at(a, gi * 8 + e)) & 0xFFu) << (8 * e);
+          q1 |= (uint(code_at(a, gi * 8 + 4 + e)) & 0xFFu) << (8 * e);
+        }
       }
       uvec2 x = X.v[b * 4 + gi];
       int dot = dotPacked4x8EXT(int(q0), int(x.x)) + dotPacked4x8EXT(int(q1), int(x.y));
