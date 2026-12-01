@@ -16,8 +16,8 @@ struct Options {
   bool verbose = false;
   bool timing = false; // per-stage GPU timestamps
   bool trace = false;  // keep the residual after every layer (last_trace)
-  uint32_t chunk = 256; // prefill tokens per batch
-  uint32_t layersPerSubmit = 4; // prefill layers per GPU submission
+  uint32_t chunk = 1024; // prefill tokens per batch
+  uint32_t layersPerSubmit = 1; // prefill layers per GPU submission
 };
 
 class Model {
@@ -65,6 +65,7 @@ private:
                    bool offset, uint64_t gate = 0);
   void stamp(const char *what);
   void record_head();
+  void collect_timing();
   void alloc_batch();
   void batch_layer(uint32_t layer, uint32_t tokens, uint32_t pos0);
   void batch_linear(const std::string &weight, uint64_t in, uint32_t tokens, uint64_t y,

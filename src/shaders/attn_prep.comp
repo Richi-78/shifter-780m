@@ -7,7 +7,7 @@
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
-  uint64_t x, qnorm, knorm, q, kcache, vcache;
+  uint64_t x, qnorm, knorm, q, kcache, vcache, qh;
   uint nh, nkv, pos0, capacity, rot, xStride;
   float eps, theta;
 } p;
@@ -42,6 +42,9 @@ void main() {
     float c = cos(ang), sn = sin(ang);
     a = d < half_ ? vals[d] * c - vals[d + half_] * sn : vals[d] * c + vals[d - half_] * sn;
   }
-  if (isQ) F32(p.q + uint64_t(t) * p.nh * 256 * 4).v[h * 256 + d] = a;
+  if (isQ) {
+    F32(p.q + uint64_t(t) * p.nh * 256 * 4).v[h * 256 + d] = a;
+    if (p.qh != 0) F16(p.qh + (uint64_t(t) * p.nh * 256 + h * 256 + d) * 2).v[0] = float16_t(a);
+  }
   else F16(p.kcache + (uint64_t(h - p.nh) * p.capacity + pos) * 512).v[d] = float16_t(a);
 }

@@ -17,7 +17,7 @@ struct NormPush { uint64_t x, w, y, gate; uint32_t n, offset; float eps; };
 struct Bf16Push { uint64_t w, x, y; uint32_t K, rows; };
 struct ConvPush { uint64_t x, w, ring, y; uint32_t C, qkHeads, dk; float eps; };
 struct RecPush { uint64_t qkv, ab, alog, dtb, state, out; uint32_t qkHeads, vHeads; };
-struct PrepPush { uint64_t x, qnorm, knorm, q, kcache, vcache; uint32_t nh, nkv, pos0, capacity, rot, xStride; float eps, theta; };
+struct PrepPush { uint64_t x, qnorm, knorm, q, kcache, vcache, qh; uint32_t nh, nkv, pos0, capacity, rot, xStride; float eps, theta; };
 struct AttnPush { uint64_t q, kcache, vcache, part; uint32_t nh, nkv, n, capacity, chunks; };
 struct MergePush { uint64_t part, gate, out; uint32_t chunks, n0, gateStride, nh; };
 struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K; };
@@ -65,6 +65,7 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   pipe_["combine_moe"] = mk("combine_moe", sizeof(CombineMoePush));
   pipe_["gdn_conv_b"] = mk("gdn_conv_b", sizeof(ConvBPush));
   pipe_["gdn_rec_b"] = mk("gdn_rec_b", sizeof(RecBPush));
+  pipe_["attn_fa"] = mk("attn_fa", 64);
 
   if (c.linKeyDim != 128 || c.linValueDim != 128 || c.headDim != 256 || c.experts != 256 ||
       c.hidden % 512 || c.topK + 1 > A8Slots)
@@ -345,7 +346,7 @@ void Model::record_layer(uint32_t i) {
     gpu_.barrier();
     stamp("attn.in");
     PrepPush pp{R("big"), addr(ck_.param_tensor(L(i) + "attention/query_norm")),
-                addr(ck_.param_tensor(L(i) + "attention/key_norm")), R("q"), kc, vc,
+                addr(ck_.param_tensor(L(i) + "attention/key_norm")), R("q"), kc, vc, 0,
                 c.heads, c.kvHeads, pos_, opt_.capacity, c.rotaryDim, 0, c.eps, c.ropeTheta};
     gpu_.dispatch(pipe_["attn_prep"], pp, c.heads + 2 * c.kvHeads);
     gpu_.barrier();

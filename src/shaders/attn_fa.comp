@@ -1,0 +1,115 @@
+#version 460
+// Prefill attention with FP16 cooperative matrices. Workgroup = (16-token
+// query tile, KV head); its 8 subgroups are the 8 query heads sharing that KV
+// head, so each K/V block is fetched once for all of them.
+//   pass 1: S = Q K^T / 16 over causal key blocks -> per-row max m and sum l
+//   pass 2: P = exp(S - m) / l (FP16) and O += P V (FP32 accumulators)
+// Two passes avoid rescaling accumulator rows, which cooperative matrices
+// cannot address portably. Output: out[t][h*256+d] = O * sigmoid(gate).
+// q: FP16 [T][nh*256] (written by attn_prep); caches FP16 [kvh][pos][256].
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+layout(local_size_x = 256) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t qh, kcache, vcache, gate, out_;
+  uint nh, nkv, pos0, capacity, T, gateStride;
+} p;
+
+shared float Ss[8][256];
+shared float16_t Ps[8][256];
+
+void main() {
+  uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  uint tok0 = gl_WorkGroupID.x * 16, kvh = gl_WorkGroupID.y;
+  uint h = kvh * (p.nh / p.nkv) + sg;
+  uint rows = min(16u, p.T - tok0);
+  uint lastPos = p.pos0 + tok0 + rows - 1;
+  uint nkb = lastPos / 16 + 1;
+  uint qStride = p.nh * 256;
+  uint qBase = (tok0 * qStride) + h * 256;          // row r: qBase + r*qStride
+  uint kvBase = kvh * p.capacity * 256;              // element offsets
+  F16 Q = F16(p.qh), K = F16(p.kcache), V = F16(p.vcache);
+
+  uint r = lane >> 1, c0 = (lane & 1) * 8;
+  uint qpos = p.pos0 + tok0 + min(r, rows - 1);
+  const float scale = 1.0 / 16.0; // 1/sqrt(256)
+
+  coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> qa[16];
+  for (uint ks = 0; ks < 16; ++ks)
+    coopMatLoad(qa[ks], Q.v, qBase + ks * 16, qStride, gl_CooperativeMatrixLayoutRowMajor);
+
+  float m = -1e30, l = 0;
+  for (uint kb = 0; kb < nkb; ++kb) {
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    for (uint ks = 0; ks < 16; ++ks) {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+      coopMatLoad(b, K.v, kvBase + kb * 16 * 256 + ks * 16, 256, gl_CooperativeMatrixLayoutColumnMajor);
+      s = coopMatMulAdd(qa[ks], b, s);
+    }
+    coopMatStore(s, Ss[sg], 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    for (uint c = c0; c < c0 + 8; ++c) {
+      uint key = kb * 16 + c;
+      if (key > qpos) continue;
+      float v = Ss[sg][r * 16 + c] * scale;
+      float mn = max(m, v);
+      l = l * exp(m - mn) + exp(v - mn);
+      m = mn;
+    }
+    subgroupBarrier();
+  }
+  {
+    float m2 = subgroupShuffleXor(m, 1), l2 = subgroupShuffleXor(l, 1);
+    float mt = max(m, m2);
+    l = l * exp(m - mt) + l2 * exp(m2 - mt);
+    m = mt;
+  }
+  float inv = 1.0 / l;
+
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o[16];
+  for (uint j = 0; j < 16; ++j) o[j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+  for (uint kb = 0; kb < nkb; ++kb) {
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    for (uint ks = 0; ks < 16; ++ks) {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+      coopMatLoad(b, K.v, kvBase + kb * 16 * 256 + ks * 16, 256, gl_CooperativeMatrixLayoutColumnMajor);
+      s = coopMatMulAdd(qa[ks], b, s);
+    }
+    coopMatStore(s, Ss[sg], 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    for (uint c = c0; c < c0 + 8; ++c) {
+      uint key = kb * 16 + c;
+      float v = Ss[sg][r * 16 + c] * scale;
+      Ps[sg][r * 16 + c] = float16_t(key > qpos ? 0.0 : exp(v - m) * inv);
+    }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> pa;
+    coopMatLoad(pa, Ps[sg], 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    for (uint j = 0; j < 16; ++j) {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vb;
+      coopMatLoad(vb, V.v, kvBase + kb * 16 * 256 + j * 16, 256, gl_CooperativeMatrixLayoutRowMajor);
+      o[j] = coopMatMulAdd(pa, vb, o[j]);
+    }
+    subgroupBarrier();
+  }
+  for (uint j = 0; j < 16; ++j) {
+    coopMatStore(o[j], Ss[sg], 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    for (uint c = c0; c < c0 + 8; ++c) {
+      if (r < rows) {
+        uint t = tok0 + r, d = j * 16 + c;
+        float g = sigmoid(F32(p.gate + (uint64_t(t) * p.gateStride + h * 256 + d) * 4).v[0]);
+        F32(p.out_ + (uint64_t(t) * p.nh * 256 + h * 256 + d) * 4).v[0] = Ss[sg][r * 16 + c] * g;
+      }
+    }
+    subgroupBarrier();
+  }
+}

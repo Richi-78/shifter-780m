@@ -17,7 +17,7 @@ struct QuantPush { uint64_t x, signs, scaleIn, sel, scaleMap, tok, out; uint32_t
 struct GemmPush { uint64_t w, a8, scaleOut, y, cnt, off; uint32_t K, rows, rowsPerExpert, rowBase, T, ldy, yCol; };
 struct NormPush { uint64_t x, w, y, gate; uint32_t n, offset; float eps; };
 struct Bf16Push { uint64_t w, x, y; uint32_t K, rows; };
-struct PrepPush { uint64_t x, qnorm, knorm, q, kcache, vcache; uint32_t nh, nkv, pos0, capacity, rot, xStride; float eps, theta; };
+struct PrepPush { uint64_t x, qnorm, knorm, q, kcache, vcache, qh; uint32_t nh, nkv, pos0, capacity, rot, xStride; float eps, theta; };
 struct AttnPush { uint64_t q, kcache, vcache, part; uint32_t nh, nkv, n0, capacity, chunks; };
 struct MergePush { uint64_t part, gate, out; uint32_t chunks, n0, gateStride, nh; };
 struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K; };
@@ -26,6 +26,7 @@ struct CombinePush { uint64_t x, y, wts; uint32_t n, K; };
 struct GroupPush { uint64_t sel, cnt, off, tok, exp, pos; uint32_t T, K, E; };
 struct CombineMoePush { uint64_t x, yd, ys, wts, pos; uint32_t n, K; };
 struct ConvBPush { uint64_t x, w, ring, y; uint32_t C, qkHeads, dk, T, xStride; float eps; };
+struct FaPush { uint64_t qh, kcache, vcache, gate, out; uint32_t nh, nkv, pos0, capacity, T, gateStride; };
 struct RecBPush { uint64_t qkv, ab, alog, dtb, state, out; uint32_t qkHeads, vHeads, T, C; };
 constexpr uint32_t Rec = 4608;      // A8 record stride
 constexpr uint32_t AttnGroup = 32;  // tokens per batched attention dispatch
@@ -53,6 +54,7 @@ void Model::alloc_batch() {
   region("gdn_o", B * 4096 * 4);
   region("gated", B * 4096 * 4);
   region("q", B * c.heads * 256 * 4);
+  region("qh", B * c.heads * 256 * 2);
   region("part", uint64_t(AttnGroup) * c.heads * maxChunks * 258 * 4);
   region("attn_o", B * c.heads * 256 * 4);
   region("tmp", B * H * 4);
@@ -76,6 +78,16 @@ void Model::alloc_batch() {
 // Dense INT8 projection of rows [0, n) over `in` ([T][K] FP32): one A8 record
 // set per input-scale segment, then one GEMM per (segment x destination).
 // Rows >= split go to y2 (ldy2, column r - split) instead of y (ldy, column r).
+void Model::collect_timing() {
+  if (!opt_.timing || stamps_.empty())
+    return;
+  auto ts = gpu_.read_ts(uint32_t(stamps_.size()));
+  for (std::size_t k = 1; k < stamps_.size(); ++k)
+    timing_[stamps_[k]] += (ts[k] - ts[k - 1]) / 1e6;
+  timing_["total"] += ts.back() / 1e6;
+  stamps_.clear();
+}
+
 void Model::batch_linear(const std::string &name, uint64_t in, uint32_t Tn, uint64_t y,
                          uint32_t ldy, uint32_t split, uint64_t y2, uint32_t ldy2) {
   const sq::Weight &w = ck_.weight(name);
@@ -121,6 +133,7 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
   NormPush nm{R("x"), addr(ck_.param_tensor(L(i) + "input_norm")), R("xn"), 0, H, 1, c.eps};
   gpu_.dispatch(pipe_["rmsnorm"], nm, Tn);
   gpu_.barrier();
+  stamp("norm");
   if (!c.fullAttention[i]) {
     uint32_t g = 0;
     for (uint32_t j = 0; j < i; ++j)
@@ -132,9 +145,11 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
     Bf16Push ab{addr(p + "gdn.a_projection"), R("xn"), R("ab"), H, 2 * c.linValueHeads};
     gpu_.dispatch(pipe_["gemv_bf16"], ab, (2 * c.linValueHeads + 3) / 4, Tn);
     gpu_.barrier();
+    stamp("gdn.in");
     ConvBPush cv{R("big"), addr(p + "gdn.convolution"), ring, R("conv"), C, c.linKeyHeads, 128, Tn, C, c.eps};
     gpu_.dispatch(pipe_["gdn_conv_b"], cv, C / 128);
     gpu_.barrier();
+    stamp("gdn.conv");
     RecBPush rc{R("conv"), R("ab"), addr(p + "gdn.a_log"), addr(p + "gdn.dt_bias"), st, R("gdn_o"),
                 c.linKeyHeads, c.linValueHeads, Tn, C};
     gpu_.dispatch(pipe_["gdn_rec_b"], rc, c.linValueHeads);
@@ -142,8 +157,10 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
     NormPush gn{R("gdn_o"), addr(ck_.param_tensor(L(i) + "gdn/norm")), R("gated"), R("z"), 128, 0, c.eps};
     gpu_.dispatch(pipe_["rmsnorm"], gn, Tn * c.linValueHeads);
     gpu_.barrier();
+    stamp("gdn.rec");
     batch_linear(p + "gdn.output", R("gated"), Tn, R("tmp"), H);
     gpu_.barrier();
+    stamp("gdn.out");
   } else {
     uint32_t a = 0;
     for (uint32_t j = 0; j < i; ++j)
@@ -153,26 +170,36 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
     const uint32_t QW = (2 * c.heads + 2 * c.kvHeads) * 256; // 9216 projection rows
     batch_linear(p + "attention.query", R("xn"), Tn, R("big"), QW);
     gpu_.barrier();
+    stamp("attn.in");
     PrepPush pp{R("big"), addr(ck_.param_tensor(L(i) + "attention/query_norm")),
-                addr(ck_.param_tensor(L(i) + "attention/key_norm")), R("q"), kc, vc,
+                addr(ck_.param_tensor(L(i) + "attention/key_norm")), R("q"), kc, vc, R("qh"),
                 c.heads, c.kvHeads, pos0, opt_.capacity, c.rotaryDim, QW, c.eps, c.ropeTheta};
     gpu_.dispatch(pipe_["attn_prep"], pp, c.heads + 2 * c.kvHeads, Tn);
     gpu_.barrier();
-    const uint32_t maxChunks = (opt_.capacity + 255) / 256;
-    for (uint32_t t0 = 0; t0 < Tn; t0 += AttnGroup) {
-      uint32_t nt = std::min(AttnGroup, Tn - t0);
-      uint32_t n0 = pos0 + t0 + 1, chunks = (n0 + nt - 1 + 255) / 256;
-      AttnPush at{R("q") + uint64_t(t0) * c.heads * 256 * 4, kc, vc, R("part"), c.heads, c.kvHeads,
-                  n0, opt_.capacity, maxChunks};
-      gpu_.dispatch(pipe_["attn"], at, c.heads, chunks, nt);
-      gpu_.barrier();
-      MergePush mg{R("part"), R("big") + (uint64_t(t0) * QW + c.heads * 256 + c.kvHeads * 256) * 4,
-                   R("attn_o") + uint64_t(t0) * c.heads * 256 * 4, maxChunks, n0, QW, c.heads};
-      gpu_.dispatch(pipe_["attn_merge"], mg, c.heads, nt);
+    if (std::getenv("ENGINE_SPLITK_ATTN")) {
+      const uint32_t maxChunks = (opt_.capacity + 255) / 256;
+      for (uint32_t t0 = 0; t0 < Tn; t0 += AttnGroup) {
+        uint32_t nt = std::min(AttnGroup, Tn - t0);
+        uint32_t n0 = pos0 + t0 + 1, chunks = (n0 + nt - 1 + 255) / 256;
+        AttnPush at{R("q") + uint64_t(t0) * c.heads * 256 * 4, kc, vc, R("part"), c.heads, c.kvHeads,
+                    n0, opt_.capacity, maxChunks};
+        gpu_.dispatch(pipe_["attn"], at, c.heads, chunks, nt);
+        gpu_.barrier();
+        MergePush mg{R("part"), R("big") + (uint64_t(t0) * QW + c.heads * 256 + c.kvHeads * 256) * 4,
+                     R("attn_o") + uint64_t(t0) * c.heads * 256 * 4, maxChunks, n0, QW, c.heads};
+        gpu_.dispatch(pipe_["attn_merge"], mg, c.heads, nt);
+        gpu_.barrier();
+      }
+    } else {
+      FaPush fa{R("qh"), kc, vc, R("big") + uint64_t(c.heads * 256 + c.kvHeads * 256) * 4, R("attn_o"),
+                c.heads, c.kvHeads, pos0, opt_.capacity, Tn, QW};
+      gpu_.dispatch(pipe_["attn_fa"], fa, (Tn + 15) / 16, c.kvHeads);
       gpu_.barrier();
     }
+    stamp("attn.core");
     batch_linear(p + "attention.output", R("attn_o"), Tn, R("tmp"), H);
     gpu_.barrier();
+    stamp("attn.out");
   }
   CombinePush add{R("x"), R("tmp"), 0, Tn * H, 0};
   gpu_.dispatch(pipe_["combine"], add, (Tn * H + 255) / 256);
@@ -191,6 +218,7 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
   GroupPush gr{R("sel"), R("cnt"), R("off"), R("rtok"), R("rexp"), R("pos"), Tn, E, c.experts};
   gpu_.dispatch(pipe_["group"], gr, 1);
   gpu_.barrier();
+  stamp("router");
 
   const sq::Weight &gw = ck_.weight(p + "moe.experts.0.gate");
   const sq::Weight &dw = ck_.weight(p + "moe.experts.0.down");
@@ -198,12 +226,14 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
                R("rece"), H, H, 0, 0, Rec};
   gpu_.dispatch(pipe_["quant"], q1, Tn * E);
   gpu_.barrier();
+  stamp("moe.quant1");
   GemmPush gu{addr(gw.core), R("rece"), addr(gw.outputScale), R("gu"), R("cnt"), R("off"),
               H, 2 * F, 2 * F, 0, Tn, 2 * F, 0};
   gpu_.dispatch(pipe_["gemm" + std::to_string(sq::codec_bits(gw.codec))], gu, 2 * F / 64,
                 (Tn + 63) / 64, c.experts);
   batch_linear(p + "moe.shared.gate", R("xn"), Tn, R("gus"), 2 * F);
   gpu_.barrier();
+  stamp("moe.gateup");
   SwigluPush sw{R("gu"), R("act"), F};
   gpu_.dispatch(pipe_["swiglu"], sw, (F + 255) / 256, Tn * E);
   SwigluPush sws{R("gus"), R("acts"), F};
@@ -213,12 +243,14 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
                R("rece"), F, F, 0, 0, Rec};
   gpu_.dispatch(pipe_["quant"], q2, Tn * E);
   gpu_.barrier();
+  stamp("moe.quant2");
   GemmPush dn{addr(dw.core), R("rece"), addr(dw.outputScale), R("yd"), R("cnt"), R("off"),
               F, H, H, 0, Tn, H, 0};
   gpu_.dispatch(pipe_["gemm" + std::to_string(sq::codec_bits(dw.codec))], dn, H / 64,
                 (Tn + 63) / 64, c.experts);
   batch_linear(p + "moe.shared.down", R("acts"), Tn, R("ys"), H);
   gpu_.barrier();
+  stamp("moe.down");
   CombineMoePush cb{R("x"), R("yd"), R("ys"), R("wts"), R("pos"), H, E};
   gpu_.dispatch(pipe_["combine_moe"], cb, (H + 255) / 256, Tn);
   gpu_.barrier();
@@ -235,6 +267,8 @@ void Model::prefill(const std::vector<uint32_t> &ids) {
       step(id);
     return;
   }
+  timing_.clear();
+  stamps_.clear();
   for (std::size_t s = 0; s < ids.size(); s += opt_.chunk) {
     uint32_t Tn = uint32_t(std::min<std::size_t>(opt_.chunk, ids.size() - s));
     float *x = reinterpret_cast<float *>(static_cast<char *>(io_.map) + ioEmbedOff_);
@@ -248,6 +282,7 @@ void Model::prefill(const std::vector<uint32_t> &ids) {
     }
     bool last = s + Tn == ids.size();
     gpu_.begin();
+    stamp("start");
     gpu_.copy(io_, ioEmbedOff_, batch_, boff_["x"], uint64_t(Tn) * H * 4);
     gpu_.barrier();
     // Several submits per chunk: a single multi-second GPU job trips the
@@ -257,7 +292,9 @@ void Model::prefill(const std::vector<uint32_t> &ids) {
       batch_layer(i, Tn, pos_);
       if ((i + 1) % opt_.layersPerSubmit == 0 && i + 1 < c.layers) {
         gpu_.submit_wait();
+        collect_timing();
         gpu_.begin();
+        stamp("start");
       }
     }
     (void)t0;
@@ -269,6 +306,7 @@ void Model::prefill(const std::vector<uint32_t> &ids) {
     }
     gpu_.host_barrier();
     gpu_.submit_wait();
+    collect_timing();
     pos_ += Tn;
   }
   lastLogits_.resize(c.vocab);

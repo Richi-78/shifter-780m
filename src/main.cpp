@@ -134,6 +134,8 @@ int main(int argc, char **argv) try {
     m.prefill(ids);
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - s).count();
     std::fprintf(stderr, "prefill %zu tokens %.3f s (%.1f tok/s)\n", ids.size(), sec, ids.size() / sec);
+    if (o.timing)
+      for (auto &[k, v] : m.last_timing()) std::fprintf(stderr, "   %-12s %8.1f ms\n", k.c_str(), v);
     logits = m.current_logits();
     if (lf) lf.write(reinterpret_cast<const char *>(logits.data()), std::streamsize(logits.size() * 4));
     tok = uint32_t(std::max_element(logits.begin(), logits.end()) - logits.begin());
