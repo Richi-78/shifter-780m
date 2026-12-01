@@ -30,6 +30,19 @@ shared int8_t As[64 * 32];
 shared int Cs[64 * 64];
 shared float tokScale[64];
 shared uint tokRec[64];
+// Outlier columns of the tile's tokens: bitmap over K, rank prefix per word,
+// and the weights W[n0+n][col] of the first MAXU distinct columns.
+const uint MAXU = 256;
+shared uint obits[128];
+shared uint orank[128];
+shared uint ocols[MAXU];
+shared int8_t Wc[64 * MAXU];
+shared uint nU;
+shared uint tokOut[64];
+shared uint tokRank[64 * 32];
+shared uint tokCol[64 * 32];
+shared float tokVal[64 * 32];
+shared uint uNext;
 
 int code_at(uint a[7], uint e) {
   uint pos = e * CODEC, wi = pos >> 5, bo = pos & 31;
@@ -79,6 +92,54 @@ void main() {
   }
   barrier();
 
+  uint U = 0;
+  // INT8 (unrotated inputs, several outliers per token): union of outlier
+  // columns over the tile's tokens, their weights gathered once. SQ expert
+  // inputs are Hadamard-rotated and rarely have outliers: direct path.
+  if (CODEC == 8) {
+  obits[tid] = 0;
+  barrier();
+  if (tid < nt) {
+    uint64_t a8 = p.a8 + uint64_t(tokRec[tid]) * 4608;
+    uint no = U32(a8).v[1];
+    for (uint j = 0; j < no; ++j) {
+      uint c = U32(a8).v[2 + j];
+      atomicOr(obits[c >> 5], 1u << (c & 31));
+    }
+  }
+  barrier();
+  if (tid == 0) {
+    uint run = 0;
+    for (uint wi = 0; wi < p.K / 32; ++wi) { orank[wi] = run; run += bitCount(obits[wi]); }
+    nU = run;
+  }
+  barrier();
+  if (tid < p.K / 32) {
+    uint bits = obits[tid], r0 = orank[tid];
+    while (bits != 0) {
+      uint b = findLSB(bits);
+      bits &= bits - 1;
+      if (r0 < MAXU) ocols[r0] = tid * 32 + b;
+      ++r0;
+    }
+  }
+  barrier();
+  U = min(nU, MAXU);
+  // Per-token outlier lists: union rank and value.
+  if (tid < nt) {
+    uint64_t a8 = p.a8 + uint64_t(tokRec[tid]) * 4608;
+    uint no = U32(a8).v[1];
+    tokOut[tid] = no;
+    for (uint j = 0; j < no; ++j) {
+      uint c = U32(a8).v[2 + j];
+      tokRank[tid * 32 + j] = orank[c >> 5] + bitCount(obits[c >> 5] & ((1u << (c & 31)) - 1u));
+      tokCol[tid * 32 + j] = c;
+      tokVal[tid * 32 + j] = F32(a8).v[34 + j];
+    }
+  }
+  barrier();
+  }
+
   coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[4];
   for (uint i = 0; i < 4; ++i) acc[i] = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
 
@@ -89,6 +150,25 @@ void main() {
   uint64_t arec = p.a8 + uint64_t(tokRec[lr]) * 4608 + A8_CODES;
   bool tokOk = lr < nt;
 
+  if (CODEC == 8) {
+    // INT8 weights need no decode: cooperative loads straight from memory.
+    // Rows past p.rows and tokens past nt read in-bounds padding and are
+    // discarded in the epilogue.
+    uint64_t rowFirst = rowOrigin + n0 + sg * 16;
+    I8 Wg = I8(p.w + rowFirst * p.K);
+    I8 Ag = I8(p.a8 + uint64_t(tokRec[0]) * 4608 + A8_CODES);
+    if (n0 + sg * 16 < p.rows) {
+      for (uint k0 = 0; k0 < p.K; k0 += 16) {
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+        coopMatLoad(b, Wg.v, k0, p.K, gl_CooperativeMatrixLayoutColumnMajor);
+        for (uint i = 0; i < 4; ++i) {
+          coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+          coopMatLoad(a, Ag.v, i * 16 * 4608 + k0, 4608, gl_CooperativeMatrixLayoutRowMajor);
+          acc[i] = coopMatMulAdd(a, b, acc[i]);
+        }
+      }
+    }
+  } else
   for (uint k0 = 0; k0 < p.K; k0 += 32) {
     // Weights: 16 INT8 values per thread into Ws[row][32].
     if (CODEC == 8) {
@@ -128,15 +208,32 @@ void main() {
     coopMatStore(acc[i], Cs, i * 16 * 64 + sg * 16, 64, gl_CooperativeMatrixLayoutRowMajor);
   barrier();
 
+  if (CODEC == 8) {
+    for (uint idx = tid; idx < 64 * U; idx += 128) {
+      uint n = idx / U, u = idx % U;
+      Wc[n * MAXU + u] = int8_t(n0 + n < p.rows ? weight_at(rowOrigin + n0 + n, ocols[u]) : 0);
+    }
+  }
+  barrier();
+
   for (uint idx = tid; idx < 64 * 64; idx += 128) {
     uint t = idx / 64, n = idx % 64;
     if (t >= nt || n0 + n >= p.rows) continue;
     uint rec = tokRec[t];
-    uint64_t a8 = p.a8 + uint64_t(rec) * 4608;
-    uint no = U32(a8).v[1];
     float sparse = 0;
-    for (uint j = 0; j < no; ++j)
-      sparse += float(weight_at(rowOrigin + n0 + n, U32(a8).v[2 + j])) * F32(a8).v[34 + j];
+    if (CODEC == 8) {
+      uint no = tokOut[t];
+      for (uint j = 0; j < no; ++j) {
+        uint rk = tokRank[t * 32 + j];
+        float w = rk < MAXU ? float(Wc[n * MAXU + rk]) : float(weight_at(rowOrigin + n0 + n, tokCol[t * 32 + j]));
+        sparse += w * tokVal[t * 32 + j];
+      }
+    } else {
+      uint64_t a8 = p.a8 + uint64_t(rec) * 4608;
+      uint no = U32(a8).v[1];
+      for (uint j = 0; j < no; ++j)
+        sparse += float(weight_at(rowOrigin + n0 + n, U32(a8).v[2 + j])) * F32(a8).v[34 + j];
+    }
     float v = (float(Cs[t * 64 + n]) * tokScale[t] + sparse) *
               bf16_at(p.scaleOut, uint(rowOrigin + n0 + n));
     uint outRow = p.cnt != 0 ? rec : t0 + t;
