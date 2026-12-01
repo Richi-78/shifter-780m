@@ -1,0 +1,115 @@
+// Minimal Vulkan compute layer: one device, one queue, buffers addressed by
+// buffer device address (shaders take 64-bit pointers in push constants, so
+// there are no descriptor sets), pipelines compiled from SPIR-V files.
+#pragma once
+
+#include <vulkan/vulkan.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace vk {
+
+struct Error : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
+void check(VkResult r, const char *what);
+
+struct Buffer {
+  VkBuffer buffer = VK_NULL_HANDLE;
+  VkDeviceMemory memory = VK_NULL_HANDLE;
+  VkDeviceAddress address = 0;
+  std::size_t size = 0;
+  void *map = nullptr; // host-visible buffers only
+};
+
+struct Pipeline {
+  VkPipeline pipeline = VK_NULL_HANDLE;
+  VkPipelineLayout layout = VK_NULL_HANDLE;
+  uint32_t push = 0;
+  std::string name;
+};
+
+struct Info {
+  std::string name;
+  uint64_t deviceLocalBytes = 0, deviceLocalBudget = 0;
+  uint64_t hostBytes = 0, hostBudget = 0;
+  bool integerDot4x8Accelerated = false;
+  bool cooperativeMatrix = false;
+  uint32_t maxPush = 0;
+};
+
+class Gpu {
+public:
+  explicit Gpu(bool verbose = false);
+  ~Gpu();
+  Gpu(const Gpu &) = delete;
+  Gpu &operator=(const Gpu &) = delete;
+
+  const Info &info() const { return info_; }
+
+  // Device-local (preferred) storage buffer; falls back to host-visible
+  // memory when the device-local heap cannot hold it.
+  Buffer alloc(std::size_t bytes, const char *what);
+  // Host-visible, host-coherent, persistently mapped (staging and readback).
+  Buffer alloc_host(std::size_t bytes, const char *what);
+  void free(Buffer &b);
+  uint64_t allocated() const { return allocated_; }
+
+  // Synchronous copies through a staging ring (blocking).
+  void upload(const Buffer &dst, std::size_t offset, const void *src, std::size_t n);
+  void download(const Buffer &src, std::size_t offset, void *dst, std::size_t n);
+  void fill_zero(const Buffer &dst);
+
+  Pipeline pipeline(const std::filesystem::path &spv, uint32_t pushBytes,
+                    std::vector<uint32_t> specialization = {});
+
+  // Command recording into the single command buffer.
+  void begin();
+  void dispatch(const Pipeline &p, const void *push, uint32_t gx, uint32_t gy = 1,
+                uint32_t gz = 1);
+  void barrier(); // compute -> compute/transfer memory barrier
+  void copy(const Buffer &src, std::size_t so, const Buffer &dst, std::size_t dof, std::size_t n);
+  void submit_wait();
+  // Timestamps (GPU ticks to ns), for profiling: write_ts(i) inside a recording.
+  void write_ts(uint32_t index);
+  std::vector<double> read_ts(uint32_t count); // nanoseconds since slot 0
+
+  template <class T> void dispatch(const Pipeline &p, const T &push, uint32_t gx,
+                                   uint32_t gy = 1, uint32_t gz = 1) {
+    if (sizeof(T) != p.push)
+      throw Error("push constant size mismatch for " + p.name);
+    dispatch(p, static_cast<const void *>(&push), gx, gy, gz);
+  }
+
+private:
+  uint32_t find_memory(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid);
+  Buffer make(std::size_t bytes, VkMemoryPropertyFlags props, uint32_t type, const char *what);
+
+  VkInstance instance_ = VK_NULL_HANDLE;
+  VkPhysicalDevice phys_ = VK_NULL_HANDLE;
+  VkDevice device_ = VK_NULL_HANDLE;
+  VkQueue queue_ = VK_NULL_HANDLE;
+  uint32_t family_ = 0;
+  VkCommandPool pool_ = VK_NULL_HANDLE;
+  VkCommandBuffer cmd_ = VK_NULL_HANDLE;
+  VkFence fence_ = VK_NULL_HANDLE;
+  VkPipelineLayout layouts_[5] = {}; // by push size bucket
+  uint32_t layoutPush_[5] = {16, 32, 64, 128, 256};
+  VkQueryPool timestamps_ = VK_NULL_HANDLE;
+  double tsPeriod_ = 1.0;
+  VkPhysicalDeviceMemoryProperties mem_{};
+  Buffer staging_;
+  bool recording_ = false;
+  uint64_t allocated_ = 0;
+  Info info_;
+  std::vector<VkPipeline> pipelines_;
+  std::vector<VkShaderModule> modules_;
+};
+
+} // namespace vk
