@@ -174,20 +174,26 @@ class Model:
             fed = e.prepare(prompt_ids, split)
             t1 = time.time()
             out, text, finish = [], "", "length"
+            # Incremental detokenization over a short window (prefix/read offsets).
+            pre, rd = 0, 0
             for tok in e.generate(min(max_tokens, e.capacity - len(prompt_ids) - 1), self.sampling(body)):
                 if tok in EOS:
                     finish = "stop"
                     break
                 out.append(tok)
-                full = self.tok.decode(out)
-                if full.endswith("�"):
+                prev = self.tok.decode(out[pre:rd])
+                cur = self.tok.decode(out[pre:])
+                if len(cur) <= len(prev) or cur.endswith("\ufffd"):
                     continue
+                delta = cur[len(prev):]
+                pre, rd = rd, len(out)
+                full = text + delta
                 cut = min((full.find(s, max(0, len(text) - len(s))) for s in stops if s in full), default=-1)
                 if cut >= 0:
                     yield full[len(text):cut], None
                     finish = "stop"
                     break
-                yield full[len(text):], None
+                yield delta, None
                 text = full
             self.stats = {"prompt_tokens": len(prompt_ids), "prefilled": fed,
                           "completion_tokens": len(out), "prefill_s": t1 - t0,

@@ -31,6 +31,32 @@ a read-only reference; nothing links against it.
   GDN gated norm is plain. GDN value head h uses key head h // 2. Conv taps
   are `[tap][channel]`, tap 3 = current token.
 
+## Build and run
+
+```sh
+make                                   # build/engine + build/spv/*.spv (glslc, libvulkan)
+uv venv .venv && uv pip install --python .venv/bin/python numpy tokenizers jinja2
+.venv/bin/python serve.py --port 8000 --capacity 32768   # OpenAI-compatible API
+curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"What is the capital of France?"}],
+       "chat_template_kwargs":{"enable_thinking":false},"max_tokens":48,"temperature":0}'
+```
+
+The model loads in about 5 s (19.4 GiB resident). `serve.py` keeps the
+engine's state between requests: a follow-up turn only prefills its new tokens
+(the snapshot is taken at the conversation boundary, before the generation
+prefix). Tool calls (Qwen XML format) come back as OpenAI `tool_calls`;
+thinking text as `reasoning_content`. One request at a time.
+
+`build/engine --model M --ids 1,2,3 [--prefill] [--gen N] [--timing]` runs
+token IDs directly; `--trace`, `--layers`, `--probe` are the layer-wise and
+per-projection debugging gates used to bring the engine up.
+
+Long GPU submissions trip the amdgpu ring timeout, so prefill submits one
+layer at a time (`--layers-per-submit`).
+
+See `PERFORMANCE.md` for numbers against llama.cpp on this machine.
+
 ## Tools
 
 - `tools/sqref.py` — numpy float64 reference (oracle), `--mode a8` emulates
