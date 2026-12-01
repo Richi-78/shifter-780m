@@ -122,6 +122,11 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   ioEmbedOff_ = (ioLogitsOff_ + uint64_t(c.vocab) * 4 + uint64_t(c.layers) * H * 4 + 4095) & ~uint64_t(4095);
   io_ = gpu_.alloc_host(ioEmbedOff_ + uint64_t(opt_.chunk) * H * 4, "io");
   alloc_batch();
+  if (opt_.a4) {
+    if (opt_.hipDir.empty())
+      opt_.hipDir = spv.parent_path() / "hip";
+    init_a4();
+  }
 
   auto emb = ck_.weight("text.token_embedding");
   embed_ = ck_.tensor(emb.core).data;
@@ -138,7 +143,7 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
 Model::~Model() {
   for (auto &sn : snapshots_)
     gpu_.free(sn.state);
-  for (auto &[n, b] : weights_)
+  for (auto &b : arenas_)
     gpu_.free(b);
   for (auto &[n, b] : scaleMaps_)
     gpu_.free(b);
@@ -151,16 +156,16 @@ Model::~Model() {
 
 void Model::upload_weights() {
   std::vector<std::string> names;
+  std::map<std::string, uint64_t> sizes;
   const auto &m = ck_;
   // Every text weight except the host-side embedding: core and companions.
   auto add = [&](const std::string &t) {
-    if (!t.empty() && !weights_.count(t))
-      names.push_back(t), weights_[t] = {};
+    if (!t.empty() && !sizes.count(t))
+      names.push_back(t), sizes[t] = m.tensor(t).size;
   };
-  for (const char *top : {"text.final_norm", "text.output_head"}) {
-    auto &w = m.weight(top);
-    add(w.core), add(w.inputScale), add(w.outputScale), add(w.signs), add(w.corrections);
-  }
+  std::vector<const sq::Weight *> all;
+  for (const char *top : {"text.final_norm", "text.output_head"})
+    all.push_back(&m.weight(top));
   for (uint32_t i = 0; i < m.config().layers; ++i) {
     std::string p = T(i);
     std::vector<std::string> ws = {p + "input_norm", p + "post_attention_norm", p + "moe.router",
@@ -174,9 +179,16 @@ void Model::upload_weights() {
       for (auto s : {"gdn.query", "gdn.output", "gdn.a_projection", "gdn.a_log", "gdn.dt_bias",
                      "gdn.convolution", "gdn.norm"})
         ws.push_back(p + s);
-    for (auto &n : ws) {
-      auto &w = m.weight(n);
-      add(w.core), add(w.inputScale), add(w.outputScale), add(w.signs), add(w.corrections);
+    for (auto &n : ws)
+      all.push_back(&m.weight(n));
+  }
+  for (auto *w : all) {
+    add(w->core), add(w->inputScale), add(w->outputScale), add(w->signs), add(w->corrections);
+    if (opt_.a4 && w->codec == sq::Codec::SHI4P) {
+      // A4 prefill planes, filled by prep_qs after the HSA import.
+      names.push_back(w->core + ".qs"), sizes[w->core + ".qs"] = w->n * w->k / 16;
+      names.push_back(w->core + ".wsc"), sizes[w->core + ".wsc"] = w->n * 4;
+      shi4Weights_.push_back(w);
     }
   }
   for (uint32_t i = 0; i < m.config().layers; ++i)
@@ -187,12 +199,34 @@ void Model::upload_weights() {
       gpu_.upload(b, 0, map.data(), map.size() * 4);
       scaleMaps_[w.name] = b;
     }
+  // Place tensors in arenas of up to 1 GiB (exportable for HSA when A4 is on).
+  const uint64_t cap = 1ull << 30;
+  uint64_t used = cap;
   for (auto &n : names) {
-    auto b = m.tensor(n);
-    vk::Buffer buf = gpu_.alloc(b.size + 64, n.c_str());
-    gpu_.upload(buf, 0, b.data, b.size);
-    weights_[n] = buf;
+    uint64_t sz = (sizes[n] + 64 + 255) & ~uint64_t(255);
+    if (used + sz > cap) {
+      uint64_t bytes = std::max(cap, sz);
+      arenas_.push_back(opt_.a4 ? gpu_.alloc_exportable(bytes, "weight arena")
+                                : gpu_.alloc(bytes, "weight arena"));
+      used = 0;
+    }
+    weights_[n] = {uint32_t(arenas_.size() - 1), used, sizes[n]};
+    used += sz;
   }
+  for (auto &n : names) {
+    if (!ck_.has_tensor(n))
+      continue; // derived A4 plane, filled on the GPU
+    auto b = m.tensor(n);
+    const Placed &pl = weights_[n];
+    gpu_.upload(arenas_[pl.arena], pl.off, b.data, b.size);
+  }
+}
+
+uint64_t Model::addr(const std::string &tensor) {
+  auto it = weights_.find(tensor);
+  if (it == weights_.end())
+    throw sq::Error("weight not resident: " + tensor);
+  return arenas_[it->second.arena].address + it->second.off;
 }
 
 // Expert -> input-scale row for a stacked expert weight. Each expert's rows
@@ -221,12 +255,6 @@ uint64_t Model::scale_map(const sq::Weight &w) {
   return it->second.address;
 }
 
-uint64_t Model::addr(const std::string &tensor) {
-  auto it = weights_.find(tensor);
-  if (it == weights_.end() || !it->second.buffer)
-    throw sq::Error("weight not resident: " + tensor);
-  return it->second.address;
-}
 
 void Model::reset() {
   pos_ = 0;

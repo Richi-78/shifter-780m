@@ -68,6 +68,12 @@ Gpu::Gpu(bool verbose) {
   }
   if (has_ext(exts, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME))
     want.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+  if (has_ext(exts, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
+      has_ext(exts, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)) {
+    want.push_back(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+    want.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+    canExport_ = true;
+  }
 
   vkGetPhysicalDeviceMemoryProperties(phys_, &mem_);
   VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{
@@ -117,6 +123,7 @@ Gpu::Gpu(bool verbose) {
   VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f11};
   f2.features.shaderInt64 = VK_TRUE;
   f2.features.shaderInt16 = VK_TRUE;
+  f2.features.shaderFloat64 = VK_TRUE;
 
   float prio = 1.0f;
   VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -130,6 +137,8 @@ Gpu::Gpu(bool verbose) {
   dci.ppEnabledExtensionNames = want.data();
   check(vkCreateDevice(phys_, &dci, nullptr, &device_), "vkCreateDevice");
   vkGetDeviceQueue(device_, family_, 0, &queue_);
+  if (canExport_)
+    getMemoryFd_ = reinterpret_cast<PFN_vkGetMemoryFdKHR>(vkGetDeviceProcAddr(device_, "vkGetMemoryFdKHR"));
 
   VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
   pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -195,10 +204,13 @@ uint32_t Gpu::find_memory(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPro
   return UINT32_MAX;
 }
 
-Buffer Gpu::make(std::size_t bytes, VkMemoryPropertyFlags props, uint32_t type, const char *what) {
+Buffer Gpu::make(std::size_t bytes, VkMemoryPropertyFlags props, uint32_t type, const char *what,
+                 bool exportable) {
   Buffer b;
   b.size = bytes;
-  VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+  VkExternalMemoryBufferCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+  ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+  VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, exportable ? &ext : nullptr};
   bci.size = bytes;
   bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
               VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
@@ -209,7 +221,9 @@ Buffer Gpu::make(std::size_t bytes, VkMemoryPropertyFlags props, uint32_t type, 
     type = find_memory(req.memoryTypeBits, props, 0);
   if (type == UINT32_MAX)
     throw Error(std::string("no memory type for ") + what);
-  VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+  VkExportMemoryAllocateInfo exp{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
+  exp.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+  VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, exportable ? &exp : nullptr};
   flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
   VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &flags};
   mai.allocationSize = req.size;
@@ -242,6 +256,28 @@ Buffer Gpu::alloc(std::size_t bytes, const char *what) {
     throw Error(std::string("out of GPU memory allocating ") + what + " (" +
                 std::to_string(bytes >> 20) + " MiB)");
   return b;
+}
+
+Buffer Gpu::alloc_exportable(std::size_t bytes, const char *what) {
+  if (!canExport_)
+    throw Error("dma-buf export not supported by this Vulkan driver");
+  bytes = (bytes + 4095) & ~std::size_t(4095);
+  Buffer b = make(bytes, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, UINT32_MAX, what, true);
+  if (!b.buffer)
+    b = make(bytes, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+             UINT32_MAX, what, true);
+  if (!b.buffer)
+    throw Error(std::string("out of GPU memory allocating ") + what);
+  return b;
+}
+
+int Gpu::export_fd(const Buffer &b) {
+  VkMemoryGetFdInfoKHR gi{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
+  gi.memory = b.memory;
+  gi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+  int fd = -1;
+  check(getMemoryFd_(device_, &gi, &fd), "vkGetMemoryFdKHR");
+  return fd;
 }
 
 Buffer Gpu::alloc_host(std::size_t bytes, const char *what) {

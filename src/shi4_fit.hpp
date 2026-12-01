@@ -22,13 +22,20 @@ std::vector<float> signs_for(uint32_t K, uint64_t seed);
 
 class Fitter {
 public:
+  // Buffers live in host (GTT) memory and are reused across fits: repeated
+  // multi-GB VRAM allocations led to KFD queue evictions that the gfx1103 MES
+  // failed to service (GPU reset).
   explicit Fitter(hrt::Runtime &rt);
+  ~Fitter();
   // `bf16` holds M*N rows of K BF16 values (or `f32` FP32 values).
   Result fit(const uint16_t *bf16, const float *f32, uint32_t M, uint32_t N, uint32_t K,
              const std::vector<float> &signs, int iterations = 4);
 
 private:
+  void *buffer(int slot, std::size_t bytes);
   hrt::Runtime &rt_;
+  void *buf_[16] = {};
+  std::size_t size_[16] = {};
 };
 
 } // namespace fit

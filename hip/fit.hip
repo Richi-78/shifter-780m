@@ -17,13 +17,13 @@ struct RotArgs {
   const float *srcF; // FP32 [rows][K] (if srcF32 != 0)
   const float *signs; // [K] +-1
   float *dst;         // [rows][K]
-  u32 K, srcF32;
+  u32 K, srcF32, rowOffset;
 };
 
 extern "C" __global__ __attribute__((amdgpu_flat_work_group_size(256, 256)))
 void rotate_rows(RotArgs p) {
   __shared__ float v[4096];
-  const u32 row = bid_x(), tid = tid_x(), K = p.K;
+  const u32 row = bid_x() + p.rowOffset, tid = tid_x(), K = p.K;
   for (u32 k = tid; k < K; k += 256) {
     float w = p.srcF32 ? p.srcF[u64(row) * K + k] : bf16f(p.src[u64(row) * K + k]);
     v[k] = w * p.signs[k];
@@ -50,7 +50,7 @@ struct FitArgs {
   i8 *r;            // [M*N][K/8] group corrections
   float *co;        // [M*N] output scale
   float *loss;      // [M*N] row squared error
-  u32 N, K;
+  u32 N, K, rowOffset;
 };
 
 DEV float bf16_round(float x) { // round-to-nearest-even to BF16, back to FP32
@@ -80,7 +80,7 @@ void fit_rows(FitArgs p) {
   __shared__ float xs[4096];
   __shared__ float cs[4096];
   __shared__ float red[8];
-  const u32 row = bid_x(), tid = tid_x(), K = p.K, G = K / 8;
+  const u32 row = bid_x() + p.rowOffset, tid = tid_x(), K = p.K, G = K / 8;
   const u32 m = row / p.N;
   const float *w = p.w + u64(row) * K;
   const float *ci = p.ci + u64(m) * K;
@@ -186,12 +186,12 @@ struct StatArgs {
   const i8 *r;
   const float *co;
   double *num, *den;
-  u32 N, K, M;
+  u32 N, K, M, idxOffset;
 };
 
 extern "C" __global__ __attribute__((amdgpu_flat_work_group_size(256, 256)))
 void col_stats(StatArgs p) {
-  const u32 idx = bid_x() * 256 + tid_x();
+  const u32 idx = bid_x() * 256 + tid_x() + p.idxOffset;
   if (idx >= p.M * p.K) return;
   const u32 m = idx / p.K, k = idx % p.K, G = p.K / 8;
   double num = 0, den = 0;

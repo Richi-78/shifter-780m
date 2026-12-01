@@ -4,6 +4,7 @@
 #include <hsa/hsa_ext_amd.h>
 
 #include <cstring>
+#include <sys/prctl.h>
 #include <fstream>
 #include <vector>
 
@@ -64,6 +65,10 @@ static hsa_status_t on_cpu_pool(hsa_amd_memory_pool_t pool, void *data) {
 }
 
 Runtime::Runtime() : p_(new Impl) {
+  // No transparent huge pages in this process: khugepaged migrating pages
+  // under ROCr's pinned host structures forced KFD queue evictions that the
+  // gfx1103 MES firmware failed to service (GPU reset, 2026-12-01).
+  prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0);
   check(hsa_init(), "hsa_init");
   check(hsa_iterate_agents(on_agent, p_), "hsa_iterate_agents");
   if (!p_->haveGpu || !p_->haveCpu)

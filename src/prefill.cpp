@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <unistd.h>
 
 namespace eng {
 
@@ -76,7 +77,15 @@ void Model::alloc_batch() {
   region("gus", B * 2 * F * 4);
   region("acts", B * F * 4);
   region("ys", B * H * 4);
-  batch_ = gpu_.alloc(at, "prefill scratch");
+  if (opt_.a4) {
+    const uint64_t R = std::max<uint64_t>(4, E) * B; // records: segments x tokens, or assignments
+    region("a4a", R * 4096 / 2);
+    region("a4u", R * 4096 / 16);
+    region("a4z", R * 4096 / 16);
+    region("a4s", R * 4);
+    region("a4g", R * 4);
+  }
+  batch_ = opt_.a4 ? gpu_.alloc_exportable(at, "prefill scratch") : gpu_.alloc(at, "prefill scratch");
 }
 
 // Dense INT8 projection of rows [0, n) over `in` ([T][K] FP32): one A8 record
@@ -132,6 +141,20 @@ void Model::batch_linear(const std::string &name, uint64_t in, uint32_t Tn, uint
   }
 }
 
+// One dense projection in the batched layer: A4 (HSA INT4) for SHI4 weights
+// when enabled, the Vulkan A8 GEMM otherwise. Regions are prefill scratch names.
+void Model::batch_proj(const std::string &name, const char *in, uint32_t Tn, const char *y, uint32_t ldy,
+                       uint32_t split, const char *y2, uint32_t ldy2) {
+  if (opt_.a4 && ck_.weight(name).codec == sq::Codec::SHI4P) {
+    a4_flush();
+    a4_linear(name, in, Tn, y, ldy, split, y2, ldy2);
+    a4_resume();
+    return;
+  }
+  const uint64_t BA = batch_.address;
+  batch_linear(name, BA + boff_[in], Tn, BA + boff_[y], ldy, split, y2 ? BA + boff_[y2] : 0, ldy2);
+}
+
 void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
   const auto &c = ck_.config();
   const uint64_t BA = batch_.address;
@@ -150,7 +173,7 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
     uint64_t st = state_.address + uint64_t(g) * (uint64_t(c.linValueHeads) * 128 * 128 * 4 + 3 * 8192 * 4);
     uint64_t ring = st + uint64_t(c.linValueHeads) * 128 * 128 * 4;
     const uint32_t C = 2 * c.linKeyHeads * 128 + c.linValueHeads * 128;
-    batch_linear(p + "gdn.query", R("xn"), Tn, R("big"), C, C, R("z"), c.linValueHeads * 128);
+    batch_proj(p + "gdn.query", "xn", Tn, "big", C, C, "z", c.linValueHeads * 128);
     Bf16BPush ab{addr(p + "gdn.a_projection"), R("xn"), R("ab"), H, 2 * c.linValueHeads, Tn};
     gpu_.dispatch(pipe_["gemm_bf16"], ab, (2 * c.linValueHeads + 15) / 16, (Tn + 63) / 64);
     gpu_.barrier();
@@ -167,7 +190,7 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
     gpu_.dispatch(pipe_["rmsnorm"], gn, Tn * c.linValueHeads);
     gpu_.barrier();
     stamp("gdn.rec");
-    batch_linear(p + "gdn.output", R("gated"), Tn, R("tmp"), H);
+    batch_proj(p + "gdn.output", "gated", Tn, "tmp", H);
     gpu_.barrier();
     stamp("gdn.out");
   } else {
@@ -177,7 +200,7 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
     uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2;
     uint64_t kc = kv_.address + uint64_t(a) * 2 * kvBytes, vc = kc + kvBytes;
     const uint32_t QW = (2 * c.heads + 2 * c.kvHeads) * 256; // 9216 projection rows
-    batch_linear(p + "attention.query", R("xn"), Tn, R("big"), QW);
+    batch_proj(p + "attention.query", "xn", Tn, "big", QW);
     gpu_.barrier();
     stamp("attn.in");
     PrepPush pp{R("big"), addr(ck_.param_tensor(L(i) + "attention/query_norm")),
@@ -206,7 +229,7 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
       gpu_.barrier();
     }
     stamp("attn.core");
-    batch_linear(p + "attention.output", R("attn_o"), Tn, R("tmp"), H);
+    batch_proj(p + "attention.output", "attn_o", Tn, "tmp", H);
     gpu_.barrier();
     stamp("attn.out");
   }
@@ -232,20 +255,26 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
 
   const sq::Weight &gw = ck_.weight(p + "moe.experts.0.gate");
   const sq::Weight &dw = ck_.weight(p + "moe.experts.0.down");
-  QuantPush q1{R("xn"), addr(gw.signs), addr(gw.inputScale), R("rexp"), scale_map(gw), R("rtok"),
-               R("rece"), H, H, 0, 0, Rec};
-  gpu_.dispatch(pipe_["quant"], q1, Tn * E);
-  gpu_.barrier();
-  stamp("moe.quant1");
+  const bool a4g = opt_.a4 && gw.codec == sq::Codec::SHI4P, a4d = opt_.a4 && dw.codec == sq::Codec::SHI4P;
   auto gemmName = [](const sq::Weight &w) {
     return "gemm" + std::to_string(w.codec == sq::Codec::SHI4P ? 14 : sq::codec_bits(w.codec)) + "_32";
   };
   auto corrOf = [&](const sq::Weight &w) { return w.codec == sq::Codec::SHI4P ? addr(w.corrections) : 0; };
-  GemmPush gu{addr(gw.core), R("rece"), addr(gw.outputScale), R("gu"), R("cnt"), R("off"), corrOf(gw),
-              H, 2 * F, 2 * F, 0, Tn, 2 * F, 0};
-  gpu_.dispatch(pipe_[gemmName(gw)], gu, (2 * F + 127) / 128,
-                (Tn + 63) / 64, c.experts);
-  batch_linear(p + "moe.shared.gate", R("xn"), Tn, R("gus"), 2 * F);
+  if (a4g) {
+    a4_flush();
+    a4_experts(gw, "xn", H, true, Tn, "gu");
+    a4_resume();
+  } else {
+    QuantPush q1{R("xn"), addr(gw.signs), addr(gw.inputScale), R("rexp"), scale_map(gw), R("rtok"),
+                 R("rece"), H, H, 0, 0, Rec};
+    gpu_.dispatch(pipe_["quant"], q1, Tn * E);
+    gpu_.barrier();
+    stamp("moe.quant1");
+    GemmPush gu{addr(gw.core), R("rece"), addr(gw.outputScale), R("gu"), R("cnt"), R("off"), corrOf(gw),
+                H, 2 * F, 2 * F, 0, Tn, 2 * F, 0};
+    gpu_.dispatch(pipe_[gemmName(gw)], gu, (2 * F + 127) / 128, (Tn + 63) / 64, c.experts);
+  }
+  batch_proj(p + "moe.shared.gate", "xn", Tn, "gus", 2 * F);
   gpu_.barrier();
   stamp("moe.gateup");
   SwigluPush sw{R("gu"), R("act"), F};
@@ -253,16 +282,21 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
   SwigluPush sws{R("gus"), R("acts"), F};
   gpu_.dispatch(pipe_["swiglu"], sws, (F + 255) / 256, Tn);
   gpu_.barrier();
-  QuantPush q2{R("act"), addr(dw.signs), addr(dw.inputScale), R("rexp"), scale_map(dw), 0,
-               R("rece"), F, F, 0, 0, Rec};
-  gpu_.dispatch(pipe_["quant"], q2, Tn * E);
-  gpu_.barrier();
-  stamp("moe.quant2");
-  GemmPush dn{addr(dw.core), R("rece"), addr(dw.outputScale), R("yd"), R("cnt"), R("off"), corrOf(dw),
-              F, H, H, 0, Tn, H, 0};
-  gpu_.dispatch(pipe_[gemmName(dw)], dn, (H + 127) / 128,
-                (Tn + 63) / 64, c.experts);
-  batch_linear(p + "moe.shared.down", R("acts"), Tn, R("ys"), H);
+  if (a4d) {
+    a4_flush();
+    a4_experts(dw, "act", F, false, Tn, "yd");
+    a4_resume();
+  } else {
+    QuantPush q2{R("act"), addr(dw.signs), addr(dw.inputScale), R("rexp"), scale_map(dw), 0,
+                 R("rece"), F, F, 0, 0, Rec};
+    gpu_.dispatch(pipe_["quant"], q2, Tn * E);
+    gpu_.barrier();
+    stamp("moe.quant2");
+    GemmPush dn{addr(dw.core), R("rece"), addr(dw.outputScale), R("yd"), R("cnt"), R("off"), corrOf(dw),
+                F, H, H, 0, Tn, H, 0};
+    gpu_.dispatch(pipe_[gemmName(dw)], dn, (H + 127) / 128, (Tn + 63) / 64, c.experts);
+  }
+  batch_proj(p + "moe.shared.down", "acts", Tn, "ys", H);
   gpu_.barrier();
   stamp("moe.down");
   CombineMoePush cb{R("x"), R("yd"), R("ys"), R("wts"), R("pos"), H, E};
@@ -372,6 +406,144 @@ void Model::prefill(const std::vector<uint32_t> &ids) {
   lastLogits_.resize(c.vocab);
   std::memcpy(lastLogits_.data(), static_cast<const char *>(io_.map) + ioLogitsOff_,
               uint64_t(c.vocab) * 4);
+}
+
+} // namespace eng
+
+// ---------------------------------------------------------------------------
+// A4 prefill: SHI4 projections on native INT4 WMMA through HSA, sharing the
+// Vulkan weight arenas and prefill scratch via dma-buf. Vulkan and HSA work
+// never overlap: a4_flush() completes the recorded Vulkan commands first.
+namespace {
+struct QsArgs { const void *codes; void *qs; float *wsc; uint32_t N, K; };
+struct ActArgs {
+  const float *in; const uint32_t *tok, *sel, *map; const uint16_t *signs, *scaleIn;
+  uint8_t *a, *u, *zs; float *s, *gs; uint32_t K, inStride, rowBase;
+};
+struct A4Args {
+  const void *wq, *wr, *wqs; const float *wsc; const uint16_t *so; const void *aa, *au, *az;
+  const float *s, *gs; float *y; uint32_t N, K, T, ldy; const uint32_t *cnt, *off; uint32_t rowBase, yCol;
+};
+} // namespace
+
+namespace eng {
+
+void Model::init_a4() {
+  hsa_ = std::make_unique<hrt::Runtime>();
+  auto dir = opt_.hipDir;
+  hsa_->load(dir / "a4.hsaco");
+  hsa_->load(dir / "gemm.hsaco");
+  for (auto &a : arenas_) {
+    int fd = gpu_.export_fd(a);
+    std::size_t n = 0;
+    arenaHsa_.push_back(static_cast<uint8_t *>(hsa_->import_dmabuf(fd, &n)));
+    ::close(fd);
+  }
+  {
+    int fd = gpu_.export_fd(batch_);
+    std::size_t n = 0;
+    batchHsa_ = static_cast<uint8_t *>(hsa_->import_dmabuf(fd, &n));
+    ::close(fd);
+  }
+  for (auto &[name, b] : scaleMaps_) {
+    std::vector<uint32_t> v(b.size / 4);
+    gpu_.download(b, 0, v.data(), v.size() * 4);
+    void *h = hsa_->alloc_host(v.size() * 4);
+    std::memcpy(h, v.data(), v.size() * 4);
+    scaleMapHsa_[name] = h;
+  }
+  // Weight group-sum planes for the second product.
+  double t = 0;
+  for (const sq::Weight *w : shi4Weights_)
+    for (uint64_t r0 = 0; r0 < w->n; r0 += 16384) {
+      uint32_t rows = uint32_t(std::min<uint64_t>(16384, w->n - r0));
+      QsArgs q{hsa(w->core) + r0 * (w->k / 2), hsa(w->core + ".qs") + r0 * (w->k / 16),
+               reinterpret_cast<float *>(hsa(w->core + ".wsc")) + r0, rows, uint32_t(w->k)};
+      t += hsa_->dispatch(hsa_->kernel("prep_qs"), &q, sizeof q, rows, 1, 1, 256);
+    }
+  if (opt_.verbose)
+    std::fprintf(stderr, "a4: %s, %zu arenas imported, qs planes for %zu SHI4 weights (%.2f s)\n",
+                 hsa_->name().c_str(), arenaHsa_.size(), shi4Weights_.size(), t);
+}
+
+uint8_t *Model::hsa(const std::string &tensor) {
+  auto it = weights_.find(tensor);
+  if (it == weights_.end())
+    throw sq::Error("weight not resident: " + tensor);
+  return arenaHsa_.at(it->second.arena) + it->second.off;
+}
+
+uint8_t *Model::bh(const char *region) { return batchHsa_ + boff_.at(region); }
+
+void Model::a4_flush() {
+  gpu_.host_barrier();
+  gpu_.submit_wait();
+  collect_timing();
+}
+
+void Model::a4_resume() {
+  gpu_.begin();
+  stamp("start");
+}
+
+double Model::hipSeconds(const char *stage, double s) {
+  if (opt_.timing)
+    timing_[std::string("hip.") + stage] += s * 1e3;
+  return s;
+}
+
+// Dense SHI4 weight over `in` ([T][K] FP32 scratch region): per input-scale
+// segment one act_a4 record set, then the INT4 GEMM (rows >= split -> y2).
+void Model::a4_linear(const std::string &name, const char *in, uint32_t Tn, const char *y, uint32_t ldy,
+                      uint32_t split, const char *y2, uint32_t ldy2) {
+  const sq::Weight &w = ck_.weight(name);
+  const uint32_t K = uint32_t(w.k);
+  for (const auto &seg : w.segments) {
+    ActArgs aa{reinterpret_cast<const float *>(bh(in)), nullptr, nullptr, nullptr,
+               reinterpret_cast<const uint16_t *>(hsa(w.signs)),
+               reinterpret_cast<const uint16_t *>(hsa(w.inputScale)), bh("a4a"), bh("a4u"), bh("a4z"),
+               reinterpret_cast<float *>(bh("a4s")), reinterpret_cast<float *>(bh("a4g")), K, K, seg.scaleIndex};
+    hipSeconds("act", hsa_->dispatch(hsa_->kernel("act_a4"), &aa, sizeof aa, Tn, 1, 1, 256));
+    auto run = [&](uint64_t a, uint64_t b, const char *dst, uint32_t ld, uint64_t origin) {
+      if (a >= b)
+        return;
+      A4Args g{hsa(w.core), hsa(w.corrections), hsa(w.core + ".qs"),
+               reinterpret_cast<const float *>(hsa(w.core + ".wsc")),
+               reinterpret_cast<const uint16_t *>(hsa(w.outputScale)), bh("a4a"), bh("a4u"), bh("a4z"),
+               reinterpret_cast<const float *>(bh("a4s")), reinterpret_cast<const float *>(bh("a4g")),
+               reinterpret_cast<float *>(bh(dst)), uint32_t(b - a), K, Tn, ld, nullptr, nullptr,
+               uint32_t(a), uint32_t(a - origin)};
+      hipSeconds("gemm", hsa_->dispatch(hsa_->kernel("gemm_a4_3p"), &g, sizeof g, uint32_t((b - a) / 128),
+                                        (Tn + 63) / 64, 1, 256));
+    };
+    if (split == 0) {
+      run(seg.begin, seg.end, y, ldy, 0);
+    } else {
+      run(seg.begin, std::min<uint64_t>(seg.end, split), y, ldy, 0);
+      run(std::max<uint64_t>(seg.begin, split), seg.end, y2, ldy2, split);
+    }
+  }
+}
+
+// Routed experts: records r (grouped by expert, from the GPU routing tables)
+// take their input row from `in` (row rtok[r] when gather, else row r).
+void Model::a4_experts(const sq::Weight &w, const char *in, uint32_t inStride, bool gather, uint32_t Tn,
+                       const char *y) {
+  const auto &c = ck_.config();
+  const uint32_t K = uint32_t(w.k), rows = uint32_t(w.n / c.experts), recs = Tn * c.topK;
+  ActArgs aa{reinterpret_cast<const float *>(bh(in)), gather ? reinterpret_cast<const uint32_t *>(bh("rtok")) : nullptr,
+             reinterpret_cast<const uint32_t *>(bh("rexp")), static_cast<const uint32_t *>(scaleMapHsa_.at(w.name)),
+             reinterpret_cast<const uint16_t *>(hsa(w.signs)), reinterpret_cast<const uint16_t *>(hsa(w.inputScale)),
+             bh("a4a"), bh("a4u"), bh("a4z"), reinterpret_cast<float *>(bh("a4s")),
+             reinterpret_cast<float *>(bh("a4g")), K, inStride, 0};
+  hipSeconds("act", hsa_->dispatch(hsa_->kernel("act_a4"), &aa, sizeof aa, recs, 1, 1, 256));
+  A4Args g{hsa(w.core), hsa(w.corrections), hsa(w.core + ".qs"), reinterpret_cast<const float *>(hsa(w.core + ".wsc")),
+           reinterpret_cast<const uint16_t *>(hsa(w.outputScale)), bh("a4a"), bh("a4u"), bh("a4z"),
+           reinterpret_cast<const float *>(bh("a4s")), reinterpret_cast<const float *>(bh("a4g")),
+           reinterpret_cast<float *>(bh(y)), rows, K, Tn, rows,
+           reinterpret_cast<const uint32_t *>(bh("cnt")), reinterpret_cast<const uint32_t *>(bh("off")), 0, 0};
+  hipSeconds("gemm", hsa_->dispatch(hsa_->kernel("gemm_a4_3p"), &g, sizeof g, rows / 128, (Tn + 63) / 64,
+                                    c.experts, 256));
 }
 
 } // namespace eng

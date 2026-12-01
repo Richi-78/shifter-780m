@@ -19,7 +19,7 @@ struct ActArgs {
   uint8_t *a, *u, *zs; float *s, *gs; uint32_t K, inStride, rowBase;
 };
 struct A4Args {
-  const void *wq, *wr, *wqs; const float *wsc, *so; const void *aa, *au, *az; const float *s, *gs;
+  const void *wq, *wr, *wqs; const float *wsc; const uint16_t *so; const void *aa, *au, *az; const float *s, *gs;
   float *y; uint32_t N, K, T, ldy; const uint32_t *cnt, *off; uint32_t rowBase, yCol;
 };
 
@@ -141,7 +141,8 @@ int main(int argc, char **argv) {
 
   // --- gemm_a4_3p
   float *dY = static_cast<float *>(rt.alloc_device(size_t(T) * N * 4));
-  float *dSo = up(rt, so);
+  std::vector<uint16_t> so16(N, 0x3F80); // 1.0
+  uint16_t *dSo = up(rt, so16);
   A4Args ga{dCodes, dCorr, dQs, dWsc, dSo, dA, dU, dZ, dS, dGs, dY, N, K, T, N, nullptr, nullptr, 0, 0};
   rt.dispatch(rt.kernel("gemm_a4_3p"), &ga, sizeof ga, N / 128, (T + 63) / 64, 1, 256);
   auto Y = down(rt, dY, size_t(T) * N);

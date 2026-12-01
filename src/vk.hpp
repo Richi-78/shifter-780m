@@ -56,6 +56,11 @@ public:
   // Device-local (preferred) storage buffer; falls back to host-visible
   // memory when the device-local heap cannot hold it.
   Buffer alloc(std::size_t bytes, const char *what);
+  // Device-local memory exportable as a dma-buf (for HSA interop). Throws if
+  // the driver lacks VK_EXT_external_memory_dma_buf.
+  Buffer alloc_exportable(std::size_t bytes, const char *what);
+  int export_fd(const Buffer &b); // new dma-buf fd; caller closes
+  bool can_export() const { return canExport_; }
   // Host-visible, host-coherent, persistently mapped (staging and readback).
   Buffer alloc_host(std::size_t bytes, const char *what);
   void free(Buffer &b);
@@ -90,7 +95,10 @@ public:
 
 private:
   uint32_t find_memory(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid);
-  Buffer make(std::size_t bytes, VkMemoryPropertyFlags props, uint32_t type, const char *what);
+  Buffer make(std::size_t bytes, VkMemoryPropertyFlags props, uint32_t type, const char *what,
+              bool exportable = false);
+  bool canExport_ = false;
+  PFN_vkGetMemoryFdKHR getMemoryFd_ = nullptr;
 
   VkInstance instance_ = VK_NULL_HANDLE;
   VkPhysicalDevice phys_ = VK_NULL_HANDLE;

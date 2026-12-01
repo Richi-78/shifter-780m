@@ -5,13 +5,14 @@
 #include "../src/hsa_rt.hpp"
 
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <random>
 #include <vector>
 
 struct A4Args {
   const void *wq, *wr, *wqs;
-  const float *wsc, *so;
+  const float *wsc; const uint16_t *so;
   const void *aa, *au, *az;
   const float *s, *gs;
   float *y;
@@ -67,13 +68,15 @@ int main(int argc, char **argv) {
     auto wsc = floats(N, 0.5f, 2.f), so = floats(N, 1e-3f, 2e-3f), s = floats(T, 0.01f, 0.02f),
          gs = floats(T, 0.1f, 0.2f);
     float *y4 = static_cast<float *>(rt.alloc_device(size_t(T) * N * 4));
-    A4Args a4{upload(rt, wq), upload(rt, wr), upload(rt, wqs), upload(rt, wsc), upload(rt, so),
+    std::vector<uint16_t> so16(N);
+    for (uint32_t i = 0; i < N; ++i) { uint32_t u; std::memcpy(&u, &so[i], 4); so16[i] = uint16_t(u >> 16); so[i] = 0; std::memcpy(&so[i], &(u &= 0xFFFF0000u), 4); }
+    A4Args a4{upload(rt, wq), upload(rt, wr), upload(rt, wqs), upload(rt, wsc), upload(rt, so16),
               upload(rt, aa), upload(rt, au), upload(rt, az), upload(rt, s), upload(rt, gs),
               y4, N, K, T, N, nullptr, nullptr, 0, 0};
     // INT8 operands.
     auto w8 = bytes(size_t(N) * K), x8 = bytes(size_t(T) * K);
     float *y8 = static_cast<float *>(rt.alloc_device(size_t(T) * N * 4));
-    A8Args a8{upload(rt, w8), a4.so, upload(rt, x8), a4.s, y8, N, K, T, N};
+    A8Args a8{upload(rt, w8), upload(rt, so), upload(rt, x8), a4.s, y8, N, K, T, N};
 
     auto &k4 = rt.kernel("gemm_a4_3p");
     auto &k8 = rt.kernel("gemm_a8_i8");

@@ -66,6 +66,7 @@ public:
 
   const Config &config() const { return config_; }
   Bytes tensor(const std::string &name) const; // by model-map storage name
+  bool has_tensor(const std::string &name) const { return storage_.count(name) != 0; }
   const Weight &weight(const std::string &name) const;
   // Logical parameter ("text/layers/0/gdn/query") -> slices.
   std::vector<Slice> slices(const std::string &param) const;

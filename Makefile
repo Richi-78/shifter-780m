@@ -2,17 +2,17 @@ CXX ?= c++
 CXXFLAGS ?= -O2 -g -std=c++20 -Wall -Wextra -Wshadow -Wno-missing-field-initializers
 BUILD := build
 SRC := src
-OBJS := $(BUILD)/vk.o $(BUILD)/checkpoint.o $(BUILD)/model.o $(BUILD)/prefill.o $(BUILD)/sampler.o $(BUILD)/serve.o $(BUILD)/main.o
+OBJS := $(BUILD)/vk.o $(BUILD)/checkpoint.o $(BUILD)/model.o $(BUILD)/prefill.o $(BUILD)/sampler.o $(BUILD)/serve.o $(BUILD)/main.o $(BUILD)/hsa_rt.o
 SHADERS := $(wildcard $(SRC)/shaders/*.comp) $(SRC)/shaders/common.glsl
 
 all: $(BUILD)/engine $(BUILD)/spv/.stamp
 
 $(BUILD)/%.o: $(SRC)/%.cpp $(wildcard $(SRC)/*.hpp)
 	@mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -Ithird_party -c $< -o $@
+	$(CXX) $(CXXFLAGS) -Ithird_party -I$(ROCR)/opt/rocm/include -c $< -o $@
 
-$(BUILD)/engine: $(OBJS)
-	$(CXX) $(CXXFLAGS) $^ -o $@ -lvulkan
+$(BUILD)/engine: $(OBJS) $(BUILD)/hip/a4.hsaco $(BUILD)/hip/gemm.hsaco
+	$(CXX) $(CXXFLAGS) $(OBJS) -o $@ -lvulkan $(HSA_LINK)
 
 $(BUILD)/spv/.stamp: $(SHADERS)
 	sh $(SRC)/shaders/build.sh $(BUILD)/spv
@@ -49,8 +49,8 @@ $(BUILD)/test_fit: hip/test_fit.cpp $(BUILD)/shi4_fit.o $(BUILD)/hsa_rt.o $(BUIL
 
 hip: $(BUILD)/test_fit
 
-$(BUILD)/make_shi4: tools/make_shi4.cpp $(BUILD)/shi4_fit.o $(BUILD)/hsa_rt.o $(BUILD)/hip/fit.hsaco
-	$(CXX) $(CXXFLAGS) -Ithird_party tools/make_shi4.cpp $(BUILD)/shi4_fit.o $(BUILD)/hsa_rt.o -o $@ $(HSA_LINK)
+$(BUILD)/make_shi4: tools/make_shi4.cpp $(BUILD)/shi4_fit.o $(BUILD)/vk_fit.o $(BUILD)/vk.o $(BUILD)/hsa_rt.o $(BUILD)/hip/fit.hsaco $(BUILD)/spv/.stamp
+	$(CXX) $(CXXFLAGS) -Ithird_party -I$(ROCR)/opt/rocm/include tools/make_shi4.cpp $(BUILD)/shi4_fit.o $(BUILD)/vk_fit.o $(BUILD)/vk.o $(BUILD)/hsa_rt.o -o $@ -lvulkan $(HSA_LINK)
 
 hip: $(BUILD)/make_shi4
 

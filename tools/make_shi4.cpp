@@ -14,6 +14,7 @@
 // and manifest.json listing shapes, segments and fit errors.
 #include "../src/hsa_rt.hpp"
 #include "../src/shi4_fit.hpp"
+#include "../src/vk_fit.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -25,6 +26,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -39,6 +41,9 @@ struct Tensor {
   std::vector<uint64_t> shape;
 };
 
+// Tensors are read with pread into owned buffers, not mmapped: page-cache
+// reclaim of pages mapped into an HSA process (e.g. while a download churns
+// the cache) triggered KFD queue evictions that ended in GPU resets.
 class Safetensors {
 public:
   explicit Safetensors(const fs::path &dir) : dir_(dir) {
@@ -46,7 +51,7 @@ public:
     for (auto &[k, v] : idx["weight_map"].items()) file_[k] = v.get<std::string>();
   }
   ~Safetensors() {
-    for (auto &[n, m] : maps_) munmap(m.first, m.second);
+    for (auto &[n, fd] : fds_) ::close(fd);
   }
   Tensor get(const std::string &name) {
     auto it = file_.find(name);
@@ -54,13 +59,21 @@ public:
     auto &h = header(it->second);
     auto &e = h.at(name);
     if (e["dtype"] != "BF16") throw std::runtime_error(name + " is not BF16");
-    uint64_t begin = e["data_offsets"][0];
-    auto &m = maps_[it->second];
+    uint64_t begin = e["data_offsets"][0], end = e["data_offsets"][1];
+    auto &buf = owned_[name];
+    buf.resize((end - begin) / 2);
+    uint64_t off = base_[it->second] + begin, done = 0, n = end - begin;
+    while (done < n) {
+      ssize_t r = ::pread(fds_[it->second], reinterpret_cast<char *>(buf.data()) + done, n - done, off_t(off + done));
+      if (r <= 0) throw std::runtime_error("read failed: " + name);
+      done += uint64_t(r);
+    }
     Tensor t;
-    t.data = reinterpret_cast<const uint16_t *>(static_cast<const char *>(m.first) + base_[it->second] + begin);
+    t.data = buf.data();
     for (auto &d : e["shape"]) t.shape.push_back(d.get<uint64_t>());
     return t;
   }
+  void release() { owned_.clear(); }
 
 private:
   json &header(const std::string &file) {
@@ -69,23 +82,21 @@ private:
     fs::path p = dir_ / file;
     int fd = ::open(p.c_str(), O_RDONLY);
     if (fd < 0) throw std::runtime_error("cannot open " + p.string());
-    struct stat st;
-    fstat(fd, &st);
-    void *m = mmap(nullptr, size_t(st.st_size), PROT_READ, MAP_SHARED, fd, 0);
-    ::close(fd);
-    if (m == MAP_FAILED) throw std::runtime_error("mmap " + p.string());
-    maps_[file] = {m, size_t(st.st_size)};
-    uint64_t n;
-    std::memcpy(&n, m, 8);
+    fds_[file] = fd;
+    uint64_t n = 0;
+    if (::pread(fd, &n, 8, 0) != 8) throw std::runtime_error("short header " + p.string());
+    std::string h(n, '\0');
+    if (::pread(fd, h.data(), n, 8) != ssize_t(n)) throw std::runtime_error("short header " + p.string());
     base_[file] = 8 + n;
-    headers_[file] = json::parse(std::string(static_cast<const char *>(m) + 8, n));
+    headers_[file] = json::parse(h);
     return headers_[file];
   }
   fs::path dir_;
   std::map<std::string, std::string> file_;
   std::map<std::string, json> headers_;
-  std::map<std::string, std::pair<void *, size_t>> maps_;
+  std::map<std::string, int> fds_;
   std::map<std::string, uint64_t> base_;
+  std::map<std::string, std::vector<uint16_t>> owned_;
 };
 
 static uint16_t to_bf16(float f) { // values are already BF16-exact
@@ -114,13 +125,19 @@ struct Out {
 };
 
 int main(int argc, char **argv) try {
-  fs::path bf16 = "models/bf16", out = "models/shi4-parts", hsaco = "build/hip/fit.hsaco";
+  fs::path bf16 = "models/bf16", out = "models/shi4-parts", hsaco = "build/hip/fit.hsaco", spv = "build/spv";
+  bool useHsa = false;
+  std::string testIn, testSigns;
+  uint32_t testN = 0, testK = 0;
   int l0 = 0, l1 = 39;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--bf16") bf16 = argv[++i];
     else if (a == "--out") out = argv[++i];
     else if (a == "--hsaco") hsaco = argv[++i];
+    else if (a == "--hsa") useHsa = true;
+    else if (a == "--test") { testIn = argv[++i]; testN = uint32_t(std::stoul(argv[++i])); testK = uint32_t(std::stoul(argv[++i])); testSigns = argv[++i]; out = argv[++i]; }
+    else if (a == "--spv") spv = argv[++i];
     else if (a == "--layers") {
       std::string s = argv[++i];
       auto d = s.find('-');
@@ -128,11 +145,38 @@ int main(int argc, char **argv) try {
       l1 = d == std::string::npos ? l0 : std::stoi(s.substr(d + 1));
     } else throw std::runtime_error("unknown argument " + a);
   }
+  if (!testIn.empty()) {
+    // --test W.bf16 N K SIGNS.f32 OUT: fit one BF16 matrix, write raw results.
+    vk::Gpu g(false);
+    fit::VkFitter f(g, spv);
+    std::ifstream in(testIn, std::ios::binary);
+    std::vector<uint16_t> w(size_t(testN) * testK);
+    in.read(reinterpret_cast<char *>(w.data()), std::streamsize(w.size() * 2));
+    std::vector<float> sgn(testK);
+    std::ifstream(testSigns, std::ios::binary).read(reinterpret_cast<char *>(sgn.data()), testK * 4);
+    auto r = f.fit(w.data(), 1, testN, testK, sgn);
+    std::printf("vulkan fit relative error %.4f%%\n", 100 * std::sqrt(r.loss[0] / r.norm[0]));
+    write(out.string() + ".q", r.q.data(), r.q.size() * 4);
+    write(out.string() + ".r", r.r.data(), r.r.size());
+    write(out.string() + ".co", r.co.data(), r.co.size() * 4);
+    write(out.string() + ".ci", r.ci.data(), r.ci.size() * 4);
+    return 0;
+  }
   fs::create_directories(out);
   json cfg = json::parse(std::ifstream(bf16 / "config.json"))["text_config"];
-  hrt::Runtime rt;
-  rt.load(hsaco);
-  fit::Fitter fitter(rt);
+  // Vulkan fitter by default (stable); --hsa selects the HSA port.
+  std::unique_ptr<hrt::Runtime> rt;
+  std::unique_ptr<fit::Fitter> hfit;
+  std::unique_ptr<vk::Gpu> gpu;
+  std::unique_ptr<fit::VkFitter> vfit;
+  if (useHsa) {
+    rt = std::make_unique<hrt::Runtime>();
+    rt->load(hsaco);
+    hfit = std::make_unique<fit::Fitter>(*rt);
+  } else {
+    gpu = std::make_unique<vk::Gpu>(false);
+    vfit = std::make_unique<fit::VkFitter>(*gpu, spv);
+  }
   Safetensors st(bf16);
   json manifest = json::object();
   if (fs::exists(out / "manifest.json")) manifest = json::parse(std::ifstream(out / "manifest.json"));
@@ -213,7 +257,7 @@ int main(int argc, char **argv) try {
         for (size_t s = a; s < b; ++s)
           for (uint32_t r = 0; r < Nn; ++r)
             std::memcpy(&src[((s - a) * Nn + r) * K], w.parts[s][r], K * 2);
-        auto res = fitter.fit(src.data(), nullptr, M, Nn, K, signs);
+        auto res = vfit ? vfit->fit(src.data(), M, Nn, K, signs) : hfit->fit(src.data(), nullptr, M, Nn, K, signs);
         for (uint32_t m = 0; m < M; ++m) {
           size_t s = a + m;
           uint64_t base = row0 + uint64_t(m) * Nn;
@@ -249,6 +293,7 @@ int main(int argc, char **argv) try {
       std::fflush(stdout);
       std::ofstream(out / "manifest.json") << manifest.dump(1);
     }
+    st.release();
   }
   return 0;
 } catch (const std::exception &e) {

@@ -1,0 +1,26 @@
+#version 460
+// Per-matrix, per-column sums for the SHI4 input-scale update (FP64):
+//   num[m][k] = sum_rows w*p, den[m][k] = sum_rows p^2, p = P*co.
+#extension GL_EXT_shader_explicit_arithmetic_types_float64 : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P { uint64_t w, q, r, co, num, den; uint N, K, M, idxOffset; } p;
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer F64 { double v[]; };
+void main() {
+  uint idx = gl_GlobalInvocationID.x + p.idxOffset;
+  if (idx >= p.M * p.K) return;
+  uint m = idx / p.K, k = idx % p.K, G = p.K / 8;
+  double num = 0, den = 0;
+  for (uint n = 0; n < p.N; ++n) {
+    uint64_t row = uint64_t(m) * p.N + n;
+    uint qw = U32(p.q + (row * G + k / 8) * 4).v[0];
+    int qv = int((qw >> (4 * (k % 8))) & 15u);
+    qv = qv >= 8 ? qv - 16 : qv;
+    int P = clamp(16 * qv + int(I8(p.r + row * G + k / 8).v[0]), -128, 127);
+    float pv = float(P) * F32(p.co + row * 4).v[0];
+    num += double(F32(p.w + row * p.K * 4).v[k]) * double(pv);
+    den += double(pv) * double(pv);
+  }
+  F64(p.num).v[idx] = num;
+  F64(p.den).v[idx] = den;
+}

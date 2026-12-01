@@ -54,6 +54,7 @@ int main(int argc, char **argv) try {
     else if (a == "--ppl") pplFile = next();
     else if (a == "--ppl-ctx") pplCtx = uint32_t(std::stoul(next()));
     else if (a == "--ppl-chunks") pplChunks = std::stoi(next());
+    else if (a == "--a4") o.a4 = true;
     else if (a == "--timing") o.timing = true;
     else if (a == "--trace") { o.trace = true; traceFile = next(); }
     else if (a == "--capacity") o.capacity = uint32_t(std::stoul(next()));

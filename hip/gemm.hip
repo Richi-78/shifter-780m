@@ -24,7 +24,8 @@ struct A4Args {
   const u8 *wq;   // [N][K/2]   base codes, nibble k at bit 4*(k%2)
   const u8 *wr;   // [N][K/16]  group corrections (K/8 nibbles)
   const u8 *wqs;  // [N][K/16]  4-bit group sums of q
-  const float *wsc, *so;        // [N]
+  const float *wsc;             // [N] group-sum scales (prep_qs)
+  const u16 *so;                // [N] BF16 output scales
   const u8 *aa;   // [T][K/2]   activation codes
   const u8 *au;   // [T][K/16]  activation group corrections
   const u8 *az;   // [T][K/16]  4-bit group sums of the fitted activations
@@ -138,7 +139,7 @@ void gemm_a4_3p(A4Args p) {
     for (u32 j = 0; j < 2; ++j) {
       u32 n = n0 + wn + j * 16 + r16;
       u64 wr = wrow0 + n;
-      float so = p.so[wr], wsc = p.wsc[wr];
+      float so = bf16f(p.so[wr]), wsc = p.wsc[wr];
 #pragma unroll
       for (u32 e = 0; e < 8; ++e) {
         u32 t = wt + i * 16 + 2 * e + (lane >> 4);

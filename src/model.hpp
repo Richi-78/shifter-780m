@@ -2,6 +2,7 @@
 #pragma once
 
 #include "checkpoint.hpp"
+#include "hsa_rt.hpp"
 #include "vk.hpp"
 
 #include <map>
@@ -16,6 +17,8 @@ struct Options {
   bool verbose = false;
   bool timing = false; // per-stage GPU timestamps
   bool trace = false;  // keep the residual after every layer (last_trace)
+  bool a4 = false;     // prefill SHI4 projections with native INT4 WMMA (HSA)
+  std::filesystem::path hipDir; // a4.hsaco, gemm.hsaco (default: spv/../hip)
   uint32_t chunk = 1024; // prefill tokens per batch
   uint32_t layersPerSubmit = 1; // prefill layers per GPU submission
 };
@@ -69,8 +72,21 @@ private:
   void stamp(const char *what);
   void record_head();
   void collect_timing();
+  // ---- A4 prefill on native INT4 WMMA (HSA), see prefill.cpp
+  void init_a4();
+  uint8_t *hsa(const std::string &tensor);   // HSA address of a resident tensor
+  uint8_t *bh(const char *region);           // HSA address of a prefill scratch region
+  void a4_flush();                           // finish recorded Vulkan work, then HSA may run
+  void a4_resume();                          // start recording Vulkan work again
+  void a4_linear(const std::string &weight, const char *in, uint32_t tokens, const char *y,
+                 uint32_t ldy, uint32_t split = 0, const char *y2 = nullptr, uint32_t ldy2 = 0);
+  void a4_experts(const sq::Weight &w, const char *in, uint32_t inStride, bool gather,
+                  uint32_t tokens, const char *y);
+  double hipSeconds(const char *stage, double s);
   void alloc_batch();
   void batch_layer(uint32_t layer, uint32_t tokens, uint32_t pos0);
+  void batch_proj(const std::string &weight, const char *in, uint32_t tokens, const char *y,
+                  uint32_t ldy, uint32_t split = 0, const char *y2 = nullptr, uint32_t ldy2 = 0);
   void batch_linear(const std::string &weight, uint64_t in, uint32_t tokens, uint64_t y,
                     uint32_t ldy, uint32_t split = 0, uint64_t y2 = 0, uint32_t ldy2 = 0);
   void U32Set(uint32_t expert);
@@ -82,7 +98,17 @@ private:
   Options opt_;
   vk::Gpu gpu_;
   std::map<std::string, vk::Pipeline> pipe_;
-  std::map<std::string, vk::Buffer> weights_;
+  struct Placed {
+    uint32_t arena;
+    uint64_t off, size;
+  };
+  std::map<std::string, Placed> weights_; // tensor -> arena placement
+  std::vector<vk::Buffer> arenas_;
+  std::vector<const sq::Weight *> shi4Weights_; // A4: weights with qs planes
+  std::unique_ptr<hrt::Runtime> hsa_;
+  std::vector<uint8_t *> arenaHsa_;
+  uint8_t *batchHsa_ = nullptr;
+  std::map<std::string, void *> scaleMapHsa_;
   std::map<std::string, vk::Buffer> scaleMaps_; // expert -> input-scale row
   vk::Buffer scratch_, state_, kv_, io_, batch_;
   std::map<std::string, uint64_t> boff_; // prefill scratch regions
