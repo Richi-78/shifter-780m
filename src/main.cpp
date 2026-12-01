@@ -3,6 +3,7 @@
 //          [--hidden LAYER FILE] [--timing] [--capacity N] [--spv DIR]
 // Greedy continuation IDs go to stdout; per-token timing to stderr.
 #include "model.hpp"
+#include "serve.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -25,6 +26,7 @@ static std::vector<uint32_t> parse_ids(const std::string &s) {
 int main(int argc, char **argv) try {
   std::string model, spv, logitsFile, hiddenFile, traceFile, probeW, probeIn, probeOut;
   uint32_t probeE = 0;
+  bool serve = false;
   std::string layersIn, layersOut;
   std::vector<uint32_t> ids;
   int gen = 0, hiddenLayer = -1;
@@ -44,6 +46,7 @@ int main(int argc, char **argv) try {
     else if (a == "--hidden") { hiddenLayer = std::stoi(next()); hiddenFile = next(); }
     else if (a == "--probe") { probeW = next(); probeE = uint32_t(std::stoul(next())); probeIn = next(); probeOut = next(); }
     else if (a == "--layers") { layersIn = next(); layersOut = next(); }
+    else if (a == "--serve") serve = true;
     else if (a == "--timing") o.timing = true;
     else if (a == "--trace") { o.trace = true; traceFile = next(); }
     else if (a == "--capacity") o.capacity = uint32_t(std::stoul(next()));
@@ -80,6 +83,11 @@ int main(int argc, char **argv) try {
     auto y = pm.probe(probeW, probeE, x);
     std::ofstream(probeOut, std::ios::binary).write(reinterpret_cast<const char *>(y.data()), std::streamsize(y.size() * 4));
     return 0;
+  }
+  if (serve) {
+    if (spv.empty()) spv = (std::filesystem::path(argv[0]).parent_path() / "spv").string();
+    eng::Model sm(model, spv, o);
+    return eng::serve_stdio(sm);
   }
   if (model.empty() || ids.empty())
     throw std::runtime_error("usage: engine --model M.gguf --ids a,b,c [--gen N]");

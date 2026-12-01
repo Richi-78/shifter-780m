@@ -28,6 +28,12 @@ public:
   uint32_t position() const { return pos_; }
   uint32_t capacity() const { return opt_.capacity; }
   void reset();
+  // Prefix reuse: save / restore the recurrent state and position (and the
+  // logits of the last step) in a GPU-side slot.
+  void snapshot(uint32_t slot);
+  void prefill(const std::vector<uint32_t> &ids);
+  bool restore(uint32_t slot);
+  const std::vector<float> &current_logits() const { return lastLogits_; }
   // Debug: run one layer at position() on residual x (state as it stands).
   std::vector<float> layer_once(uint32_t layer, const std::vector<float> &x,
                                 std::vector<uint32_t> *experts = nullptr);
@@ -71,6 +77,14 @@ private:
   std::vector<std::string> stamps_;
   std::map<std::string, double> timing_;
   std::vector<float> trace_;
+  std::vector<float> lastLogits_;
+  struct Snapshot {
+    vk::Buffer state;
+    uint32_t pos = 0;
+    std::vector<float> logits;
+    bool valid = false;
+  };
+  std::vector<Snapshot> snapshots_;
  public:
   std::vector<float> lastMixer_; // layer_once: attention/GDN output
  private:

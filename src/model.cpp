@@ -112,6 +112,8 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
 }
 
 Model::~Model() {
+  for (auto &sn : snapshots_)
+    gpu_.free(sn.state);
   for (auto &[n, b] : weights_)
     gpu_.free(b);
   for (auto &[n, b] : scaleMaps_)
@@ -203,6 +205,7 @@ uint64_t Model::addr(const std::string &tensor) {
 
 void Model::reset() {
   pos_ = 0;
+  lastLogits_.clear();
   gpu_.fill_zero(state_);
   gpu_.fill_zero(kv_);
 }
@@ -433,6 +436,41 @@ std::vector<float> Model::layer_once(uint32_t layer, const std::vector<float> &x
   return out;
 }
 
+// Consume `ids` from position(); the logits of the last one stay current.
+// (Serial for now; the batched path replaces this body.)
+void Model::prefill(const std::vector<uint32_t> &ids) {
+  for (auto id : ids)
+    step(id);
+}
+
+void Model::snapshot(uint32_t slot) {
+  if (slot >= snapshots_.size())
+    snapshots_.resize(slot + 1);
+  auto &sn = snapshots_[slot];
+  if (!sn.state.buffer)
+    sn.state = gpu_.alloc(state_.size, "snapshot");
+  gpu_.begin();
+  gpu_.copy(state_, 0, sn.state, 0, state_.size);
+  gpu_.submit_wait();
+  sn.pos = pos_;
+  sn.logits = lastLogits_;
+  sn.valid = true;
+}
+
+bool Model::restore(uint32_t slot) {
+  if (slot >= snapshots_.size() || !snapshots_[slot].valid)
+    return false;
+  auto &sn = snapshots_[slot];
+  gpu_.begin();
+  gpu_.copy(sn.state, 0, state_, 0, state_.size);
+  gpu_.submit_wait();
+  // KV entries at positions >= sn.pos are stale but never read: attention
+  // only covers [0, pos] and each step overwrites its own position.
+  pos_ = sn.pos;
+  lastLogits_ = sn.logits;
+  return true;
+}
+
 void Model::U32Set(uint32_t expert) {
   // sel[0] = expert, for probes.
   gpu_.upload(scratch_, off_["sel"], &expert, 4);
@@ -503,6 +541,7 @@ std::vector<float> Model::step(uint32_t token, int stopAfter) {
   }
   std::vector<float> logits(c.vocab);
   std::memcpy(logits.data(), static_cast<const char *>(io_.map) + logitsOff, uint64_t(c.vocab) * 4);
+  lastLogits_ = logits;
   return logits;
 }
 
