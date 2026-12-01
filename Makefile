@@ -22,3 +22,21 @@ clean:
 	rm -rf $(BUILD)
 
 .PHONY: all clean
+
+# ---- Native gfx1103 kernels (HIP via system clang) on a local ROCr ------
+ROCR := $(abspath probes/rocr-local/root)
+HIPCC := clang -x hip --offload-arch=gfx1103 --offload-device-only --no-gpu-bundle-output -nogpulib -nogpuinc -O3 -std=c++17
+HSA_LINK := -L$(ROCR)/opt/rocm/lib -Wl,-rpath-link,$(ROCR)/usr/lib -lhsa-runtime64 -Wl,--disable-new-dtags,-rpath,$(ROCR)/opt/rocm/lib:$(ROCR)/usr/lib
+
+$(BUILD)/hip/%.hsaco: hip/%.hip hip/hipmini.h
+	@mkdir -p $(BUILD)/hip
+	$(HIPCC) -o $@ $<
+
+$(BUILD)/hsa_rt.o: $(SRC)/hsa_rt.cpp $(SRC)/hsa_rt.hpp
+	$(CXX) $(CXXFLAGS) -I$(ROCR)/opt/rocm/include -c $< -o $@
+
+$(BUILD)/bench_gemm: hip/bench_gemm.cpp $(BUILD)/hsa_rt.o $(BUILD)/hip/gemm.hsaco
+	$(CXX) $(CXXFLAGS) hip/bench_gemm.cpp $(BUILD)/hsa_rt.o -o $@ $(HSA_LINK)
+
+hip: $(BUILD)/bench_gemm
+.PHONY: hip
