@@ -586,6 +586,7 @@ void Model::prefill(const std::vector<uint32_t> &ids) {
 // A4 prefill: SHI4 projections on native INT4 WMMA through HSA, sharing the
 // Vulkan weight arenas and prefill scratch via dma-buf. Vulkan and HSA work
 // never overlap: a4_flush() completes the recorded Vulkan commands first.
+#ifdef WITH_HSA
 namespace {
 struct QsArgs { const void *codes; void *qs; float *wsc; uint32_t N, K; };
 struct ActArgs {
@@ -719,6 +720,23 @@ void Model::a4_experts(const sq::Weight &w, const char *in, uint32_t inStride, b
 }
 
 } // namespace eng
+#else
+namespace eng {
+void Model::init_a4() { throw sq::Error("--a4-hsa requires building with WITH_HSA=1"); }
+uint8_t *Model::hsa(const std::string &) { throw sq::Error("--a4-hsa requires building with WITH_HSA=1"); }
+uint8_t *Model::bh(const char *) { throw sq::Error("--a4-hsa requires building with WITH_HSA=1"); }
+void Model::a4_flush() { throw sq::Error("--a4-hsa requires building with WITH_HSA=1"); }
+void Model::a4_resume() { throw sq::Error("--a4-hsa requires building with WITH_HSA=1"); }
+double Model::hipSeconds(const char *, double s) { return s; }
+void Model::a4_linear(const std::string &, const char *, uint32_t, const char *, uint32_t, uint32_t,
+                      const char *, uint32_t) {
+  throw sq::Error("--a4-hsa requires building with WITH_HSA=1");
+}
+void Model::a4_experts(const sq::Weight &, const char *, uint32_t, bool, uint32_t, const char *) {
+  throw sq::Error("--a4-hsa requires building with WITH_HSA=1");
+}
+} // namespace eng
+#endif
 
 // ---------------------------------------------------------------------------
 // A4 prefill on Vulkan: the same three-product arithmetic with the 4-bit

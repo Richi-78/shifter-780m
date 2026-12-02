@@ -2,7 +2,9 @@
 #pragma once
 
 #include "checkpoint.hpp"
+#ifdef WITH_HSA
 #include "hsa_rt.hpp"
+#endif
 #include "vk.hpp"
 
 #include <map>
@@ -155,10 +157,12 @@ private:
   std::map<std::string, Placed> weights_; // tensor -> arena placement
   std::vector<vk::Buffer> arenas_;
   std::vector<const sq::Weight *> shi4Weights_; // A4: weights with qs planes
+#ifdef WITH_HSA
   std::unique_ptr<hrt::Runtime> hsa_;
   std::vector<uint8_t *> arenaHsa_;
   uint8_t *batchHsa_ = nullptr;
   std::map<std::string, void *> scaleMapHsa_;
+#endif
   std::map<std::string, vk::Buffer> scaleMaps_; // expert -> input-scale row
   vk::Buffer scratch_, state_, kv_, io_, batch_;
   vk::Buffer mtpShortlist_;

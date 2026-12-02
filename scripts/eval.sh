@@ -10,7 +10,7 @@ CHUNKS=${CHUNKS:-80}
 cd "$(dirname "$0")/.."
 mkdir -p results
 OUT=results/$NAME.txt
-LOCK="flock -w 3600 $HOME/tpch/.bench.lock"
+LOCK="${BENCH_LOCK:+flock -w 3600 $BENCH_LOCK}"
 {
   echo "# $NAME: $MODEL $*  ($(date -Is))"
   $LOCK build/engine --model "$MODEL" "$@" --ppl models/eval/wiki.test.u32 --ppl-ctx 512 --ppl-chunks "$CHUNKS" 2>/dev/null

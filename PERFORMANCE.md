@@ -1,9 +1,8 @@
 # Performance (Radeon 780M, Ryzen 7 8745HS, RADV, current numbers only)
 
-Same machine, same model. Baseline: llama.cpp Vulkan build from
-`~/Work/qwen-780m/build/llama-vulkan` with unsloth `Qwen3.6-35B-A3B-UD-Q4_K_M`
-(20.6 GiB), `llama-bench -ngl 99 -fa 1` (`-p 1000,4000,8000`; decode `-n 128`,
-`-d 8000` for the long context). shifter-780m: `build/engine --prefill`
+Same machine, same model. Baseline: llama.cpp Vulkan build (`llama-bench -ngl 99 -fa 1`)
+with unsloth `Qwen3.6-35B-A3B-UD-Q4_K_M` (20.6 GiB), `-p 1000,4000,8000` and
+decode `-n 128` (`-d 8000` for the long context). shifter-780m: `build/engine --prefill`
 (4096-token chunks, 4 layers/submit) and greedy decode, wall time per token.
 Measured 2026-12-02 (decode numbers vary by ~3% with desktop load).
 
