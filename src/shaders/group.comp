@@ -6,7 +6,7 @@
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
   uint64_t sel, cnt, off, tok, exp_, pos, ind;
-  uint T, K, E, gxGu, gxDn;
+  uint T, K, E, gxGu, gxDn, tm;
 } p;
 shared uint c[256], o[256], cur[256];
 void main() {
@@ -23,7 +23,7 @@ void main() {
       s += c[e];
       mx = max(mx, c[e]);
     }
-    uint gy = (mx + 63u) / 64u;
+    uint gy = (mx + p.tm - 1u) / p.tm;
     if (p.ind != 0) {
       U32(p.ind).v[0] = p.gxGu;
       U32(p.ind).v[1] = gy;

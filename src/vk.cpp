@@ -13,7 +13,7 @@ void check(VkResult r, const char *what) {
 
 namespace {
 constexpr std::size_t stagingBytes = 64ull << 20;
-constexpr uint32_t maxTimestamps = 512;
+constexpr uint32_t maxTimestamps = 2048;
 
 bool has_ext(const std::vector<VkExtensionProperties> &all, const char *name) {
   for (auto &e : all)

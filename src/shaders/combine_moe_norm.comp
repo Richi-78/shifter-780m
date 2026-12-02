@@ -1,0 +1,99 @@
+#version 460
+// Fused vectorized MoE residual combine + optional next-layer RMSNorm:
+//   x[t] += wts[t][K] * ys[t] + sum_{j=0..K-1} wts[t][j] * yd[r_j]
+//   if (normW != 0) yn[t] = rmsnorm(x[t], normW, offset=1, eps)
+// When pos != 0 (prefill): r_j = pos[t*K + j], ys = ys_base + t*n.
+// When pos == 0 (decode, t = 0): r_j = j, ys = yd + K*n.
+// One 256-thread workgroup per token t, coalesced 128-bit F4 loads/stores.
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint YD_FP16 = 0;
+layout(push_constant, scalar) uniform P {
+  uint64_t x, yd, ys, wts, pos, normW, yn;
+  uint n, K;
+  float eps;
+} p;
+
+shared float red[8];
+
+vec4 bf16x4(uvec2 s) {
+  return vec4(uintBitsToFloat(s.x << 16), uintBitsToFloat(s.x & 0xFFFF0000u),
+              uintBitsToFloat(s.y << 16), uintBitsToFloat(s.y & 0xFFFF0000u));
+}
+
+void main() {
+  uint t = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+  uint n4 = p.n >> 2;
+  F32 w = F32(p.wts + uint64_t(t) * (p.K + 1u) * 4u);
+  uint64_t ysAddr = p.pos != 0 ? (p.ys + uint64_t(t) * p.n * 4u) : (p.yd + uint64_t(p.K) * p.n * 4u);
+  F4 YS = F4(ysAddr);
+  F4 X4 = F4(p.x + uint64_t(t) * p.n * 4u);
+
+  if (n4 == 512u) {
+    float ws = w.v[p.K];
+    vec4 s0 = ws * YS.v[tid];
+    vec4 s1 = ws * YS.v[tid + 256u];
+    for (uint j = 0; j < p.K; ++j) {
+      uint r = p.pos != 0 ? U32(p.pos).v[t * p.K + j] : j;
+      float wj = w.v[j];
+      if (YD_FP16 != 0u) {
+        V2U YD2 = V2U(p.yd + uint64_t(r) * p.n * 2u);
+        uvec2 p0 = YD2.v[tid];
+        uvec2 p1 = YD2.v[tid + 256u];
+        s0 = fma(vec4(wj), vec4(unpackHalf2x16(p0.x), unpackHalf2x16(p0.y)), s0);
+        s1 = fma(vec4(wj), vec4(unpackHalf2x16(p1.x), unpackHalf2x16(p1.y)), s1);
+      } else {
+        F4 YD = F4(p.yd + uint64_t(r) * p.n * 4u);
+        s0 = fma(vec4(wj), YD.v[tid], s0);
+        s1 = fma(vec4(wj), YD.v[tid + 256u], s1);
+      }
+    }
+    vec4 v0 = X4.v[tid] + s0;
+    vec4 v1 = X4.v[tid + 256u] + s1;
+    X4.v[tid] = v0;
+    X4.v[tid + 256u] = v1;
+    if (p.normW != 0) {
+      float s = subgroupAdd(dot(v0, v0) + dot(v1, v1));
+      if (subgroupElect()) red[gl_SubgroupID] = s;
+      barrier();
+      float tot = red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7];
+      float inv = inversesqrt(tot / float(p.n) + p.eps);
+      V2U W2 = V2U(p.normW);
+      F4 YN = F4(p.yn + uint64_t(t) * p.n * 4u);
+      YN.v[tid]        = v0 * inv * (bf16x4(W2.v[tid])        + 1.0);
+      YN.v[tid + 256u] = v1 * inv * (bf16x4(W2.v[tid + 256u]) + 1.0);
+    }
+    return;
+  }
+
+  float ss = 0.0;
+  float ws = w.v[p.K];
+  for (uint i = tid; i < n4; i += 256u) {
+    vec4 s = ws * YS.v[i];
+    for (uint j = 0; j < p.K; ++j) {
+      uint r = p.pos != 0 ? U32(p.pos).v[t * p.K + j] : j;
+      float wj = w.v[j];
+      if (YD_FP16 != 0u) {
+        uvec2 pp = V2U(p.yd + uint64_t(r) * p.n * 2u).v[i];
+        s = fma(vec4(wj), vec4(unpackHalf2x16(pp.x), unpackHalf2x16(pp.y)), s);
+      } else {
+        s = fma(vec4(wj), F4(p.yd + uint64_t(r) * p.n * 4u).v[i], s);
+      }
+    }
+    vec4 v = X4.v[i] + s;
+    X4.v[i] = v;
+    ss += dot(v, v);
+  }
+  if (p.normW != 0) {
+    ss = subgroupAdd(ss);
+    if (subgroupElect()) red[gl_SubgroupID] = ss;
+    barrier();
+    float tot = red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7];
+    float inv = inversesqrt(tot / float(p.n) + p.eps);
+    V2U W2 = V2U(p.normW);
+    F4 YN = F4(p.yn + uint64_t(t) * p.n * 4u);
+    for (uint i = tid; i < n4; i += 256u)
+      YN.v[i] = X4.v[i] * inv * (bf16x4(W2.v[i]) + 1.0);
+  }
+}

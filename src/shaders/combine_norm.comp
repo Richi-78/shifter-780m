@@ -1,0 +1,61 @@
+#version 460
+// Fused residual add + RMSNorm:
+//   x[row][i] += add[row][i]
+//   y[row][i] = x[row][i] / sqrt(mean(x[row]^2) + eps) * (w[i] + offset)
+// One 256-thread workgroup per row, coalesced 128-bit F4 loads/stores.
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t x, add, w, y;
+  uint n, offset;
+  float eps;
+} p;
+
+shared float red[8];
+
+vec4 bf16x4(uvec2 s) {
+  return vec4(uintBitsToFloat(s.x << 16), uintBitsToFloat(s.x & 0xFFFF0000u),
+              uintBitsToFloat(s.y << 16), uintBitsToFloat(s.y & 0xFFFF0000u));
+}
+
+void main() {
+  uint row = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+  uint n4 = p.n >> 2;
+  F4 X4 = F4(p.x + uint64_t(row) * p.n * 4);
+  F4 A4 = F4(p.add + uint64_t(row) * p.n * 4);
+  F4 Y4 = F4(p.y + uint64_t(row) * p.n * 4);
+  V2U W2 = V2U(p.w);
+
+  // Fast path for H = 2048 (n4 = 512 = 2 * 256): keep updated x in registers.
+  if (n4 == 512u) {
+    vec4 v0 = X4.v[tid] + A4.v[tid];
+    vec4 v1 = X4.v[tid + 256u] + A4.v[tid + 256u];
+    X4.v[tid] = v0;
+    X4.v[tid + 256u] = v1;
+    float s = subgroupAdd(dot(v0, v0) + dot(v1, v1));
+    if (subgroupElect()) red[gl_SubgroupID] = s;
+    barrier();
+    float tot = red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7];
+    float inv = inversesqrt(tot / float(p.n) + p.eps);
+    float off = float(p.offset);
+    Y4.v[tid]        = v0 * inv * (bf16x4(W2.v[tid])        + off);
+    Y4.v[tid + 256u] = v1 * inv * (bf16x4(W2.v[tid + 256u]) + off);
+    return;
+  }
+
+  float s = 0.0;
+  for (uint i = tid; i < n4; i += 256u) {
+    vec4 v = X4.v[i] + A4.v[i];
+    X4.v[i] = v;
+    s += dot(v, v);
+  }
+  s = subgroupAdd(s);
+  if (subgroupElect()) red[gl_SubgroupID] = s;
+  barrier();
+  float tot = red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7];
+  float inv = inversesqrt(tot / float(p.n) + p.eps);
+  float off = float(p.offset);
+  for (uint i = tid; i < n4; i += 256u)
+    Y4.v[i] = X4.v[i] * inv * (bf16x4(W2.v[i]) + off);
+}

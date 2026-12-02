@@ -29,6 +29,7 @@
 layout(local_size_x = 128) in;
 layout(constant_id = 0) const uint CODEC = 8;
 layout(constant_id = 1) const uint RPS = 32; // weight rows per subgroup (16 or 32)
+layout(constant_id = 2) const uint OUT_FP16 = 0;
 const uint NB = RPS / 16;
 
 layout(push_constant, scalar) uniform P {
@@ -393,7 +394,11 @@ void main() {
           float v = (float(Cst[sg][e]) * tokScale[t] + sparse) *
                     bf16_at(p.scaleOut, uint(rowOrigin + n0 + n));
           uint outRow = p.cnt != 0 ? rec : t0 + t;
-          F32(p.y + (uint64_t(outRow) * p.ldy + p.yCol + n0 + n) * 4).v[0] = v;
+          if (OUT_FP16 != 0u)
+            F16(p.y + (uint64_t(outRow) * p.ldy + p.yCol + n0 + n) * 2).v[0] =
+                float16_t(clamp(v, -65504.0, 65504.0));
+          else
+            F32(p.y + (uint64_t(outRow) * p.ldy + p.yCol + n0 + n) * 4).v[0] = v;
         }
       }
       subgroupBarrier();

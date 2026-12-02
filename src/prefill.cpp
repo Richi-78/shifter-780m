@@ -26,8 +26,10 @@ struct MergePush { uint64_t part, gate, out; uint32_t chunks, n0, gateStride, nh
 struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K; };
 struct SwigluPush { uint64_t gu, act; uint32_t F; };
 struct CombinePush { uint64_t x, y, wts; uint32_t n, K; };
+struct CombineNormPush { uint64_t x, add, w, y; uint32_t n, offset; float eps; };
+struct CombineMoeNormPush { uint64_t x, yd, ys, wts, pos, normW, yn; uint32_t n, K; float eps; };
 struct H512Push { uint64_t x, signs, y; uint32_t K; };
-struct GroupPush { uint64_t sel, cnt, off, tok, exp, pos, ind; uint32_t T, K, E, gxGu, gxDn; };
+struct GroupPush { uint64_t sel, cnt, off, tok, exp, pos, ind; uint32_t T, K, E, gxGu, gxDn, tm; };
 struct CombineMoePush { uint64_t x, yd, ys, wts, pos; uint32_t n, K; };
 struct ConvBPush { uint64_t x, w, ring, y; uint32_t C, qkHeads, dk, T, xStride; float eps; };
 struct FaPush { uint64_t qh, kcache, vcache, gate, out; uint32_t nh, nkv, pos0, capacity, T, gateStride; };
@@ -196,10 +198,12 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
   const uint32_t H = c.hidden, F = c.expertFf, E = c.topK;
   std::string p = T(i);
 
-  NormPush nm{R("x"), addr(ck_.param_tensor(L(i) + "input_norm")), R("xn"), 0, H, 1, c.eps};
-  gpu_.dispatch(pipe_["rmsnorm"], nm, Tn);
-  gpu_.barrier();
-  stamp("norm");
+  if (i == 0) {
+    NormPush nm{R("x"), addr(ck_.param_tensor(L(i) + "input_norm")), R("xn"), 0, H, 1, c.eps};
+    gpu_.dispatch(pipe_["rmsnorm"], nm, Tn);
+    gpu_.barrier();
+    stamp("norm");
+  }
   if (!c.fullAttention[i]) {
     uint32_t g = 0;
     for (uint32_t j = 0; j < i; ++j)
@@ -267,38 +271,71 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
     gpu_.barrier();
     stamp("attn.out");
   }
-  CombinePush add{R("x"), R("tmp"), 0, Tn * H, 0};
-  gpu_.dispatch(pipe_["combine"], add, (Tn * H + 255) / 256);
+  CombineNormPush cn{R("x"), R("tmp"), addr(ck_.param_tensor(L(i) + "post_attention_norm")),
+                     R("xn"), H, 1, c.eps};
+  gpu_.dispatch(pipe_["combine_norm"], cn, Tn);
   gpu_.barrier();
+  stamp("norm");
 
   // MoE.
-  NormPush pn{R("x"), addr(ck_.param_tensor(L(i) + "post_attention_norm")), R("xn"), 0, H, 1, c.eps};
-  gpu_.dispatch(pipe_["rmsnorm"], pn, Tn);
-  gpu_.barrier();
   const sq::Weight &gw = ck_.weight(p + "moe.experts.0.gate");
   const sq::Weight &dw = ck_.weight(p + "moe.experts.0.down");
+  const sq::Weight &sgw = ck_.weight(p + "moe.shared.gate");
+  const sq::Weight &sdw = ck_.weight(p + "moe.shared.down");
   const bool a4g = opt_.a4 && gw.codec == sq::Codec::SHI4P, a4d = opt_.a4 && dw.codec == sq::Codec::SHI4P;
+  const bool sgFast = !opt_.a4 && sgw.codec == sq::Codec::I8 && sgw.segments.size() == 1;
+  const bool sdFast = !opt_.a4 && sdw.codec == sq::Codec::I8 && sdw.segments.size() == 1;
   Bf16BPush rt{addr(p + "moe.router"), R("xn"), R("rlog"), H, c.experts + 1, Tn};
   gpu_.dispatch(pipe_["gemm_bf16"], rt, (c.experts + 1 + 63) / 64, (Tn + 63) / 64);
   if (!a4g && gw.rotated) {
     H512Push hr{R("xn"), addr(gw.signs), R("xrot"), H};
     gpu_.dispatch(pipe_["h512_rot"], hr, Tn);
   }
+  if (sgFast) {
+    QuantPush sq{R("xn"), sgw.rotated ? addr(sgw.signs) : 0, addr(sgw.inputScale), 0, 0, 0,
+                 R("recd"), uint32_t(sgw.k), uint32_t(sgw.k), sgw.segments[0].scaleIndex, 0, Rec};
+    gpu_.dispatch(quant_pipe(uint32_t(sgw.k)), sq, Tn);
+  }
   gpu_.barrier();
   stamp("router.gemm");
   TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E};
   gpu_.dispatch(pipe_["topk"], tk, Tn);
+  if (sgFast) {
+    struct { uint64_t a8, ucols; uint32_t T, K; } un{R("recd"), R("ucols"), Tn, uint32_t(sgw.k)};
+    gpu_.dispatch(pipe_["outlier_union"], un, 1);
+  }
   gpu_.barrier();
+  const uint32_t moeTm = Tn >= 1536 ? 128u : 64u;
   GroupPush gr{R("sel"), R("cnt"), R("off"), R("rtok"), R("rexp"), R("pos"), R("ind"),
-               Tn, E, c.experts, (2 * F + 127) / 128, (H + 127) / 128};
+               Tn, E, c.experts, (2 * F + 127) / 128, (H + 127) / 128, moeTm};
   gpu_.dispatch(pipe_["group"], gr, 1);
+  if (sgFast) {
+    uint64_t r0 = sgw.segments[0].begin, r1 = sgw.segments[0].end;
+    struct { uint64_t w, ucols, wu; uint32_t K, row0, rows; } ga{
+        addr(sgw.core), R("ucols"), R("wu"), uint32_t(sgw.k), uint32_t(r0), uint32_t(r1 - r0)};
+    gpu_.dispatch(pipe_["outlier_gather"], ga, uint32_t((r1 - r0 + 255) / 256), uint32_t(sgw.k / 32));
+  }
   gpu_.barrier();
   stamp("router");
 
-  auto gemmName = [](const sq::Weight &w) {
-    return "gemm" + std::to_string(w.codec == sq::Codec::SHI4P ? 14 : sq::codec_bits(w.codec)) + "_32";
+  const bool fp16Moe = !a4g && !a4d && sdFast;
+  auto gemmName = [&](const sq::Weight &w, bool fp16Out) {
+    std::string cd = std::to_string(w.codec == sq::Codec::SHI4P ? 14 : sq::codec_bits(w.codec));
+    if (moeTm == 128u)
+      return (fp16Out ? "gemm128_h_" : "gemm128_") + cd;
+    return "gemm" + cd + (fp16Out ? "_32_h" : "_32");
   };
   auto corrOf = [&](const sq::Weight &w) { return w.codec == sq::Codec::SHI4P ? addr(w.corrections) : 0; };
+  auto dispatchSharedI8 = [&](const sq::Weight &w, uint64_t dst, uint32_t ldy) {
+    uint64_t r0 = w.segments[0].begin, r1 = w.segments[0].end;
+    GemmPush g{addr(w.core), R("recd"), addr(w.outputScale), dst, 0, 0, R("wu"),
+               uint32_t(w.k), uint32_t(r1 - r0), 0, uint32_t(r0), Tn, ldy, uint32_t(r0),
+               uint32_t(r1 - r0), uint32_t(r0)};
+    if (Tn >= 128)
+      gpu_.dispatch(pipe_["gemm_i8_128"], g, uint32_t((r1 - r0 + 127) / 128), (Tn + 127) / 128, 1);
+    else
+      gpu_.dispatch(pipe_["gemm8_32"], g, uint32_t((r1 - r0 + 127) / 128), (Tn + 63) / 64, 1);
+  };
   if (a4g && !opt_.a4hsa) {
     vk_a4_experts(gw, "xn", H, true, Tn, "gu");
   } else if (a4g) {
@@ -313,38 +350,67 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
     stamp("moe.quant1");
     GemmPush gu{addr(gw.core), R("rece"), addr(gw.outputScale), R("gu"), R("cnt"), R("off"), corrOf(gw),
                 H, 2 * F, 2 * F, 0, Tn, 2 * F, 0};
-    gpu_.dispatch_indirect(pipe_[gemmName(gw)], gu, batch_, boff_["ind"]);
+    gpu_.dispatch_indirect(pipe_[gemmName(gw, fp16Moe)], gu, batch_, boff_["ind"]);
   }
-  batch_proj(p + "moe.shared.gate", "xn", Tn, "gus", 2 * F);
+  if (sgFast)
+    dispatchSharedI8(sgw, R("gus"), 2 * F);
+  else
+    batch_proj(p + "moe.shared.gate", "xn", Tn, "gus", 2 * F);
   gpu_.barrier();
   stamp("moe.gateup");
-  SwigluPush sw{R("gu"), R("act"), F};
-  gpu_.dispatch(pipe_["swiglu"], sw, (F + 255) / 256, Tn * E);
-  SwigluPush sws{R("gus"), R("acts"), F};
-  gpu_.dispatch(pipe_["swiglu"], sws, (F + 255) / 256, Tn);
-  gpu_.barrier();
-  if (a4d && !opt_.a4hsa) {
-    vk_a4_experts(dw, "act", F, false, Tn, "yd");
-  } else if (a4d) {
-    a4_flush();
-    a4_experts(dw, "act", F, false, Tn, "yd");
-    a4_resume();
-  } else {
-    QuantPush q2{R("act"), addr(dw.signs), addr(dw.inputScale), R("rexp"), scale_map(dw), 0,
-                 R("rece"), F, F, 0, 0, Rec};
-    gpu_.dispatch(quant_pipe(F), q2, Tn * E);
+  if (!a4d && sdFast) {
+    // Fused SwiGLU + quant for both routed experts (FP16 gu when fp16Moe) and shared expert.
+    QuantPush q2{R("gu"), addr(dw.signs), addr(dw.inputScale), R("rexp"), scale_map(dw), 0,
+                 R("rece"), F, 2 * F, 0, 0, Rec};
+    gpu_.dispatch(fp16Moe ? pipe_["quant_swiglu_h_512"] : quant_pipe(F, true), q2, Tn * E);
+    QuantPush sq2{R("gus"), sdw.rotated ? addr(sdw.signs) : 0, addr(sdw.inputScale), 0, 0, 0,
+                  R("recd"), uint32_t(sdw.k), 2 * F, sdw.segments[0].scaleIndex, 0, Rec};
+    gpu_.dispatch(quant_pipe(uint32_t(sdw.k), true), sq2, Tn);
+    gpu_.barrier();
+    struct { uint64_t a8, ucols; uint32_t T, K; } un{R("recd"), R("ucols"), Tn, uint32_t(sdw.k)};
+    gpu_.dispatch(pipe_["outlier_union"], un, 1);
+    gpu_.barrier();
+    uint64_t r0 = sdw.segments[0].begin, r1 = sdw.segments[0].end;
+    struct { uint64_t w, ucols, wu; uint32_t K, row0, rows; } ga{
+        addr(sdw.core), R("ucols"), R("wu"), uint32_t(sdw.k), uint32_t(r0), uint32_t(r1 - r0)};
+    gpu_.dispatch(pipe_["outlier_gather"], ga, uint32_t((r1 - r0 + 255) / 256), uint32_t(sdw.k / 32));
     gpu_.barrier();
     stamp("moe.quant2");
     GemmPush dn{addr(dw.core), R("rece"), addr(dw.outputScale), R("yd"), R("cnt"), R("off"), corrOf(dw),
                 F, H, H, 0, Tn, H, 0};
-    gpu_.dispatch_indirect(pipe_[gemmName(dw)], dn, batch_, boff_["ind"] + 12);
+    gpu_.dispatch_indirect(pipe_[gemmName(dw, fp16Moe)], dn, batch_, boff_["ind"] + 12);
+    dispatchSharedI8(sdw, R("ys"), H);
+  } else {
+    SwigluPush sw{R("gu"), R("act"), F};
+    gpu_.dispatch(pipe_["swiglu"], sw, (F + 255) / 256, Tn * E);
+    SwigluPush sws{R("gus"), R("acts"), F};
+    gpu_.dispatch(pipe_["swiglu"], sws, (F + 255) / 256, Tn);
+    gpu_.barrier();
+    if (a4d && !opt_.a4hsa) {
+      vk_a4_experts(dw, "act", F, false, Tn, "yd");
+    } else if (a4d) {
+      a4_flush();
+      a4_experts(dw, "act", F, false, Tn, "yd");
+      a4_resume();
+    } else {
+      QuantPush q2{R("act"), addr(dw.signs), addr(dw.inputScale), R("rexp"), scale_map(dw), 0,
+                   R("rece"), F, F, 0, 0, Rec};
+      gpu_.dispatch(quant_pipe(F), q2, Tn * E);
+      gpu_.barrier();
+      stamp("moe.quant2");
+      GemmPush dn{addr(dw.core), R("rece"), addr(dw.outputScale), R("yd"), R("cnt"), R("off"), corrOf(dw),
+                  F, H, H, 0, Tn, H, 0};
+      gpu_.dispatch_indirect(pipe_[gemmName(dw, false)], dn, batch_, boff_["ind"] + 12);
+    }
+    batch_proj(p + "moe.shared.down", "acts", Tn, "ys", H);
   }
-  batch_proj(p + "moe.shared.down", "acts", Tn, "ys", H);
   gpu_.barrier();
   stamp("moe.down");
-  CombineMoePush cb{R("x"), R("yd"), R("ys"), R("wts"), R("pos"), H, E};
-  gpu_.dispatch(pipe_["combine_moe"], cb, (H + 255) / 256, Tn);
+  uint64_t nextNormW = (i + 1 < c.layers) ? addr(ck_.param_tensor(L(i + 1) + "input_norm")) : 0;
+  CombineMoeNormPush cb{R("x"), R("yd"), R("ys"), R("wts"), R("pos"), nextNormW, R("xn"), H, E, c.eps};
+  gpu_.dispatch(pipe_[fp16Moe ? "combine_moe_norm_h" : "combine_moe_norm"], cb, Tn);
   gpu_.barrier();
+  stamp("combine_moe");
 }
 
 std::vector<float> Model::prefill_logprobs(const std::vector<uint32_t> &ids,

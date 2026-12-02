@@ -18,16 +18,18 @@ struct GemvShi4Push { uint64_t w, corr, a8, scaleOut, out, sel; uint32_t K, rows
 struct NormPush { uint64_t x, w, y, gate; uint32_t n, offset; float eps; };
 struct Bf16Push { uint64_t w, x, y; uint32_t K, rows; };
 struct ConvPush { uint64_t x, w, ring, y; uint32_t C, qkHeads, dk; float eps; };
-struct RecPush { uint64_t qkv, ab, alog, dtb, state, out; uint32_t qkHeads, vHeads; };
+struct RecPush { uint64_t qkv, ab, alog, dtb, state, out, normW, gate; uint32_t qkHeads, vHeads; float eps; };
 struct PrepPush { uint64_t x, qnorm, knorm, q, kcache, vcache, qh; uint32_t nh, nkv, pos0, capacity, rot, xStride; float eps, theta; };
 struct AttnPush { uint64_t q, kcache, vcache, part; uint32_t nh, nkv, n, capacity, chunks; };
 struct MergePush { uint64_t part, gate, out; uint32_t chunks, n0, gateStride, nh, chunkSize; };
 struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K; };
 struct SwigluPush { uint64_t gu, act; uint32_t F; };
 struct CombinePush { uint64_t x, y, wts; uint32_t n, K; };
+struct CombineNormPush { uint64_t x, add, w, y; uint32_t n, offset; float eps; };
+struct CombineMoeNormPush { uint64_t x, yd, ys, wts, pos, normW, yn; uint32_t n, K; float eps; };
 struct GemmPush { uint64_t w, a8, scaleOut, y, cnt, off, corr; uint32_t K, rows, rowsPerExpert, rowBase, T, ldy, yCol, wuStride, wuRow0; };
 struct H512Push { uint64_t x, signs, y; uint32_t K; };
-struct GroupPush { uint64_t sel, cnt, off, tok, exp, pos, ind; uint32_t T, K, E, gxGu, gxDn; };
+struct GroupPush { uint64_t sel, cnt, off, tok, exp, pos, ind; uint32_t T, K, E, gxGu, gxDn, tm; };
 struct CombineMoePush { uint64_t x, yd, ys, wts, pos; uint32_t n, K; };
 struct ConvBPush { uint64_t x, w, ring, y; uint32_t C, qkHeads, dk, T, xStride; float eps; };
 struct RecBPush { uint64_t qkv, ab, alog, dtb, state, out, normW, gate; uint32_t qkHeads, vHeads, T, C; float eps; };
@@ -42,12 +44,16 @@ std::string T(uint32_t i) { return "text.layers." + std::to_string(i) + "."; }
 
 Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv, Options o)
     : ck_(gguf), opt_(o), gpu_(o.verbose) {
+  if (opt_.chunk > opt_.capacity)
+    opt_.chunk = opt_.capacity;
   const auto &c = ck_.config();
   auto mk = [&](const char *name, uint32_t push, std::vector<uint32_t> spec = {}) {
     return gpu_.pipeline(spv / (std::string(name) + ".spv"), push, std::move(spec));
   };
   for (uint32_t k : {512u, 1024u, 2048u, 4096u})
-    pipe_["quant_" + std::to_string(k)] = mk("quant", sizeof(QuantPush), {k / 16});
+    pipe_["quant_" + std::to_string(k)] = mk("quant", sizeof(QuantPush), {k / 16, 0u, 0u});
+  pipe_["quant_swiglu_512"] = mk("quant", sizeof(QuantPush), {512u / 16, 1u, 0u});
+  pipe_["quant_swiglu_h_512"] = mk("quant", sizeof(QuantPush), {512u / 16, 1u, 1u});
   pipe_["h512_rot"] = mk("h512_rot", sizeof(H512Push), {c.hidden / 16});
   pipe_["gemv_i8"] = mk("gemv_i8", sizeof(GemvI8Push));
   for (uint32_t bits : {4u, 5u, 6u})
@@ -67,10 +73,18 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   pipe_["topk"] = mk("topk", sizeof(TopkPush));
   pipe_["swiglu"] = mk("swiglu", sizeof(SwigluPush));
   pipe_["combine"] = mk("combine", sizeof(CombinePush));
+  pipe_["combine_norm"] = mk("combine_norm", sizeof(CombineNormPush));
+  pipe_["combine_moe_norm"] = mk("combine_moe_norm", sizeof(CombineMoeNormPush), {0u});
+  pipe_["combine_moe_norm_h"] = mk("combine_moe_norm", sizeof(CombineMoeNormPush), {1u});
   for (uint32_t codec : {4u, 5u, 6u, 8u, 14u})
     for (uint32_t rps : {16u, 32u})
       pipe_["gemm" + std::to_string(codec) + "_" + std::to_string(rps)] =
-          mk("gemm", sizeof(GemmPush), {codec, rps});
+          mk("gemm", sizeof(GemmPush), {codec, rps, 0u});
+  for (uint32_t codec : {4u, 5u, 6u, 14u}) {
+    pipe_["gemm" + std::to_string(codec) + "_32_h"] = mk("gemm", sizeof(GemmPush), {codec, 32u, 1u});
+    pipe_["gemm128_" + std::to_string(codec)] = mk("gemm_sq128", sizeof(GemmPush), {codec, 0u});
+    pipe_["gemm128_h_" + std::to_string(codec)] = mk("gemm_sq128", sizeof(GemmPush), {codec, 1u});
+  }
   pipe_["gemm_i8_128"] = mk("gemm_i8", sizeof(GemmPush), {4u});
   pipe_["group"] = mk("group", sizeof(GroupPush));
   pipe_["combine_moe"] = mk("combine_moe", sizeof(CombineMoePush));
@@ -311,15 +325,15 @@ void Model::stamp(const char *what) {
 
 void Model::record_quant(uint64_t x, uint64_t signs, uint64_t scaleIn, uint64_t sel, uint32_t K,
                          uint32_t xStride, uint32_t rowBase, uint32_t slot, uint32_t count,
-                         uint64_t scaleMap) {
+                         uint64_t scaleMap, bool swiglu) {
   QuantPush q{x, signs, scaleIn, sel, scaleMap, 0,
               scratch_.address + off_["a8"] + uint64_t(slot) * A8Stride,
               K, xStride, rowBase, 1, A8Stride};
-  gpu_.dispatch(quant_pipe(K), q, count);
+  gpu_.dispatch(quant_pipe(K, swiglu), q, count);
 }
 
-const vk::Pipeline &Model::quant_pipe(uint32_t K) {
-  auto it = pipe_.find("quant_" + std::to_string(K));
+const vk::Pipeline &Model::quant_pipe(uint32_t K, bool swiglu) {
+  auto it = pipe_.find(std::string(swiglu ? "quant_swiglu_" : "quant_") + std::to_string(K));
   if (it == pipe_.end())
     throw sq::Error("no quant pipeline for K=" + std::to_string(K));
   return it->second;
@@ -336,7 +350,7 @@ void Model::record_norm(uint64_t x, const std::string &param, uint64_t y, uint32
 // A whole dense weight (INT8 or SHI4, rotated or not) applied to `in` (FP32),
 // all rows, into `out`: one A8 record per input-scale segment (slots
 // slotBase...), then one GEMV per segment.
-void Model::record_linear_quant(const sq::Weight &w, uint64_t in, uint32_t slotBase) {
+void Model::record_linear_quant(const sq::Weight &w, uint64_t in, uint32_t slotBase, bool swiglu) {
   if (w.codec != sq::Codec::I8 && w.codec != sq::Codec::SHI4P)
     throw sq::Error("record_linear: unsupported codec on " + w.name);
   const uint32_t nseg = uint32_t(w.segments.size());
@@ -345,7 +359,7 @@ void Model::record_linear_quant(const sq::Weight &w, uint64_t in, uint32_t slotB
   const uint64_t signs = w.rotated ? addr(w.signs) : 0;
   for (uint32_t s = 0; s < nseg; ++s)
     record_quant(in, signs, addr(w.inputScale), 0, uint32_t(w.k), 0, w.segments[s].scaleIndex,
-                 slotBase + s, 1);
+                 slotBase + s, 1, 0, swiglu);
 }
 
 void Model::record_linear_gemv(const sq::Weight &w, uint64_t out, uint32_t slotBase) {
@@ -401,16 +415,18 @@ const vk::Pipeline &Model::sq_pipe(const sq::Weight &w) {
   return pipe_["sq" + std::to_string(bits) + (narrow ? "_16" : "_32")];
 }
 
-void Model::record_layer(uint32_t i) {
+void Model::record_layer(uint32_t i, bool normDone, uint64_t nextNormW) {
   const auto &c = ck_.config();
   const uint64_t S = scratch_.address;
   auto R = [&](const char *n) { return S + off_[n]; };
   const uint32_t H = c.hidden;
   std::string p = T(i);
 
-  record_norm(R("x"), L(i) + "input_norm", R("xn"), H, 1, true);
-  gpu_.barrier();
-  stamp("norm");
+  if (!normDone) {
+    record_norm(R("x"), L(i) + "input_norm", R("xn"), H, 1, true);
+    gpu_.barrier();
+    stamp("norm");
+  }
   if (!c.fullAttention[i]) {
     uint32_t g = 0;
     for (uint32_t j = 0; j < i; ++j)
@@ -429,12 +445,10 @@ void Model::record_layer(uint32_t i) {
     ConvPush cv{R("big"), addr(p + "gdn.convolution"), ring, R("conv"), C, c.linKeyHeads, 128, c.eps};
     gpu_.dispatch(pipe_["gdn_conv"], cv, C / 128);
     gpu_.barrier();
-    RecPush rc{R("conv"), R("ab"), addr(p + "gdn.a_log"), addr(p + "gdn.dt_bias"), st, R("gdn_o"),
-               c.linKeyHeads, c.linValueHeads};
-    gpu_.dispatch(pipe_["gdn_rec"], rc, c.linValueHeads, 4);
-    gpu_.barrier();
-    record_norm(R("gdn_o"), L(i) + "gdn/norm", R("gated"), 128, c.linValueHeads, false,
-                R("big") + uint64_t(C) * 4);
+    RecPush rc{R("conv"), R("ab"), addr(p + "gdn.a_log"), addr(p + "gdn.dt_bias"), st, R("gated"),
+               addr(ck_.param_tensor(L(i) + "gdn/norm")), R("big") + uint64_t(C) * 4,
+               c.linKeyHeads, c.linValueHeads, c.eps};
+    gpu_.dispatch(pipe_["gdn_rec"], rc, c.linValueHeads);
     gpu_.barrier();
     stamp("gdn.core");
     record_linear(p + "gdn.output", R("gated"), R("tmp"), 0);
@@ -471,13 +485,11 @@ void Model::record_layer(uint32_t i) {
     gpu_.barrier();
     stamp("attn.out");
   }
-  CombinePush add{R("x"), R("tmp"), 0, H, 0};
-  gpu_.dispatch(pipe_["combine"], add, (H + 255) / 256);
+  CombineNormPush cn{R("x"), R("tmp"), addr(ck_.param_tensor(L(i) + "post_attention_norm")),
+                     R("xn"), H, 1, c.eps};
+  gpu_.dispatch(pipe_["combine_norm"], cn, 1);
   gpu_.barrier();
-
   // MoE.
-  record_norm(R("x"), L(i) + "post_attention_norm", R("xn"), H, 1, true);
-  gpu_.barrier();
   Bf16Push rt{addr(p + "moe.router"), R("xn"), R("rlog"), H, c.experts + 1};
   gpu_.dispatch(pipe_["gemv_bf16"], rt, (c.experts + 1 + 3) / 4);
   gpu_.barrier();
@@ -499,21 +511,19 @@ void Model::record_layer(uint32_t i) {
   record_linear_gemv(sg, R("gu") + uint64_t(E) * 2 * F * 4, E);
   gpu_.barrier();
   stamp("moe.gateup");
-  SwigluPush sw{R("gu"), R("act"), F};
-  gpu_.dispatch(pipe_["swiglu"], sw, (F + 255) / 256, E + 1);
-  gpu_.barrier();
-  record_quant(R("act"), addr(dw.signs), addr(dw.inputScale), R("sel"), F, F, 0, 0, E,
-               scale_map(dw));
-  record_linear_quant(sd, R("act") + uint64_t(E) * F * 4, E);
+  record_quant(R("gu"), addr(dw.signs), addr(dw.inputScale), R("sel"), F, 2 * F, 0, 0, E,
+               scale_map(dw), true);
+  record_linear_quant(sd, R("gu") + uint64_t(E) * 2 * F * 4, E, true);
   gpu_.barrier();
   stamp("moe.quant2");
   record_expert_gemv(dw, S + off_["a8"], R("yd"), H, E);
   record_linear_gemv(sd, R("yd") + uint64_t(E) * H * 4, E);
   gpu_.barrier();
   stamp("moe.down");
-  CombinePush cb{R("x"), R("yd"), R("wts"), H, E};
-  gpu_.dispatch(pipe_["combine"], cb, (H + 255) / 256);
+  CombineMoeNormPush cb{R("x"), R("yd"), 0, R("wts"), 0, nextNormW, R("xn"), H, E, c.eps};
+  gpu_.dispatch(pipe_["combine_moe_norm"], cb, 1);
   gpu_.barrier();
+  stamp("combine");
 }
 
 std::vector<float> Model::probe(const std::string &name, uint32_t expert,
@@ -632,7 +642,8 @@ std::vector<float> Model::step(uint32_t token, int stopAfter) {
   uint32_t last = stopAfter >= 0 ? uint32_t(stopAfter) : c.layers - 1;
   const uint64_t traceOff = H * 4 + 256 + uint64_t(c.vocab) * 4;
   for (uint32_t i = 0; i <= last; ++i) {
-    record_layer(i);
+    uint64_t nextW = (i < last) ? addr(ck_.param_tensor(L(i + 1) + "input_norm")) : 0;
+    record_layer(i, i > 0, nextW);
     if (opt_.trace)
       gpu_.copy(scratch_, off_["x"], io_, traceOff + uint64_t(i) * H * 4, H * 4);
   }

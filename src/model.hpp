@@ -20,8 +20,8 @@ struct Options {
   bool a4 = false;     // prefill SHI4 projections with A4 activations (3-product profile)
   bool a4hsa = false;  // ... on native INT4 WMMA through HSA (experimental, see README)
   std::filesystem::path hipDir; // a4.hsaco, gemm.hsaco (default: spv/../hip)
-  uint32_t chunk = 1024; // prefill tokens per batch
-  uint32_t layersPerSubmit = 1; // prefill layers per GPU submission
+  uint32_t chunk = 4096; // prefill tokens per batch
+  uint32_t layersPerSubmit = 4; // prefill layers per GPU submission
 };
 
 class Model {
@@ -61,13 +61,13 @@ private:
   struct Seg;
   uint64_t addr(const std::string &tensor);
   void upload_weights();
-  void record_layer(uint32_t layer);
+  void record_layer(uint32_t layer, bool normDone = false, uint64_t nextNormW = 0);
   void record_linear(const std::string &weight, uint64_t in, uint64_t out, uint32_t slotBase);
-  void record_linear_quant(const sq::Weight &w, uint64_t in, uint32_t slotBase);
+  void record_linear_quant(const sq::Weight &w, uint64_t in, uint32_t slotBase, bool swiglu = false);
   void record_linear_gemv(const sq::Weight &w, uint64_t out, uint32_t slotBase);
   void record_quant(uint64_t x, uint64_t signs, uint64_t scaleIn, uint64_t sel, uint32_t K,
                     uint32_t xStride, uint32_t rowBase, uint32_t slot, uint32_t count,
-                    uint64_t scaleMap = 0);
+                    uint64_t scaleMap = 0, bool swiglu = false);
   std::vector<uint32_t> expert_scale_rows(const sq::Weight &w) const;
   uint64_t scale_map(const sq::Weight &w);
   void record_norm(uint64_t x, const std::string &param, uint64_t y, uint32_t n, uint32_t rows,
@@ -103,7 +103,7 @@ private:
                     uint32_t ldy, uint32_t split = 0, uint64_t y2 = 0, uint32_t ldy2 = 0);
   void U32Set(uint32_t expert);
   const vk::Pipeline &sq_pipe(const sq::Weight &w);
-  const vk::Pipeline &quant_pipe(uint32_t K);
+  const vk::Pipeline &quant_pipe(uint32_t K, bool swiglu = false);
   void record_expert_gemv(const sq::Weight &w, uint64_t a8, uint64_t out, uint32_t outStride,
                           uint32_t E);
 

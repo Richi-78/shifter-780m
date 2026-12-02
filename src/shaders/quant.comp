@@ -11,6 +11,8 @@
 #include "common.glsl"
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint SWIGLU = 0;
+layout(constant_id = 2) const uint IN_FP16 = 0;
 
 layout(push_constant, scalar) uniform P {
   uint64_t x, signs, scaleIn, sel, scaleMap, tok, out_;
@@ -32,9 +34,32 @@ void main() {
 
   // Each wave owns 512 elements: chunk c in [0..3], lane in [0..31], elem 0..3.
   // Element index = sg*512 + c*128 + lane*4 + e -> vec4 index qidx = sg*128 + c*32 + lane.
-  F4 X4 = F4(p.x + uint64_t(src) * p.xStride * 4);
   vec4 v[4];
-  [[unroll]] for (uint c = 0; c < 4; ++c) v[c] = X4.v[sg * 128 + c * 32 + lane];
+  if (SWIGLU != 0u) {
+    uint k4 = K >> 2;
+    if (IN_FP16 != 0u) {
+      V2U X2 = V2U(p.x + uint64_t(src) * p.xStride * 2);
+      [[unroll]] for (uint c = 0; c < 4; ++c) {
+        uint qidx = sg * 128 + c * 32 + lane;
+        uvec2 gp = X2.v[qidx];
+        uvec2 up = X2.v[qidx + k4];
+        vec4 g = vec4(unpackHalf2x16(gp.x), unpackHalf2x16(gp.y));
+        vec4 u = vec4(unpackHalf2x16(up.x), unpackHalf2x16(up.y));
+        v[c] = (g / (vec4(1.0) + exp(-g))) * u;
+      }
+    } else {
+      F4 X4 = F4(p.x + uint64_t(src) * p.xStride * 4);
+      [[unroll]] for (uint c = 0; c < 4; ++c) {
+        uint qidx = sg * 128 + c * 32 + lane;
+        vec4 g = X4.v[qidx];
+        vec4 u = X4.v[qidx + k4];
+        v[c] = (g / (vec4(1.0) + exp(-g))) * u;
+      }
+    }
+  } else {
+    F4 X4 = F4(p.x + uint64_t(src) * p.xStride * 4);
+    [[unroll]] for (uint c = 0; c < 4; ++c) v[c] = X4.v[sg * 128 + c * 32 + lane];
+  }
 
   if (p.signs != 0) {
     V2U S2 = V2U(p.signs);

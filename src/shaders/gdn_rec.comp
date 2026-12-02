@@ -1,68 +1,94 @@
 #version 460
-// Gated delta rule, one token. Workgroup = (value head h, 32-column slice);
-// thread (j, part) owns state rows i in [part*32, part*32+32) of column j,
-// partial dot products are reduced over the four parts in shared memory.
-// S[h][i][j], i = key dim, j = value dim. Key/query head = h / group.
-//   S *= exp(g);  delta = (v - k.S) * beta;  S += k (x) delta;  o = q.S
-// g = -exp(A_log) * softplus(a + dt_bias), beta = sigmoid(b).
+// Gated delta rule, one token, with fused GDN RMSNorm + SiLU gate.
+// Grid = (vHeads = 32), local_size_x = 512 (16 wave32s/WG = 8 waves/SIMD):
+//   each wave owns 8 columns (jl = lane & 7) split into 4 parts (part = lane >> 3,
+//   i0 = part * 32), so kv and o reduce in-wave via subgroupShuffleXor(8, 16)
+//   with zero LDS barriers inside the state pass. One barrier then computes the
+//   head RMSNorm + SiLU gate directly into out_ (gated).
 #include "common.glsl"
 #extension GL_EXT_control_flow_attributes : require
-layout(local_size_x = 128) in;
+layout(local_size_x = 512) in;
 layout(push_constant, scalar) uniform P {
-  uint64_t qkv, ab, alog, dtb, state, out_;
+  uint64_t qkv, ab, alog, dtb, state, out_, normW, gate;
   uint qkHeads, vHeads;
+  float eps;
 } p;
+
 shared float kq[256];
-shared float red1[4][32];
-shared float red2[4][32];
+shared float oBuf[128];
+
 void main() {
-  uint h = gl_WorkGroupID.x, slice = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
-  uint jl = tid & 31, part = tid >> 5, j = slice * 32 + jl, i0 = part * 32;
+  uint h = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  uint jl = lane & 7u, part = lane >> 3;
+  uint j = sg * 8u + jl;
+  uint i0 = part * 32u;
   uint kh = h / (p.vHeads / p.qkHeads);
+
   F32 qkv = F32(p.qkv);
-  kq[tid] = qkv.v[kh * 128 + tid];
-  kq[128 + tid] = qkv.v[p.qkHeads * 128 + kh * 128 + tid];
+  if (tid < 128u) {
+    kq[tid] = qkv.v[kh * 128u + tid];
+    kq[128u + tid] = qkv.v[p.qkHeads * 128u + kh * 128u + tid];
+  }
   barrier();
+
   float a = F32(p.ab).v[h], b = F32(p.ab).v[p.vHeads + h];
   float g = exp(-exp(F32(p.alog).v[h]) * softplus(a + F32(p.dtb).v[h]));
   float beta = sigmoid(b);
-  F32 S = F32(p.state + uint64_t(h) * 128 * 128 * 4);
+  F32 S = F32(p.state + uint64_t(h) * 128u * 128u * 4u);
+
   float s[32];
   float kv0 = 0.0, kv1 = 0.0, kv2 = 0.0, kv3 = 0.0;
   [[unroll]] for (uint m = 0; m < 8; ++m) {
-    uint b0 = m * 4;
-    s[b0 + 0] = S.v[(i0 + b0 + 0) * 128 + j] * g;
-    s[b0 + 1] = S.v[(i0 + b0 + 1) * 128 + j] * g;
-    s[b0 + 2] = S.v[(i0 + b0 + 2) * 128 + j] * g;
-    s[b0 + 3] = S.v[(i0 + b0 + 3) * 128 + j] * g;
-    kv0 = fma(kq[128 + i0 + b0 + 0], s[b0 + 0], kv0);
-    kv1 = fma(kq[128 + i0 + b0 + 1], s[b0 + 1], kv1);
-    kv2 = fma(kq[128 + i0 + b0 + 2], s[b0 + 2], kv2);
-    kv3 = fma(kq[128 + i0 + b0 + 3], s[b0 + 3], kv3);
+    uint b0 = m * 4u;
+    s[b0 + 0u] = S.v[(i0 + b0 + 0u) * 128u + j] * g;
+    s[b0 + 1u] = S.v[(i0 + b0 + 1u) * 128u + j] * g;
+    s[b0 + 2u] = S.v[(i0 + b0 + 2u) * 128u + j] * g;
+    s[b0 + 3u] = S.v[(i0 + b0 + 3u) * 128u + j] * g;
+    kv0 = fma(kq[128u + i0 + b0 + 0u], s[b0 + 0u], kv0);
+    kv1 = fma(kq[128u + i0 + b0 + 1u], s[b0 + 1u], kv1);
+    kv2 = fma(kq[128u + i0 + b0 + 2u], s[b0 + 2u], kv2);
+    kv3 = fma(kq[128u + i0 + b0 + 3u], s[b0 + 3u], kv3);
   }
-  red1[part][jl] = (kv0 + kv1) + (kv2 + kv3);
-  barrier();
-  float kv = (red1[0][jl] + red1[1][jl]) + (red1[2][jl] + red1[3][jl]);
-  float v = qkv.v[2 * p.qkHeads * 128 + h * 128 + j];
+  float kv = (kv0 + kv1) + (kv2 + kv3);
+  kv += subgroupShuffleXor(kv, 8);
+  kv += subgroupShuffleXor(kv, 16);
+  float v = qkv.v[2u * p.qkHeads * 128u + h * 128u + j];
   float delta = (v - kv) * beta;
+
   float o0 = 0.0, o1 = 0.0, o2 = 0.0, o3 = 0.0;
   [[unroll]] for (uint m = 0; m < 8; ++m) {
-    uint b0 = m * 4;
-    s[b0 + 0] = fma(kq[128 + i0 + b0 + 0], delta, s[b0 + 0]);
-    s[b0 + 1] = fma(kq[128 + i0 + b0 + 1], delta, s[b0 + 1]);
-    s[b0 + 2] = fma(kq[128 + i0 + b0 + 2], delta, s[b0 + 2]);
-    s[b0 + 3] = fma(kq[128 + i0 + b0 + 3], delta, s[b0 + 3]);
-    o0 = fma(kq[i0 + b0 + 0], s[b0 + 0], o0);
-    o1 = fma(kq[i0 + b0 + 1], s[b0 + 1], o1);
-    o2 = fma(kq[i0 + b0 + 2], s[b0 + 2], o2);
-    o3 = fma(kq[i0 + b0 + 3], s[b0 + 3], o3);
-    S.v[(i0 + b0 + 0) * 128 + j] = s[b0 + 0];
-    S.v[(i0 + b0 + 1) * 128 + j] = s[b0 + 1];
-    S.v[(i0 + b0 + 2) * 128 + j] = s[b0 + 2];
-    S.v[(i0 + b0 + 3) * 128 + j] = s[b0 + 3];
+    uint b0 = m * 4u;
+    s[b0 + 0u] = fma(kq[128u + i0 + b0 + 0u], delta, s[b0 + 0u]);
+    s[b0 + 1u] = fma(kq[128u + i0 + b0 + 1u], delta, s[b0 + 1u]);
+    s[b0 + 2u] = fma(kq[128u + i0 + b0 + 2u], delta, s[b0 + 2u]);
+    s[b0 + 3u] = fma(kq[128u + i0 + b0 + 3u], delta, s[b0 + 3u]);
+    o0 = fma(kq[i0 + b0 + 0u], s[b0 + 0u], o0);
+    o1 = fma(kq[i0 + b0 + 1u], s[b0 + 1u], o1);
+    o2 = fma(kq[i0 + b0 + 2u], s[b0 + 2u], o2);
+    o3 = fma(kq[i0 + b0 + 3u], s[b0 + 3u], o3);
+    S.v[(i0 + b0 + 0u) * 128u + j] = s[b0 + 0u];
+    S.v[(i0 + b0 + 1u) * 128u + j] = s[b0 + 1u];
+    S.v[(i0 + b0 + 2u) * 128u + j] = s[b0 + 2u];
+    S.v[(i0 + b0 + 3u) * 128u + j] = s[b0 + 3u];
   }
-  red2[part][jl] = (o0 + o1) + (o2 + o3);
+  float o = (o0 + o1) + (o2 + o3);
+  o += subgroupShuffleXor(o, 8);
+  o += subgroupShuffleXor(o, 16);
+  if (part == 0u) oBuf[j] = o;
   barrier();
-  if (part == 0)
-    F32(p.out_).v[h * 128 + j] = (red2[0][jl] + red2[1][jl]) + (red2[2][jl] + red2[3][jl]);
+
+  if (sg == 0u) {
+    vec4 xv = vec4(oBuf[lane * 4u + 0u], oBuf[lane * 4u + 1u],
+                   oBuf[lane * 4u + 2u], oBuf[lane * 4u + 3u]);
+    float ss = subgroupAdd(dot(xv, xv));
+    float inv = inversesqrt(ss * (1.0 / 128.0) + p.eps);
+    uvec2 ws = V2U(p.normW).v[lane];
+    vec4 w4 = vec4(uintBitsToFloat(ws.x << 16), uintBitsToFloat(ws.x & 0xFFFF0000u),
+                   uintBitsToFloat(ws.y << 16), uintBitsToFloat(ws.y & 0xFFFF0000u));
+    uint64_t rowOff = uint64_t(h) * 128u * 4u;
+    vec4 gv = F4(p.gate + rowOff).v[lane];
+    vec4 sgv = gv / (vec4(1.0) + exp(-gv));
+    F4(p.out_ + rowOff).v[lane] = xv * inv * w4 * sgv;
+  }
 }

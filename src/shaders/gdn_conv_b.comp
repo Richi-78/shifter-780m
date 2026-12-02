@@ -1,37 +1,68 @@
 #version 460
-// gdn_conv over T tokens in order (see gdn_conv.comp). x: [T][xStride]
-// (q,k,v channels first), y: [T][C]. Workgroup per 128-channel head.
+// Parallel, barrier-free 1D depthwise conv (width 4) + SiLU + Q/K L2 norm over
+// T tokens. One 256-thread (8-wave) workgroup per 128-channel head (64 WGs =
+// 512 waves across 12 CUs). Each wave32 owns a contiguous slice [tStart, tEnd)
+// of tokens, holding 4 channels/lane (vec4) and sliding h0, h1, h2 in registers
+// so each token needs only 1 coalesced 128-bit F4 load + 1 F4 store, and Q/K
+// L2 norm reduces in-wave via subgroupAdd with zero barriers in the T loop.
 #include "common.glsl"
-layout(local_size_x = 128) in;
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
   uint64_t x, w, ring, y;
   uint C, qkHeads, dk, T, xStride;
   float eps;
 } p;
-shared float red[4];
+
+vec4 bf16x4(uvec2 s) {
+  return vec4(uintBitsToFloat(s.x << 16), uintBitsToFloat(s.x & 0xFFFF0000u),
+              uintBitsToFloat(s.y << 16), uintBitsToFloat(s.y & 0xFFFF0000u));
+}
+
 void main() {
-  uint head = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
-  uint c = head * 128 + tid;
-  F32 ring = F32(p.ring);
-  float h0 = ring.v[c], h1 = ring.v[p.C + c], h2 = ring.v[2 * p.C + c];
-  float w0 = bf16_at(p.w, c), w1 = bf16_at(p.w, p.C + c), w2 = bf16_at(p.w, 2 * p.C + c),
-        w3 = bf16_at(p.w, 3 * p.C + c);
-  for (uint t = 0; t < p.T; ++t) {
-    float xc = F32(p.x + uint64_t(t) * p.xStride * 4).v[c];
-    float o = silu(w0 * h0 + w1 * h1 + w2 * h2 + w3 * xc);
-    h0 = h1; h1 = h2; h2 = xc;
-    if (head < 2 * p.qkHeads) {
-      float s = subgroupAdd(o * o);
-      if (subgroupElect()) red[gl_SubgroupID] = s;
-      barrier();
-      float tot = red[0] + red[1] + red[2] + red[3];
-      barrier();
-      o *= inversesqrt(tot + p.eps);
-      if (head < p.qkHeads) o *= inversesqrt(float(p.dk));
-    }
-    F32(p.y + uint64_t(t) * p.C * 4).v[c] = o;
+  uint head = gl_WorkGroupID.x;
+  uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  uint c4 = head * 32u + lane;
+  uint C4 = p.C >> 2;
+  uint xS4 = p.xStride >> 2;
+
+  vec4 w0 = bf16x4(V2U(p.w).v[c4]);
+  vec4 w1 = bf16x4(V2U(p.w + uint64_t(p.C) * 2).v[c4]);
+  vec4 w2 = bf16x4(V2U(p.w + uint64_t(p.C) * 4).v[c4]);
+  vec4 w3 = bf16x4(V2U(p.w + uint64_t(p.C) * 6).v[c4]);
+
+  uint tStart = (sg * p.T) >> 3;
+  uint tEnd = ((sg + 1u) * p.T) >> 3;
+  F4 R4 = F4(p.ring);
+
+  vec4 h0 = vec4(0.0), h1 = vec4(0.0), h2 = vec4(0.0);
+  if (tStart < tEnd) {
+    h0 = (tStart >= 3u) ? F4(p.x + uint64_t(tStart - 3u) * p.xStride * 4).v[c4] : R4.v[tStart * C4 + c4];
+    h1 = (tStart >= 2u) ? F4(p.x + uint64_t(tStart - 2u) * p.xStride * 4).v[c4] : R4.v[(tStart + 1u) * C4 + c4];
+    h2 = (tStart >= 1u) ? F4(p.x + uint64_t(tStart - 1u) * p.xStride * 4).v[c4] : R4.v[(tStart + 2u) * C4 + c4];
   }
-  ring.v[c] = h0;
-  ring.v[p.C + c] = h1;
-  ring.v[2 * p.C + c] = h2;
+
+  // Ensure all waves finish reading ring before wave 7 updates it at the end.
+  barrier();
+
+  bool isQK = head < 2u * p.qkHeads;
+  float qScale = head < p.qkHeads ? inversesqrt(float(p.dk)) : 1.0;
+
+  for (uint t = tStart; t < tEnd; ++t) {
+    vec4 xc = F4(p.x + uint64_t(t) * p.xStride * 4).v[c4];
+    vec4 u = fma(w3, xc, fma(w2, h2, fma(w1, h1, w0 * h0)));
+    vec4 o = u / (vec4(1.0) + exp(-u));
+    h0 = h1; h1 = h2; h2 = xc;
+    if (isQK) {
+      float tot = subgroupAdd(dot(o, o));
+      o *= inversesqrt(tot + p.eps) * qScale;
+    }
+    F4(p.y + uint64_t(t) * p.C * 4).v[c4] = o;
+  }
+
+  if (sg == 7u && tStart < tEnd) {
+    R4.v[c4] = h0;
+    R4.v[C4 + c4] = h1;
+    R4.v[2u * C4 + c4] = h2;
+  }
 }
