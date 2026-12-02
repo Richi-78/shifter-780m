@@ -35,6 +35,7 @@ PIN_MAX_TOKENS = 32768 # cap pinned KV VRAM (~640 MiB max per slot)
 ACTIVE_SYS_SLOT = PIN_SLOTS + 0
 ACTIVE_QUERY_SLOT = PIN_SLOTS + 1
 ACTIVE_SPLIT_SLOT = PIN_SLOTS + 2
+EPHEMERAL_SAVE_SLOT = PIN_SLOTS + 3
 DEFAULT_CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "shifter-780m")
 
 
@@ -315,6 +316,35 @@ class Engine:
         self.tokens = list(prompt)
         return fed
 
+    def run_ephemeral(self, prompt, max_tokens, sampling):
+        """Run a one-shot utility request (e.g. session title) without caching it
+        or clobbering the active conversation or pinned system prompts."""
+        if len(prompt) >= self.capacity:
+            raise ValueError(f"prompt of {len(prompt)} tokens exceeds capacity {self.capacity}")
+        saved_live = False
+        saved_tokens = self.tokens
+        saved_active = self.active
+        if 0 < len(self.tokens) <= PIN_MAX_TOKENS:
+            self.call(op="snapshot", slot=EPHEMERAL_SAVE_SLOT, kv=True)
+            saved_live = True
+        try:
+            self.call(op="reset")
+            self.last_cache = "ephemeral"
+            self.call(op="feed", ids=prompt)
+            self.call(op="begin", stop=list(EOS), **sampling)
+            for _ in range(max_tokens):
+                msg = self.call(op="next")
+                yield msg["tok"]
+                if not msg["consumed"]:
+                    break
+        finally:
+            if saved_live:
+                self.call(op="restore", slot=EPHEMERAL_SAVE_SLOT)
+                self.tokens = saved_tokens
+                self.active = saved_active
+            else:
+                self.tokens = []
+                self.active = {}
     def generate(self, max_tokens, sampling):
         """Yield generated token ids. A stop token is yielded last, not consumed;
         the caller may stop iterating at any point."""
@@ -346,6 +376,36 @@ def parse_tool_calls(text):
                       "function": {"name": m.group(1).strip(), "arguments": json.dumps(args, ensure_ascii=False)}})
     content = TOOL_RE.sub("", text).strip() if calls else text
     return content, calls
+
+
+def is_ephemeral_request(body):
+    """Detect one-shot background utility prompts (e.g. OpenCode session titling)
+    that should never be cached and don't need long chain-of-thought thinking."""
+    if body.get("tools"):
+        return False
+    msgs = body.get("messages") or []
+    if not msgs or len(msgs) > 3:
+        return False
+    sys_parts = []
+    for m in msgs:
+        if m.get("role") not in ("system", "developer"):
+            break
+        c = m.get("content")
+        if isinstance(c, str):
+            sys_parts.append(c)
+        elif isinstance(c, list):
+            for part in c:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    sys_parts.append(part["text"])
+    if not sys_parts:
+        return False
+    text = "\n".join(sys_parts).lower()
+    return (
+        "you name conversations so the user can find them later" in text
+        or "title generator" in text
+        or "output only a thread title" in text
+        or ("generate a" in text and "title" in text and len(text) < 4000)
+    )
 
 
 def normalize_messages(messages):
@@ -400,15 +460,17 @@ class Model:
         self.engine = Engine(args.model, args.capacity, args.engine, cache_dir=args.cache_dir)
         del g
 
-    def template_kwargs(self, body):
+    def template_kwargs(self, body, ephemeral=False):
         kwargs = dict(body.get("chat_template_kwargs") or {})
         if self.preserve_thinking and "preserve_thinking" not in kwargs:
             kwargs["preserve_thinking"] = True
+        if ephemeral and "enable_thinking" not in kwargs:
+            kwargs["enable_thinking"] = False
         return kwargs
 
-    def render(self, body):
+    def render(self, body, ephemeral=False):
         return self.template.render(messages=normalize_messages(body["messages"]), tools=body.get("tools"),
-                                    add_generation_prompt=True, **self.template_kwargs(body))
+                                    add_generation_prompt=True, **self.template_kwargs(body, ephemeral=ephemeral))
 
     def sampling(self, body):
         t = body.get("temperature")
@@ -476,7 +538,7 @@ class Model:
 
         return split, sys_split, query_split
 
-    def run(self, prompt_ids, body, split=None, sys_split=None, query_split=None):
+    def run(self, prompt_ids, body, split=None, sys_split=None, query_split=None, ephemeral=False):
         """Yield (delta_text, finish) pieces; holds the engine lock throughout."""
         max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or 4096)
         stops = body.get("stop") or []
@@ -485,30 +547,44 @@ class Model:
         e = self.engine
         with e.lock:
             t0 = time.time()
-            fed = e.prepare(prompt_ids, split=split, sys_split=sys_split, query_split=query_split)
-            t1 = time.time()
+            limit = min(max_tokens, e.capacity - len(prompt_ids) - 1)
+            if ephemeral:
+                fed = len(prompt_ids)
+                gen = e.run_ephemeral(prompt_ids, limit, self.sampling(body))
+                t1 = None
+            else:
+                fed = e.prepare(prompt_ids, split=split, sys_split=sys_split, query_split=query_split)
+                t1 = time.time()
+                gen = e.generate(limit, self.sampling(body))
             out, text, finish = [], "", "length"
             # Incremental detokenization over a short window (prefix/read offsets).
             pre, rd = 0, 0
-            for tok in e.generate(min(max_tokens, e.capacity - len(prompt_ids) - 1), self.sampling(body)):
-                if tok in EOS:
-                    finish = "stop"
-                    break
-                out.append(tok)
-                prev = self.tok.decode(out[pre:rd])
-                cur = self.tok.decode(out[pre:])
-                if len(cur) <= len(prev) or cur.endswith("\ufffd"):
-                    continue
-                delta = cur[len(prev):]
-                pre, rd = rd, len(out)
-                full = text + delta
-                cut = min((full.find(s, max(0, len(text) - len(s))) for s in stops if s in full), default=-1)
-                if cut >= 0:
-                    yield full[len(text):cut], None
-                    finish = "stop"
-                    break
-                yield delta, None
-                text = full
+            try:
+                for tok in gen:
+                    if t1 is None:
+                        t1 = time.time()
+                    if tok in EOS:
+                        finish = "stop"
+                        break
+                    out.append(tok)
+                    prev = self.tok.decode(out[pre:rd])
+                    cur = self.tok.decode(out[pre:])
+                    if len(cur) <= len(prev) or cur.endswith("\ufffd"):
+                        continue
+                    delta = cur[len(prev):]
+                    pre, rd = rd, len(out)
+                    full = text + delta
+                    cut = min((full.find(s, max(0, len(text) - len(s))) for s in stops if s in full), default=-1)
+                    if cut >= 0:
+                        yield full[len(text):cut], None
+                        finish = "stop"
+                        break
+                    yield delta, None
+                    text = full
+            finally:
+                gen.close()
+            if t1 is None:
+                t1 = time.time()
             self.stats = {"prompt_tokens": len(prompt_ids), "prefilled": fed,
                           "cache": e.last_cache,
                           "completion_tokens": len(out), "prefill_s": t1 - t0,
@@ -573,7 +649,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def chat(self, body):
         m = self.model
-        prompt = m.render(body)
+        ephemeral = is_ephemeral_request(body)
+        prompt = m.render(body, ephemeral=ephemeral)
         thinking = prompt.endswith("<think>\n")
         ids = m.tok.encode(prompt, add_special_tokens=False).ids
         cid, created = "chatcmpl-" + uuid.uuid4().hex, int(time.time())
@@ -583,8 +660,11 @@ class Handler(BaseHTTPRequestHandler):
             self.start_stream()
             self.sse(dict(base, choices=[{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]))
         text, in_think, held, finish = "", thinking, "", None
-        split, sys_split, query_split = m.compute_splits(body, ids)
-        for delta, fin in m.run(ids, body, split=split, sys_split=sys_split, query_split=query_split):
+        if ephemeral:
+            split = sys_split = query_split = None
+        else:
+            split, sys_split, query_split = m.compute_splits(body, ids)
+        for delta, fin in m.run(ids, body, split=split, sys_split=sys_split, query_split=query_split, ephemeral=ephemeral):
             text += delta
             if fin:
                 finish = fin
