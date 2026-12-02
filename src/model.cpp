@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string>
 
 namespace eng {
@@ -167,8 +168,10 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
 }
 
 Model::~Model() {
-  for (auto &sn : snapshots_)
+  for (auto &sn : snapshots_) {
     gpu_.free(sn.state);
+    gpu_.free(sn.kv);
+  }
   for (auto &b : arenas_)
     gpu_.free(b);
   for (auto &[n, b] : scaleMaps_)
@@ -587,16 +590,35 @@ std::vector<float> Model::layer_once(uint32_t layer, const std::vector<float> &x
   return out;
 }
 
-void Model::snapshot(uint32_t slot) {
+void Model::snapshot(uint32_t slot, bool saveKv) {
   if (slot >= snapshots_.size())
     snapshots_.resize(slot + 1);
   auto &sn = snapshots_[slot];
   if (!sn.state.buffer)
     sn.state = gpu_.alloc(state_.size, "snapshot");
+  const auto &c = ck_.config();
+  uint32_t attnLayers = 0;
+  for (bool full : c.fullAttention)
+    attnLayers += full;
+  const uint32_t nSlices = attnLayers * 2 * c.kvHeads;
+  const uint64_t sliceStride = uint64_t(opt_.capacity) * 256 * 2;
+  const uint64_t sliceBytes = uint64_t(pos_) * 256 * 2;
+  if (saveKv && pos_ > 0) {
+    uint64_t need = uint64_t(nSlices) * sliceBytes;
+    if (sn.kv.size < need) {
+      gpu_.free(sn.kv);
+      sn.kv = gpu_.alloc(need, "snapshot kv");
+    }
+  }
   gpu_.begin();
   gpu_.copy(state_, 0, sn.state, 0, state_.size);
+  if (saveKv && pos_ > 0) {
+    for (uint32_t s = 0; s < nSlices; ++s)
+      gpu_.copy(kv_, uint64_t(s) * sliceStride, sn.kv, uint64_t(s) * sliceBytes, sliceBytes);
+  }
   gpu_.submit_wait();
   sn.pos = pos_;
+  sn.hasKv = saveKv && pos_ > 0;
   sn.logits = lastLogits_;
   sn.valid = true;
 }
@@ -605,13 +627,170 @@ bool Model::restore(uint32_t slot) {
   if (slot >= snapshots_.size() || !snapshots_[slot].valid)
     return false;
   auto &sn = snapshots_[slot];
+  const auto &c = ck_.config();
+  uint32_t attnLayers = 0;
+  for (bool full : c.fullAttention)
+    attnLayers += full;
+  const uint32_t nSlices = attnLayers * 2 * c.kvHeads;
+  const uint64_t sliceStride = uint64_t(opt_.capacity) * 256 * 2;
+  const uint64_t sliceBytes = uint64_t(sn.pos) * 256 * 2;
   gpu_.begin();
   gpu_.copy(sn.state, 0, state_, 0, state_.size);
+  if (sn.hasKv && sn.pos > 0) {
+    for (uint32_t s = 0; s < nSlices; ++s)
+      gpu_.copy(sn.kv, uint64_t(s) * sliceBytes, kv_, uint64_t(s) * sliceStride, sliceBytes);
+  }
   gpu_.submit_wait();
   // KV entries at positions >= sn.pos are stale but never read: attention
   // only covers [0, pos] and each step overwrites its own position.
   pos_ = sn.pos;
   lastLogits_ = sn.logits;
+  return true;
+}
+
+namespace {
+struct KvSnapHeader {
+  char magic[8];        // "SHFTKV01"
+  uint64_t modelSize;
+  uint64_t stateBytes;
+  uint64_t kvBytes;
+  uint32_t pos;
+  uint32_t nSlices;
+  uint32_t logitsCount;
+  uint32_t reserved;
+};
+constexpr char kKvSnapMagic[8] = {'S', 'H', 'F', 'T', 'K', 'V', '0', '1'};
+} // namespace
+
+bool Model::save_snapshot(uint32_t slot, const std::filesystem::path &path) {
+  if (slot >= snapshots_.size() || !snapshots_[slot].valid || !snapshots_[slot].hasKv ||
+      snapshots_[slot].pos == 0)
+    return false;
+  auto &sn = snapshots_[slot];
+  const auto &c = ck_.config();
+  uint32_t attnLayers = 0;
+  for (bool full : c.fullAttention)
+    attnLayers += full;
+  const uint32_t nSlices = attnLayers * 2 * c.kvHeads;
+  const uint64_t kvBytes = uint64_t(nSlices) * sn.pos * 256 * 2;
+  if (sn.kv.size < kvBytes)
+    return false;
+
+  std::error_code ec;
+  if (path.has_parent_path())
+    std::filesystem::create_directories(path.parent_path(), ec);
+  auto tmp = path;
+  tmp += ".tmp";
+  std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+  if (!out)
+    return false;
+
+  KvSnapHeader hdr{};
+  std::memcpy(hdr.magic, kKvSnapMagic, sizeof(hdr.magic));
+  hdr.modelSize = ck_.file_size();
+  hdr.stateBytes = state_.size;
+  hdr.kvBytes = kvBytes;
+  hdr.pos = sn.pos;
+  hdr.nSlices = nSlices;
+  hdr.logitsCount = uint32_t(sn.logits.size());
+  out.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
+
+  constexpr std::size_t kChunk = 16u << 20;
+  std::vector<char> buf(kChunk);
+  auto write_buf = [&](const vk::Buffer &src, uint64_t total) -> bool {
+    for (uint64_t off = 0; off < total; off += kChunk) {
+      std::size_t n = std::size_t(std::min<uint64_t>(kChunk, total - off));
+      gpu_.download(src, off, buf.data(), n);
+      out.write(buf.data(), std::streamsize(n));
+      if (!out)
+        return false;
+    }
+    return true;
+  };
+  if (!write_buf(sn.state, state_.size) || !write_buf(sn.kv, kvBytes)) {
+    out.close();
+    std::filesystem::remove(tmp, ec);
+    return false;
+  }
+  if (!sn.logits.empty()) {
+    out.write(reinterpret_cast<const char *>(sn.logits.data()),
+              std::streamsize(sn.logits.size() * sizeof(float)));
+  }
+  out.flush();
+  if (!out) {
+    out.close();
+    std::filesystem::remove(tmp, ec);
+    return false;
+  }
+  out.close();
+  std::filesystem::rename(tmp, path, ec);
+  if (ec) {
+    std::filesystem::remove(tmp, ec);
+    return false;
+  }
+  return true;
+}
+
+bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in)
+    return false;
+  KvSnapHeader hdr{};
+  in.read(reinterpret_cast<char *>(&hdr), sizeof(hdr));
+  if (!in || std::memcmp(hdr.magic, kKvSnapMagic, sizeof(hdr.magic)) != 0)
+    return false;
+
+  const auto &c = ck_.config();
+  uint32_t attnLayers = 0;
+  for (bool full : c.fullAttention)
+    attnLayers += full;
+  const uint32_t nSlices = attnLayers * 2 * c.kvHeads;
+  if (hdr.modelSize != ck_.file_size() || hdr.stateBytes != state_.size ||
+      hdr.nSlices != nSlices || hdr.pos == 0 || hdr.pos >= opt_.capacity ||
+      hdr.kvBytes != uint64_t(nSlices) * hdr.pos * 256 * 2 ||
+      (hdr.logitsCount != 0 && hdr.logitsCount != c.vocab))
+    return false;
+
+  std::error_code ec;
+  uint64_t expectedSize = sizeof(hdr) + hdr.stateBytes + hdr.kvBytes + uint64_t(hdr.logitsCount) * 4;
+  if (std::filesystem::file_size(path, ec) != expectedSize || ec)
+    return false;
+
+  if (slot >= snapshots_.size())
+    snapshots_.resize(slot + 1);
+  auto &sn = snapshots_[slot];
+  if (!sn.state.buffer)
+    sn.state = gpu_.alloc(state_.size, "snapshot");
+  if (sn.kv.size < hdr.kvBytes) {
+    gpu_.free(sn.kv);
+    sn.kv = gpu_.alloc(hdr.kvBytes, "snapshot kv");
+  }
+
+  constexpr std::size_t kChunk = 16u << 20;
+  std::vector<char> buf(kChunk);
+  auto read_buf = [&](const vk::Buffer &dst, uint64_t total) -> bool {
+    for (uint64_t off = 0; off < total; off += kChunk) {
+      std::size_t n = std::size_t(std::min<uint64_t>(kChunk, total - off));
+      in.read(buf.data(), std::streamsize(n));
+      if (!in)
+        return false;
+      gpu_.upload(dst, off, buf.data(), n);
+    }
+    return true;
+  };
+  if (!read_buf(sn.state, hdr.stateBytes) || !read_buf(sn.kv, hdr.kvBytes))
+    return false;
+
+  std::vector<float> logits(hdr.logitsCount);
+  if (hdr.logitsCount) {
+    in.read(reinterpret_cast<char *>(logits.data()), std::streamsize(hdr.logitsCount * sizeof(float)));
+    if (!in)
+      return false;
+  }
+  sn.pos = hdr.pos;
+  sn.hasKv = true;
+  sn.logits = std::move(logits);
+  sn.valid = true;
   return true;
 }
 

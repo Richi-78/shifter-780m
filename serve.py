@@ -10,6 +10,7 @@ ones embedded in the checkpoint. One request runs at a time; the engine keeps
 the last prompt's state, so a follow-up turn only prefills its new tokens.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -27,19 +28,52 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 EOS = (248046, 248044)  # <|im_end|>, <|endoftext|>
 
 
+PIN_SLOTS = 2          # full KV+state slots in GPU VRAM for reusable system+tools prefixes
+MAX_DISK_PINS = 4      # max persistent prefix caches kept on disk
+PIN_MIN_TOKENS = 1024  # ignore tiny background prompts (e.g. title generation)
+PIN_MAX_TOKENS = 32768 # cap pinned KV VRAM (~640 MiB max per slot)
+ACTIVE_SYS_SLOT = PIN_SLOTS + 0
+ACTIVE_QUERY_SLOT = PIN_SLOTS + 1
+ACTIVE_SPLIT_SLOT = PIN_SLOTS + 2
+DEFAULT_CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "shifter-780m")
+
+
+def model_fingerprint(path):
+    st = os.stat(path)
+    h = hashlib.sha256()
+    h.update(f"{st.st_size}:".encode())
+    with open(path, "rb") as f:
+        h.update(f.read(65536))
+    return h.hexdigest()[:32]
+
+
+def prefix_key(model_fp, tokens):
+    h = hashlib.sha256()
+    h.update(f"{model_fp}:{len(tokens)}:".encode())
+    h.update(",".join(map(str, tokens)).encode())
+    return h.hexdigest()[:24]
+
+
 class Engine:
     """The C++ worker process and the token sequence its state holds."""
 
-    def __init__(self, model, capacity, engine):
+    def __init__(self, model, capacity, engine, cache_dir=None):
         self.p = subprocess.Popen([engine, "--model", model, "--serve", "--capacity", str(capacity)],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
         hello = self.read()
         if not hello.get("ready"):
             raise RuntimeError(f"engine failed to start: {hello}")
         self.capacity = hello["capacity"]
+        self.model_fp = model_fingerprint(model)
+        self.cache_dir = cache_dir or ""
         self.tokens = []      # sequence the engine state has consumed
-        self.snap = None      # sequence at snapshot slot 0
+        self.active = {}      # slot -> tokens strictly along the current valid KV prefix
+        self.pinned = {}      # slot -> {"tokens": [...], "key": str, "last_used": float} (GPU KV+state)
+        self.disk_pins = {}   # key -> {"tokens": [...], "kv_path": str, "meta_path": str, "updated": float}
+        self.last_cache = "miss"
         self.lock = threading.Lock()
+        if self.cache_dir:
+            self._load_disk_cache()
 
     def read(self):
         line = self.p.stdout.readline()
@@ -55,31 +89,226 @@ class Engine:
         self.p.stdin.flush()
         return self.read()
 
-    def prepare(self, prompt, split=None):
+    def _choose_pin_slot(self):
+        for slot in range(PIN_SLOTS):
+            if slot not in self.pinned:
+                return slot
+        return min(self.pinned, key=lambda s: self.pinned[s]["last_used"])
+
+    def _write_meta(self, meta_path, tokens, updated):
+        tmp = meta_path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"version": 1, "model_fp": self.model_fp, "pos": len(tokens),
+                       "tokens": tokens, "updated": updated}, f)
+        os.replace(tmp, meta_path)
+
+    def _prune_disk_cache(self):
+        if len(self.disk_pins) <= MAX_DISK_PINS:
+            return
+        pinned_keys = {rec.get("key") for rec in self.pinned.values()}
+        order = sorted(self.disk_pins.items(), key=lambda kv: kv[1]["updated"])
+        for key, rec in order:
+            if len(self.disk_pins) <= MAX_DISK_PINS:
+                break
+            if key in pinned_keys:
+                continue
+            for p in (rec["kv_path"], rec["meta_path"]):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+            del self.disk_pins[key]
+
+    def _save_pin_to_disk(self, slot, tokens, key):
+        if not self.cache_dir:
+            return
+        try:
+            os.makedirs(self.cache_dir, exist_ok=True)
+            kv_path = os.path.join(self.cache_dir, f"{key}.kv")
+            meta_path = os.path.join(self.cache_dir, f"{key}.json")
+            t0 = time.time()
+            res = self.call(op="save_snapshot", slot=slot, path=kv_path)
+            if not res.get("ok"):
+                return
+            now = time.time()
+            self._write_meta(meta_path, tokens, now)
+            self.disk_pins[key] = {"tokens": list(tokens), "kv_path": kv_path,
+                                   "meta_path": meta_path, "updated": now}
+            self._prune_disk_cache()
+            mib = os.path.getsize(kv_path) / (1024 * 1024)
+            sys.stderr.write(f"cache: saved pinned@{len(tokens)} to {kv_path} ({mib:.1f} MiB, {now - t0:.2f} s)\n")
+        except OSError as e:
+            sys.stderr.write(f"cache: save warning: {e}\n")
+
+    def _touch_disk_pin(self, key):
+        rec = self.disk_pins.get(key)
+        if not rec:
+            return
+        now = time.time()
+        rec["updated"] = now
+        try:
+            self._write_meta(rec["meta_path"], rec["tokens"], now)
+        except OSError:
+            pass
+
+    def _load_disk_cache(self):
+        if not os.path.isdir(self.cache_dir):
+            return
+        candidates = []
+        for fn in os.listdir(self.cache_dir):
+            if not fn.endswith(".json"):
+                continue
+            key = fn[:-5]
+            meta_path = os.path.join(self.cache_dir, fn)
+            kv_path = os.path.join(self.cache_dir, f"{key}.kv")
+            if not os.path.isfile(kv_path):
+                continue
+            try:
+                with open(meta_path) as f:
+                    meta = json.load(f)
+                if (meta.get("version") != 1 or meta.get("model_fp") != self.model_fp or
+                        not isinstance(meta.get("tokens"), list)):
+                    continue
+                toks = meta["tokens"]
+                pos = len(toks)
+                if not (PIN_MIN_TOKENS <= pos <= PIN_MAX_TOKENS and pos < self.capacity):
+                    continue
+                if prefix_key(self.model_fp, toks) != key:
+                    continue
+                candidates.append((float(meta.get("updated", 0.0)), key, toks, kv_path, meta_path))
+            except Exception:
+                continue
+        candidates.sort(reverse=True)
+        for updated, key, toks, kv_path, meta_path in candidates:
+            self.disk_pins[key] = {"tokens": toks, "kv_path": kv_path,
+                                   "meta_path": meta_path, "updated": updated}
+        for _, key, toks, kv_path, _ in candidates[:PIN_SLOTS]:
+            slot = self._choose_pin_slot()
+            t0 = time.time()
+            res = self.call(op="load_snapshot", slot=slot, path=kv_path)
+            if res.get("ok"):
+                self.pinned[slot] = {"tokens": list(toks), "key": key, "last_used": time.monotonic()}
+                mib = os.path.getsize(kv_path) / (1024 * 1024)
+                sys.stderr.write(f"cache: loaded pinned@{len(toks)} from {kv_path} ({mib:.1f} MiB, {time.time() - t0:.2f} s)\n")
+            else:
+                self.disk_pins.pop(key, None)
+
+    def prepare(self, prompt, split=None, sys_split=None, query_split=None):
         """Bring the engine to the state after `prompt`; return tokens prefilled.
 
-        `split` is where the conversation ends and the generation prefix
-        (assistant header, empty think block) begins: the snapshot is taken
-        there, because the next turn re-renders history without that prefix."""
+        Uses four cache tiers:
+        1. `self.tokens` (live KV+GDN state of the previous request)
+        2. `self.active` (fast state-only snapshots along the current valid KV prefix)
+        3. `self.pinned` (GPU-resident KV+GDN snapshots of large system+tools prefixes,
+           preloaded at startup and surviving session clears / background requests)
+        4. `self.disk_pins` (additional persisted KV+GDN prefixes on disk, loaded on demand)
+        """
         if len(prompt) >= self.capacity:
             raise ValueError(f"prompt of {len(prompt)} tokens exceeds capacity {self.capacity}")
         if split is None or not 0 < split <= len(prompt):
             split = len(prompt)
+
+        # Pick the longest strict prefix match; break ties live > active > pinned > disk.
+        best_len, best_pri, best_kind, best_ref = 0, -1, "miss", None
         if self.tokens and len(prompt) > len(self.tokens) and prompt[:len(self.tokens)] == self.tokens:
-            done = len(self.tokens)
-        elif self.snap is not None and len(prompt) > len(self.snap) and prompt[:len(self.snap)] == self.snap:
-            self.call(op="restore", slot=0)
-            done = len(self.snap)
+            best_len, best_pri, best_kind, best_ref = len(self.tokens), 4, "live", None
+        for slot, toks in self.active.items():
+            n = len(toks)
+            if n < len(prompt) and (n > best_len or (n == best_len and 3 > best_pri)):
+                if prompt[:n] == toks:
+                    best_len, best_pri, best_kind, best_ref = n, 3, "active", slot
+        pinned_keys = set()
+        for slot, rec in self.pinned.items():
+            pinned_keys.add(rec.get("key"))
+            toks = rec["tokens"]
+            n = len(toks)
+            if n < len(prompt) and (n > best_len or (n == best_len and 2 > best_pri)):
+                if prompt[:n] == toks:
+                    best_len, best_pri, best_kind, best_ref = n, 2, "pinned", slot
+        for key, rec in self.disk_pins.items():
+            if key in pinned_keys:
+                continue
+            toks = rec["tokens"]
+            n = len(toks)
+            if n < len(prompt) and (n > best_len or (n == best_len and 1 > best_pri)):
+                if prompt[:n] == toks:
+                    best_len, best_pri, best_kind, best_ref = n, 1, "disk", key
+
+        if best_kind == "disk":
+            rec = self.disk_pins[best_ref]
+            slot = self._choose_pin_slot()
+            res = self.call(op="load_snapshot", slot=slot, path=rec["kv_path"])
+            if res.get("ok"):
+                self.pinned[slot] = {"tokens": list(rec["tokens"]), "key": best_ref,
+                                     "last_used": time.monotonic()}
+                self.call(op="restore", slot=slot)
+                done = best_len
+                self._touch_disk_pin(best_ref)
+                self.active = {}
+                self.last_cache = f"disk@{done}"
+            else:
+                self.disk_pins.pop(best_ref, None)
+                self.call(op="reset")
+                done = 0
+                self.active = {}
+                self.last_cache = "miss"
+        elif best_kind == "live":
+            done = best_len
+            self.last_cache = f"live@{done}"
+        elif best_kind == "active":
+            self.call(op="restore", slot=best_ref)
+            done = best_len
+            self.active = {s: t for s, t in self.active.items() if len(t) <= done}
+            self.last_cache = f"snap@{done}"
+        elif best_kind == "pinned":
+            self.call(op="restore", slot=best_ref)
+            done = best_len
+            self.pinned[best_ref]["last_used"] = time.monotonic()
+            self._touch_disk_pin(self.pinned[best_ref].get("key"))
+            self.active = {}
+            self.last_cache = f"pinned@{done}"
         else:
             self.call(op="reset")
             done = 0
+            self.active = {}
+            self.last_cache = "miss"
+
+        # Ordered checkpoints to capture while advancing from `done` to `len(prompt)`.
+        checkpoints = {}
+        if sys_split and done < sys_split < len(prompt):
+            if PIN_MIN_TOKENS <= sys_split <= PIN_MAX_TOKENS:
+                checkpoints[sys_split] = "pin"
+            elif sys_split >= 64:
+                checkpoints[sys_split] = "active_sys"
+        if query_split and done < query_split < len(prompt) and query_split not in checkpoints:
+            checkpoints[query_split] = "active_query"
+        if done < split <= len(prompt) and split not in checkpoints:
+            checkpoints[split] = "active_split"
+
         fed = 0
-        if done < split:
-            self.call(op="feed", ids=prompt[done:split])
-            fed += split - done
-            done = split
-            self.call(op="snapshot", slot=0)
-            self.snap = list(prompt[:split])
+        for pos in sorted(checkpoints):
+            kind = checkpoints[pos]
+            if done < pos:
+                self.call(op="feed", ids=prompt[done:pos])
+                fed += pos - done
+                done = pos
+            if kind == "pin":
+                slot = self._choose_pin_slot()
+                toks = list(prompt[:done])
+                key = prefix_key(self.model_fp, toks)
+                self.call(op="snapshot", slot=slot, kv=True)
+                self.pinned[slot] = {"tokens": toks, "key": key, "last_used": time.monotonic()}
+                self._save_pin_to_disk(slot, toks, key)
+            elif kind == "active_sys":
+                self.call(op="snapshot", slot=ACTIVE_SYS_SLOT, kv=False)
+                self.active[ACTIVE_SYS_SLOT] = list(prompt[:done])
+            elif kind == "active_query":
+                self.call(op="snapshot", slot=ACTIVE_QUERY_SLOT, kv=False)
+                self.active[ACTIVE_QUERY_SLOT] = list(prompt[:done])
+            elif kind == "active_split":
+                self.call(op="snapshot", slot=ACTIVE_SPLIT_SLOT, kv=False)
+                self.active[ACTIVE_SPLIT_SLOT] = list(prompt[:done])
+
         if done < len(prompt):
             self.call(op="feed", ids=prompt[done:])
             fed += len(prompt) - done
@@ -123,8 +352,12 @@ def normalize_messages(messages):
     """Parse JSON-string tool_call arguments into dicts for the Qwen Jinja template."""
     out = []
     for msg in messages:
-        if msg.get("tool_calls"):
+        m = None
+        if msg.get("role") == "assistant" and "reasoning_content" not in msg and isinstance(msg.get("reasoning"), str):
             m = dict(msg)
+            m["reasoning_content"] = msg["reasoning"]
+        if msg.get("tool_calls"):
+            m = dict(msg) if m is None else m
             tcs = []
             for tc in msg["tool_calls"]:
                 tc = dict(tc)
@@ -145,9 +378,7 @@ def normalize_messages(messages):
                         tc["arguments"] = {"raw": tc["arguments"]}
                 tcs.append(tc)
             m["tool_calls"] = tcs
-            out.append(m)
-        else:
-            out.append(msg)
+        out.append(m if m is not None else msg)
     return out
 
 
@@ -165,13 +396,19 @@ class Model:
         env.filters["tojson"] = lambda v, indent=None: json.dumps(v, ensure_ascii=False, indent=indent)
         self.template = env.from_string(bytes(g.raw("resources.text.chat_template.jinja")).decode())
         self.name = args.name
-        self.engine = Engine(args.model, args.capacity, args.engine)
+        self.preserve_thinking = not args.no_preserve_thinking
+        self.engine = Engine(args.model, args.capacity, args.engine, cache_dir=args.cache_dir)
         del g
 
-    def render(self, body):
+    def template_kwargs(self, body):
         kwargs = dict(body.get("chat_template_kwargs") or {})
+        if self.preserve_thinking and "preserve_thinking" not in kwargs:
+            kwargs["preserve_thinking"] = True
+        return kwargs
+
+    def render(self, body):
         return self.template.render(messages=normalize_messages(body["messages"]), tools=body.get("tools"),
-                                    add_generation_prompt=True, **kwargs)
+                                    add_generation_prompt=True, **self.template_kwargs(body))
 
     def sampling(self, body):
         t = body.get("temperature")
@@ -183,18 +420,63 @@ class Model:
             s["seed"] = int(body["seed"])
         return s
 
-    def split_point(self, body, ids):
-        """Token count of the conversation without the generation prefix."""
-        try:
-            kwargs = dict(body.get("chat_template_kwargs") or {})
-            base = self.template.render(messages=normalize_messages(body["messages"]), tools=body.get("tools"),
-                                        add_generation_prompt=False, **kwargs)
-        except Exception:
-            return None
-        b = self.tok.encode(base, add_special_tokens=False).ids
-        return len(b) if ids[:len(b)] == b else None
+    def compute_splits(self, body, ids):
+        """Return (split, sys_split, query_split) token boundaries for prefix caching."""
+        msgs = normalize_messages(body["messages"])
+        tools = body.get("tools")
+        kwargs = self.template_kwargs(body)
 
-    def run(self, prompt_ids, body, split=None):
+        split = None
+        try:
+            base = self.template.render(messages=msgs, tools=tools, add_generation_prompt=False, **kwargs)
+            b = self.tok.encode(base, add_special_tokens=False).ids
+            if ids[:len(b)] == b:
+                split = len(b)
+        except Exception:
+            pass
+
+        sys_split = None
+        try:
+            first_non_sys = 0
+            while first_non_sys < len(msgs) and msgs[first_non_sys].get("role") in ("system", "developer"):
+                first_non_sys += 1
+            if first_non_sys > 0 or tools:
+                sentinel = "__SHIFTER_SYS_SPLIT__"
+                probe = self.template.render(
+                    messages=msgs[:first_non_sys] + [{"role": "user", "content": sentinel}],
+                    tools=tools, add_generation_prompt=False, **kwargs,
+                )
+                marker = "<|im_start|>user\n" + sentinel
+                idx = probe.rfind(marker)
+                if idx > 0:
+                    s = self.tok.encode(probe[:idx], add_special_tokens=False).ids
+                    if 0 < len(s) < len(ids) and ids[:len(s)] == s:
+                        sys_split = len(s)
+        except Exception:
+            pass
+
+        query_split = None
+        try:
+            last_q = -1
+            for i in range(len(msgs) - 1, -1, -1):
+                if msgs[i].get("role") == "user":
+                    c = msgs[i].get("content")
+                    if isinstance(c, str) and c.strip().startswith("<tool_response>") and c.strip().endswith("</tool_response>"):
+                        continue
+                    last_q = i
+                    break
+            if 0 <= last_q < len(msgs) - 1:
+                q_str = self.template.render(messages=msgs[:last_q + 1], tools=tools,
+                                             add_generation_prompt=False, **kwargs)
+                q = self.tok.encode(q_str, add_special_tokens=False).ids
+                if 0 < len(q) < len(ids) and ids[:len(q)] == q:
+                    query_split = len(q)
+        except Exception:
+            pass
+
+        return split, sys_split, query_split
+
+    def run(self, prompt_ids, body, split=None, sys_split=None, query_split=None):
         """Yield (delta_text, finish) pieces; holds the engine lock throughout."""
         max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or 4096)
         stops = body.get("stop") or []
@@ -203,7 +485,7 @@ class Model:
         e = self.engine
         with e.lock:
             t0 = time.time()
-            fed = e.prepare(prompt_ids, split)
+            fed = e.prepare(prompt_ids, split=split, sys_split=sys_split, query_split=query_split)
             t1 = time.time()
             out, text, finish = [], "", "length"
             # Incremental detokenization over a short window (prefix/read offsets).
@@ -228,6 +510,7 @@ class Model:
                 yield delta, None
                 text = full
             self.stats = {"prompt_tokens": len(prompt_ids), "prefilled": fed,
+                          "cache": e.last_cache,
                           "completion_tokens": len(out), "prefill_s": t1 - t0,
                           "decode_s": time.time() - t1}
             yield "", finish
@@ -300,7 +583,8 @@ class Handler(BaseHTTPRequestHandler):
             self.start_stream()
             self.sse(dict(base, choices=[{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]))
         text, in_think, held, finish = "", thinking, "", None
-        for delta, fin in m.run(ids, body, m.split_point(body, ids)):
+        split, sys_split, query_split = m.compute_splits(body, ids)
+        for delta, fin in m.run(ids, body, split=split, sys_split=sys_split, query_split=query_split):
             text += delta
             if fin:
                 finish = fin
@@ -339,7 +623,7 @@ class Handler(BaseHTTPRequestHandler):
             finish = "tool_calls"
         usage = {"prompt_tokens": m.stats["prompt_tokens"], "completion_tokens": m.stats["completion_tokens"],
                  "total_tokens": m.stats["prompt_tokens"] + m.stats["completion_tokens"]}
-        sys.stderr.write("chat: %(prompt_tokens)d prompt (%(prefilled)d prefilled, %(prefill_s).2f s), "
+        sys.stderr.write("chat: %(prompt_tokens)d prompt (%(prefilled)d prefilled, %(prefill_s).2f s, %(cache)s), "
                          "%(completion_tokens)d out (%(decode_s).2f s)\n" % m.stats)
         if stream:
             if held and not in_think and not calls:
@@ -384,6 +668,10 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--capacity", type=int, default=32768)
+    ap.add_argument("--cache-dir", default=DEFAULT_CACHE_DIR,
+                    help="Directory for persisted system-prompt KV caches (empty to disable)")
+    ap.add_argument("--no-preserve-thinking", action="store_true",
+                    help="Strip <think> blocks from earlier turns (default keeps them for KV cache reuse)")
     args = ap.parse_args()
     Handler.model = Model(args)
     srv = ThreadingHTTPServer((args.host, args.port), Handler)

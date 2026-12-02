@@ -35,8 +35,11 @@ public:
   uint32_t capacity() const { return opt_.capacity; }
   void reset();
   // Prefix reuse: save / restore the recurrent state and position (and the
-  // logits of the last step) in a GPU-side slot.
-  void snapshot(uint32_t slot);
+  // logits of the last step) in a GPU-side slot. When saveKv is true, also
+  // saves kv_[0..pos) so the snapshot survives unrelated resets/overwrites.
+  void snapshot(uint32_t slot, bool saveKv = false);
+  bool save_snapshot(uint32_t slot, const std::filesystem::path &path);
+  bool load_snapshot(uint32_t slot, const std::filesystem::path &path);
   void prefill(const std::vector<uint32_t> &ids);
   // Prefill `ids`, returning log p(targets[i] | ids[0..i]) for every position.
   std::vector<float> prefill_logprobs(const std::vector<uint32_t> &ids,
@@ -136,7 +139,9 @@ private:
   std::vector<float> lpOut_;
   struct Snapshot {
     vk::Buffer state;
+    vk::Buffer kv;
     uint32_t pos = 0;
+    bool hasKv = false;
     std::vector<float> logits;
     bool valid = false;
   };

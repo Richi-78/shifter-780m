@@ -1,7 +1,8 @@
 // Stdio worker for serve.py: one JSON request per input line, JSON replies.
 //   {"op":"info"}                         -> {"vocab":..,"capacity":..,"pos":..}
 //   {"op":"reset"}
-//   {"op":"snapshot","slot":0} / {"op":"restore","slot":0} -> {"ok":bool,"pos":..}
+//   {"op":"snapshot","slot":0,"kv":false} / {"op":"restore","slot":0} -> {"ok":bool,"pos":..}
+//   {"op":"save_snapshot","slot":0,"path":"..."} / {"op":"load_snapshot","slot":0,"path":"..."} -> {"ok":bool}
 //   {"op":"feed","ids":[...]}             -> {"pos":..}  (consumes the tokens)
 //   {"op":"begin","stop":[ids],"temperature":..,"top_k":..,"top_p":..,
 //    "min_p":..,"presence_penalty":..,"seed":..}  -> sampling for a request
@@ -49,11 +50,18 @@ int serve_stdio(Model &m) {
         m.reset();
         reply({{"pos", m.position()}});
       } else if (op == "snapshot") {
-        m.snapshot(r.value("slot", 0u));
-        reply({{"ok", true}, {"pos", m.position()}});
+        bool kv = r.value("kv", false);
+        m.snapshot(r.value("slot", 0u), kv);
+        reply({{"ok", true}, {"pos", m.position()}, {"kv", kv}});
       } else if (op == "restore") {
         bool ok = m.restore(r.value("slot", 0u));
         reply({{"ok", ok}, {"pos", m.position()}});
+      } else if (op == "save_snapshot") {
+        bool ok = m.save_snapshot(r.value("slot", 0u), r.at("path").get<std::string>());
+        reply({{"ok", ok}});
+      } else if (op == "load_snapshot") {
+        bool ok = m.load_snapshot(r.value("slot", 0u), r.at("path").get<std::string>());
+        reply({{"ok", ok}});
       } else if (op == "feed") {
         auto ids = r["ids"].get<std::vector<uint32_t>>();
         if (m.position() + ids.size() > m.capacity())
