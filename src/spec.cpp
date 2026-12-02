@@ -311,26 +311,46 @@ void Model::verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
   if (needGpu) {
     gpu_.begin();
     if (keep < Tn) {
-      uint64_t gdnStride = uint64_t(c.linValueHeads) * 128 * 128 * 4 + 3 * 8192 * 4;
+      // All 30 GDN layers have independent state/ring/qkv/ab buffers; fan out
+      // across R("conv") slots (chunk * C * 4 B) to cut 60 serial barriers -> 2.
+      const uint64_t gdnStride = uint64_t(c.linValueHeads) * 128 * 128 * 4 + 3 * 8192 * 4;
+      const uint64_t convLayerBytes = uint64_t(keep) * C * 4;
+      const uint32_t maxSlots = std::max<uint32_t>(1u, opt_.chunk / keep);
+      struct GdnJob {
+        uint32_t layer, gdnIdx;
+      };
+      std::vector<GdnJob> jobs;
+      jobs.reserve(c.layers);
       uint32_t gdnIdx = 0;
-      for (uint32_t i = 0; i < c.layers; ++i) {
-        if (c.fullAttention[i])
-          continue;
-        std::string p = T(i);
-        uint64_t st = state_.address + uint64_t(gdnIdx) * gdnStride;
-        uint64_t ring = st + uint64_t(c.linValueHeads) * 128 * 128 * 4;
-        uint64_t qkvSrc = specGdnQkv_.address + uint64_t(gdnIdx) * MaxVerify * C * 4;
-        uint64_t abSrc = specGdnAb_.address + uint64_t(gdnIdx) * MaxVerify * 2 * c.linValueHeads * 4;
-        ConvBPush cv{qkvSrc, addr(p + "gdn.convolution"), ring, R("conv"), 0, C, c.linKeyHeads, 128,
-                     keep, C, c.eps};
-        gpu_.dispatch(pipe_["gdn_conv_b"], cv, C / 128);
+      for (uint32_t i = 0; i < c.layers; ++i)
+        if (!c.fullAttention[i])
+          jobs.push_back({i, gdnIdx++});
+      for (std::size_t base = 0; base < jobs.size(); base += maxSlots) {
+        const std::size_t cnt = std::min<std::size_t>(maxSlots, jobs.size() - base);
+        for (std::size_t k = 0; k < cnt; ++k) {
+          const auto &j = jobs[base + k];
+          std::string p = T(j.layer);
+          uint64_t st = state_.address + uint64_t(j.gdnIdx) * gdnStride;
+          uint64_t ring = st + uint64_t(c.linValueHeads) * 128 * 128 * 4;
+          uint64_t qkvSrc = specGdnQkv_.address + uint64_t(j.gdnIdx) * MaxVerify * C * 4;
+          uint64_t convDst = R("conv") + uint64_t(k) * convLayerBytes;
+          ConvBPush cv{qkvSrc, addr(p + "gdn.convolution"), ring, convDst, 0, C, c.linKeyHeads, 128,
+                       keep, C, c.eps};
+          gpu_.dispatch(pipe_["gdn_conv_b"], cv, C / 128);
+        }
         gpu_.barrier();
-        RecSPush rc{R("conv"), abSrc, addr(p + "gdn.a_log"), addr(p + "gdn.dt_bias"), st, st, 0,
-                    addr(ck_.param_tensor(L(i) + "gdn/norm")), 0,
-                    c.linKeyHeads, c.linValueHeads, keep, C, 0, c.eps};
-        gpu_.dispatch(pipe_["gdn_rec_s"], rc, c.linValueHeads);
+        for (std::size_t k = 0; k < cnt; ++k) {
+          const auto &j = jobs[base + k];
+          std::string p = T(j.layer);
+          uint64_t st = state_.address + uint64_t(j.gdnIdx) * gdnStride;
+          uint64_t abSrc = specGdnAb_.address + uint64_t(j.gdnIdx) * MaxVerify * 2 * c.linValueHeads * 4;
+          uint64_t convSrc = R("conv") + uint64_t(k) * convLayerBytes;
+          RecSPush rc{convSrc, abSrc, addr(p + "gdn.a_log"), addr(p + "gdn.dt_bias"), st, st, 0,
+                      addr(ck_.param_tensor(L(j.layer) + "gdn/norm")), 0,
+                      c.linKeyHeads, c.linValueHeads, keep, C, 0, c.eps};
+          gpu_.dispatch(pipe_["gdn_rec_s"], rc, c.linValueHeads);
+        }
         gpu_.barrier();
-        ++gdnIdx;
       }
     }
 

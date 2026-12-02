@@ -14,7 +14,7 @@ Measured 2026-12-02 (decode numbers vary by ~3% with desktop load).
 | decode, short context (1-tok) | 24.6 tok/s | **27.4 tok/s** (`36.4 ms`) | **1.11×** |
 | decode, 8,000-token context (1-tok) | 20.1 tok/s | **25.8 tok/s** (`38.8 ms`) | **1.28×** |
 | decode + MTP (`K=3`, 65K shortlist), coding / 1K | 24.6 tok/s | **49.7 – 54.9 tok/s** | **2.02 – 2.23×** |
-| decode + MTP (`K=3`, 65K shortlist), 8K–10K | 20.1 tok/s | **33.3 – 47.1 tok/s** | **1.66 – 2.34×** |
+| decode + MTP (`K=3`, 65K shortlist), 8K–10K | 20.1 tok/s | **36.4 – 47.1 tok/s** | **1.81 – 2.34×** |
 
 ## MTP Speculative Decoding (lossless, 2026-12-02)
 
@@ -27,9 +27,10 @@ at `temperature = 0` and exact lossless Leviathan rejection sampling at
 - **Short-context coding (`serve.py`, `temp=0.6`, streaming):** **51.7 tok/s** (`3.46 tok/rnd`, 83.1% accept) on fresh code generation, **54.9 tok/s** (`3.83 tok/rnd`, 95.7% accept) on code edits.
 - **1K technical markdown (`ids1000.txt`, greedy):** **49.7 tok/s** (`3.32 tok/rnd`, 81.5% accept) vs `27.3 tok/s` baseline (**1.82×**).
 - **10K OpenCode sessions (`opencode run`, `pinned@9984` / `live@10249`):** **35.5 – 47.1 tok/s** (`2.79–3.67 tok/rnd`) vs `~25 tok/s` baseline (**1.42–1.88×**).
-- **8K high-entropy prose (`ids8000.txt`, greedy):** **31.6 – 33.3 tok/s** at `K=3, 65K` (`34.2 tok/s` at `K=2, 32K`) vs `25.8 tok/s` baseline (**1.22–1.33×**).
+- **8K high-entropy prose (`ids8000.txt`, greedy):** **36.4 tok/s** at `K=3, 65K` (up from `29.9–33.3 tok/s` pre-pass; up to `38.1 tok/s` with `K=4` adaptive) vs `25.8 tok/s` baseline (**1.41–1.48×**), and **48.8–51.0 tok/s** on short/medium prompts (`ids1000[:64]` / Paris `gen 256` with `K=4` adaptive).
 - **Prefill overhead:** **~3%** (`7.06 s` / `1,134 tok/s` with `--spec-k 3 --timing` vs `6.85 s` / `1,168 tok/s` clean at 8K — prefill only runs MTP input projection + attention QKV + RoPE, skipping MTP attention core and MoE).
-- **Small-batch verification (`T=4` @ 8K):** **63.2 ms** total (`gdn.in` 10.2 ms, `moe.gateup` 14.3 ms, `moe.down` 9.5 ms, `attn.core` 6.6 ms, `head` 5.2 ms for all 4 full-vocab logit vectors). Zero-copy `state_`/`specState_` swap on full accept (`0 ms`); exact zero-spill FP32 GDN replay rollback on partial accept (`~3.3–3.7 ms`).
+- **Small-batch verification (`T=4` @ 8K):** **58.9 ms** GPU / **60.5 ms** wall (down from `63.2 ms` GPU / `65.4 ms` wall: `gdn.in` 10.3 ms, `moe.gateup` 14.7 ms, `moe.down` 9.9 ms, `head` 5.2 ms, **`attn.core` 3.91 ms** down from `7.55 ms` via two-phase barrier-free FP16 WMMA `attn_dec_b.comp`). Zero-copy `state_`/`specState_` swap on full accept (`0 ms`); parallel 30-layer zero-spill FP32 GDN replay rollback on partial accept (**`~2.9–3.2 ms`**, down from `3.9 ms`, cutting 60 serial barriers to 2).
+- **Adaptive confidence early-exit:** Lossless cumulative top-1 draft softmax threshold (`{stop_next=0.40, drop_d=0.15, drop_0=0.25}`, configurable via `ENGINE_SPEC_CONF`, `0` disables) skips doomed drafts on uncertain tokens while keeping full `K` on high-confidence spans (+6–18% end-to-end).
 - **MTP draft latency:** `1.81 ms` (`32K` shortlist), `2.59 ms` (`65K`), `4.04 ms` (`131K`), `6.10 ms` (full `248K` vocab).
 - **Memory & cache persistence:** **21.91 GiB** resident at startup for `131072` virtual context (`22.18 GiB` at `262144` virtual context!) via Vulkan sparse virtual paged KV (`VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT`, committing `22 MiB` physical slabs per 1,024 tokens on demand vs `2.75 GiB` eager). Disk-persisted pinned system-prompt KV snapshots (`~278 MiB` at 10K, including MTP KV and `lastHidden`) save in `0.15 s` and reload at server startup in `0.04 s`.
 
@@ -55,13 +56,14 @@ Key RDNA3 (gfx1103) optimizations landed on 2026-12-02:
 - **FP16 prefill intermediates:** End-to-end FP16 activation/output handoffs across `xrot` (`h512_rot.comp` -> `moe.quant1`), GDN `big`/`z`/`conv`/`gated` (`gemm_i8.comp` -> `gdn_conv_b.comp` -> `gdn_rec_b.comp` -> `gdn.out`), `attn_o` (`attn_fa.comp` -> `attn.out`), `tmp` (`combine_norm.comp`), and MoE `gu`/`gus`/`yd`/`ys` (`combine_moe_norm.comp`), keeping residual `x`, conv `ring`, and GDN state `S` in exact FP32.
 - **Warp-resident H512 quantization & fusions:** Barrier-free wave32 H512 (`quant.comp` via DPP / `V_PERMLANEX16_B32`), shared pre-rotation (`h512_rot.comp`), fused SwiGLU+quant (`SWIGLU=1`), fused residual combine + RMSNorm (`combine_norm.comp`, `combine_moe_norm.comp`), and FP16 WMMA `gemm_bf16.comp` / vectorized `gemv_bf16.comp`.
 - **GDN linear attention:** Chunkwise `B=32` parallel FP16 WMMA recurrence (`gdn_rec_b.comp`: 16 waves, 0 spills, VGPR-resident FP32 state, exact FP32 forward substitution in `Sh` preserving LDS-resident `K` with zero global reload, fused RMSNorm+SiLU), barrier-free `F4`/`V2U` parallel `gdn_conv_b.comp` / `gdn_conv.comp`, and zero-spill fused decode/verify `gdn_rec.comp` / `gdn_rec_s.comp` (pre-offset state pointers cutting VGPRs from `136–142` with spills down to `80–82` with `0 B` scratch).
-- **Transposed Flash & decode attention:** Zero-spill 8-wave transposed `BN=64` Flash Attention (`attn_fa.comp`, computing `S^T = K @ Q^T` and `O^T = V^T @ P^T` with shared `KV` LDS, zero manual `V` transpose, 100% in-register online softmax & `O *= alpha` rescale skip, branchless interior fast path, `7.29–7.84 TFLOPS` useful) and coalesced 128-bit `H8` `attn_dec.comp` / `attn_dec_b.comp`.
+- **Transposed Flash & decode/verify attention:** Zero-spill 8-wave transposed `BN=64` Flash Attention (`attn_fa.comp`, computing `S^T = K @ Q^T` and `O^T = V^T @ P^T` with shared `KV` LDS, zero manual `V` transpose, 100% in-register online softmax & `O *= alpha` rescale skip, branchless interior fast path, `7.29–7.84 TFLOPS` useful), coalesced 128-bit `H8` `attn_dec.comp`, and two-phase barrier-free wave-split FP16 WMMA `attn_dec_b.comp` (`1,332` insts vs `6,250` scalar, `0` spills, `<= 32 KB` LDS / `8–12` waves/SIMD across `BT=2..5`, `3–4×` faster `1K–16K` at up to `47.8–57.2 GB/s`).
+- **Parallel speculative rollback & lossless early-exit:** `verify_commit` fans all 30 independent GDN rollback layers across disjoint `R("conv")` slots (60 serial barriers -> 2, `3.9 -> 2.9–3.2 ms`), paired with lossless cumulative-confidence adaptive MTP drafting in both CLI (`main.cpp`) and server (`serve.cpp`).
 - **Vulkan runtime polish:** On-demand sparse virtual paged KV cache (`VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT`, saving `~2.75 GiB` at 128K and unlocking 256K virtual context), persistent disk `VkPipelineCache` (`~/.cache/shifter-780m/pipeline.cache`), and optional `VK_KHR_pipeline_executable_properties` VGPR/LDS/spill/ISA diagnostics (`SHIFTER_DUMP_STATS=1`, `SHIFTER_DUMP_ISA=<name>`).
 
 Accuracy gates (all current):
 - Greedy `"The capital of France is"` continues `" Paris, a city renowned for its rich"` (exact float64 oracle match, bit-identical with `--spec-k 3`).
 - Decode vs. batched prefill (`--check-decode`, with `--mtp`, sparse KV @ 128K): `KL(prefill||decode) = 7.56e-5` at 1K (`argmax 328 == 328`), `1.67e-5` at 8K (`argmax 8049 == 8049`).
-- Small-batch speculative verification & GDN rollback (`--check-verify`, `T=2..5` @ 8K, sparse KV @ 128K): `maxKL <= 1.87e-4`, 100% `argmax` match across all `T=2..5` and post-rollback steps.
+- Small-batch speculative verification & GDN rollback (`--check-verify`, `T=2..5` @ 8K, sparse KV @ 128K): `maxKL <= 8.57e-5`, `nextKL <= 2.73e-5`, 100% `argmax` match across all `T=2..5` and post-rollback steps; serial Paris (`gen 32`) bit-exact across `K=0, 3, 4`.
 - Microbenchmarks: `bench_gemm_vk` exact, `bench_moe_vk` exact, `bench_fa` rel err `3.98e-4`, `bench_attn` rel err `≤ 7.65e-7`.
 - WikiText-2 perplexity (ctx 512, 80 chunks, measured before the final prefill speedups): SQ4 `6.4827`.
 

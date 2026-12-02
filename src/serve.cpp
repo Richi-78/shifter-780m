@@ -146,7 +146,7 @@ int serve_stdio(Model &m) {
           continue;
         }
 
-        // Draft K tokens with MTP.
+        // Draft up to K tokens with MTP (lossless cumulative-confidence early-exit).
         std::vector<uint32_t> batch{tok0};
         batch.reserve(1 + K);
         std::vector<SparseDist> draftDists;
@@ -157,8 +157,17 @@ int serve_stdio(Model &m) {
         const bool useShort = !sl.empty();
         std::span<const uint32_t> idMap = useShort ? std::span<const uint32_t>(sl)
                                                    : std::span<const uint32_t>{};
+        const auto specConf = spec_conf_thresholds();
+        const bool useConf = specConf[0] > 0.f || specConf[1] > 0.f || specConf[2] > 0.f;
+        float cumConf = 1.0f;
         for (uint32_t d = 0; d < K; ++d) {
           auto dl = m.mtp_draft(cur, m.position() - 1 + d, d > 0, useShort);
+          if (useConf) {
+            cumConf *= draft_confidence(dl);
+            float dropThr = (d == 0) ? specConf[2] : specConf[1];
+            if (dropThr > 0.f && cumConf < dropThr)
+              break;
+          }
           auto q = sample_dist(dl, idMap, sp, draftSeen);
           uint32_t dtok = draw_dist(q, rng);
           draftDists.push_back(std::move(q));
@@ -167,8 +176,16 @@ int serve_stdio(Model &m) {
           cur = dtok;
           if (stop.count(dtok))
             break;
+          if (useConf && specConf[0] > 0.f && cumConf < specConf[0])
+            break;
         }
         const uint32_t drafted = uint32_t(batch.size() - 1);
+        if (drafted == 0) {
+          m.step(tok0);
+          reply({{"toks", {tok0}}, {"consumed", {true}},
+                 {"pos", m.position()}, {"drafted", 0}, {"accepted", 0}});
+          continue;
+        }
 
         // Verify all tokens in one GPU submission.
         std::vector<std::vector<float>> tlogits;

@@ -20,12 +20,12 @@ gates in [`PERFORMANCE.md`](PERFORMANCE.md).
 | **Decode, short context (1-tok)** | 24.6 tok/s | **27.4 tok/s** (`36.4 ms`) | **1.11×** |
 | **Decode, 8K context (1-tok)** | 20.1 tok/s | **25.8 tok/s** (`38.8 ms`) | **1.28×** |
 | **Decode + lossless MTP (`K=3`), coding / 1K** | 24.6 tok/s | **49.7 – 54.9 tok/s** | **2.02 – 2.23×** |
-| **Decode + lossless MTP (`K=3`), 8K – 10K** | 20.1 tok/s | **33.3 – 47.1 tok/s** | **1.66 – 2.34×** |
+| **Decode + lossless MTP (`K=3`), 8K – 10K** | 20.1 tok/s | **36.4 – 47.1 tok/s** | **1.81 – 2.34×** |
 
 ### Why it's fast
 - **RDNA3 cooperative-matrix Vulkan shaders:** 256-thread `128×128` INT8 and SQ4/5/6 WMMA GEMMs with conflict-free 72-byte LDS, branchless global prefetch, compacted 1D MoE tile dispatch, coalesced 16-lane sparse outlier preload + 4-way MLP epilogues, row-local transposed `outlier_gather`, overlapped 2-segment `moe.shared.gate`, coalesced `packHalf2x16` FP16 stores, and biased SWAR SQ4/5/6 decoding.
 - **Transposed Flash Attention & Chunkwise WMMA GDN:** Zero-spill 8-wave transposed `BN=64` Flash Attention (`S^T = K @ Q^T`, `O^T = V^T @ P^T` with 100% in-register online softmax, zero manual `V` transpose, `7.3–7.8 TFLOPS`), `B=32` parallel GDN recurrence with VGPR-resident FP32 state, zero-spill decode GDN kernels, and end-to-end FP16 prefill intermediates (keeping residual `x`, conv rings, and GDN state in exact FP32).
-- **Lossless MTP speculative decoding:** Uses the checkpoint's built-in `mtp.layers.0` (`blk.40`) and frequency-ranked 65K shortlist with small-batch `T=2..5` verify kernels and zero-copy GDN rollback (`1.4–2.0×` over single-token decode, bit-exact at `temperature = 0` and lossless rejection sampling at `temperature > 0`).
+- **Lossless MTP speculative decoding:** Uses the checkpoint's built-in `mtp.layers.0` (`blk.40`) and frequency-ranked 65K shortlist with two-phase barrier-free FP16 WMMA `T=2..5` verify attention (`3–4×` faster than scalar), parallel 30-layer GDN rollback (2 barriers vs 60), and lossless cumulative-confidence adaptive draft early-exit (`ENGINE_SPEC_CONF`, `0` disables) — bit-exact at `temperature = 0` and exact rejection sampling at `temperature > 0`.
 - **Sparse paged KV & four-tier prefix cache:** Vulkan sparse virtual paged KV (`VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT`) commits 22 MiB physical slabs per 1,024 tokens on demand (~21.9 GiB resident at startup even at 128K–256K virtual context), paired with a four-tier prefix cache (`live` > `active` GPU snapshots > GPU-pinned system+tools snapshots > disk-persisted caches in `~/.cache/shifter-780m/`).
 
 ## Build and run

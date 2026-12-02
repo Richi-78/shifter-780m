@@ -3,6 +3,7 @@
 //          [--hidden LAYER FILE] [--timing] [--capacity N] [--spv DIR]
 // Greedy continuation IDs go to stdout; per-token timing to stderr.
 #include "model.hpp"
+#include "sampler.hpp"
 #include "serve.hpp"
 
 #include <algorithm>
@@ -382,19 +383,39 @@ int main(int argc, char **argv) try {
       }
       std::vector<uint32_t> batch{nextTok};
       uint32_t cur = nextTok;
+      const auto specConf = eng::spec_conf_thresholds();
+      const bool useConf = specConf[0] > 0.f || specConf[1] > 0.f || specConf[2] > 0.f;
+      float cumConf = 1.0f;
       for (uint32_t d = 0; d < K; ++d) {
         auto dl = m.mtp_draft(cur, m.position() - 1 + d, d > 0, useShort);
         uint32_t idx = argmax(dl);
         uint32_t dtok = useShort ? sl[idx] : idx;
-        batch.push_back(dtok);
-        cur = dtok;
+        if (useConf) {
+          cumConf *= eng::draft_confidence(dl);
+          float dropThr = (d == 0) ? specConf[2] : specConf[1];
+          if (dropThr > 0.f && cumConf < dropThr) break;
+          batch.push_back(dtok);
+          cur = dtok;
+          if (specConf[0] > 0.f && cumConf < specConf[0]) break;
+        } else {
+          batch.push_back(dtok);
+          cur = dtok;
+        }
+      }
+      uint32_t drafted = uint32_t(batch.size() - 1);
+      if (drafted == 0) {
+        auto lg = m.step(nextTok);
+        nextTok = argmax(lg);
+        out.push_back(nextTok);
+        ++rounds;
+        continue;
       }
       std::vector<std::vector<float>> tlogits;
       m.verify_forward(batch, tlogits);
       uint32_t keep = 1, acc = 0;
       uint32_t corr = 0;
       bool rejected = false;
-      for (uint32_t d = 0; d < K; ++d) {
+      for (uint32_t d = 0; d < drafted; ++d) {
         uint32_t pred = argmax(tlogits[d]);
         if (pred == batch[d + 1]) {
           ++acc;
@@ -408,7 +429,7 @@ int main(int argc, char **argv) try {
         }
       }
       m.verify_commit(batch, keep, tlogits[keep - 1], true);
-      totalDrafted += K;
+      totalDrafted += drafted;
       totalAccepted += acc;
       ++rounds;
       if (int(out.size()) >= gen) break;

@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 
 namespace eng {
 
@@ -127,6 +129,31 @@ bool verify_sample(uint32_t tok, const SparseDist &q, const SparseDist &p,
 uint32_t sample(std::span<const float> logits, const SampleParams &p, std::mt19937_64 &rng,
                 const std::unordered_set<uint32_t> &seen) {
   return draw_dist(sample_dist(logits, {}, p, seen), rng);
+}
+
+float draft_confidence(std::span<const float> logits) {
+  if (logits.empty())
+    return 0.0f;
+  float mx = *std::max_element(logits.begin(), logits.end());
+  float sum = 0.0f;
+  for (float v : logits) {
+    float d = v - mx;
+    if (d > -20.0f)
+      sum += std::exp(d);
+  }
+  return sum > 0.0f ? (1.0f / sum) : 0.0f;
+}
+
+std::array<float, 3> spec_conf_thresholds() {
+  static const auto thr = []() {
+    std::array<float, 3> v{0.40f, 0.15f, 0.25f};
+    if (const char *e = std::getenv("ENGINE_SPEC_CONF")) {
+      v = {0.0f, 0.0f, 0.0f};
+      std::sscanf(e, "%f,%f,%f", &v[0], &v[1], &v[2]);
+    }
+    return v;
+  }();
+  return thr;
 }
 
 } // namespace eng
