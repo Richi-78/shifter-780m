@@ -705,7 +705,7 @@ class Handler(BaseHTTPRequestHandler):
         if stream:
             self.start_stream()
             self.sse(dict(base, choices=[{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]))
-        text, in_think, held, finish = "", thinking, "", None
+        text, in_think, held, sent_content, finish = "", thinking, "", "", None
         if ephemeral:
             split = sys_split = query_split = None
         else:
@@ -729,14 +729,16 @@ class Handler(BaseHTTPRequestHandler):
                     if r:
                         self.sse(dict(base, choices=[{"index": 0, "delta": {"reasoning_content": r}, "finish_reason": None}]))
             if not in_think and held:
-                if not text.split("</think>")[-1].strip():
-                    held = ""  # leading newlines after </think>
-                    continue
+                if not sent_content:
+                    held = held.lstrip("\n")
+                    if not held:
+                        continue
                 if "<tool_call>" in text.split("</think>")[-1]:
                     continue  # tool calls are sent whole at the end
                 safe = held if "<" not in held[-12:] else held[:held.rfind("<")]
                 if safe:
                     self.sse(dict(base, choices=[{"index": 0, "delta": {"content": safe}, "finish_reason": None}]))
+                    sent_content += safe
                     held = held[len(safe):]
         reasoning, content = "", text
         if thinking:
@@ -753,12 +755,22 @@ class Handler(BaseHTTPRequestHandler):
                          "%(completion_tokens)d out (%(decode_s).2f s, %(tok_s).1f tok/s%(spec_str)s)\n" % m.stats)
         if stream:
             if held and not in_think and not calls:
-                self.sse(dict(base, choices=[{"index": 0, "delta": {"content": held}, "finish_reason": None}]))
+                if not sent_content:
+                    held = held.lstrip("\n")
+                if held:
+                    self.sse(dict(base, choices=[{"index": 0, "delta": {"content": held}, "finish_reason": None}]))
             elif in_think and held:
                 self.sse(dict(base, choices=[{"index": 0, "delta": {"reasoning_content": held}, "finish_reason": None}]))
             if calls:
                 if content:
-                    self.sse(dict(base, choices=[{"index": 0, "delta": {"content": content}, "finish_reason": None}]))
+                    if content.startswith(sent_content):
+                        rem = content[len(sent_content):]
+                    elif sent_content.rstrip() == content.rstrip():
+                        rem = ""
+                    else:
+                        rem = "" if sent_content else content
+                    if rem:
+                        self.sse(dict(base, choices=[{"index": 0, "delta": {"content": rem}, "finish_reason": None}]))
                 self.sse(dict(base, choices=[{"index": 0, "delta": {"tool_calls": [
                     dict(c, index=i) for i, c in enumerate(calls)]}, "finish_reason": None}]))
             self.sse(dict(base, choices=[{"index": 0, "delta": {}, "finish_reason": finish}], usage=usage))
