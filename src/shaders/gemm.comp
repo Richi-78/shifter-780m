@@ -17,11 +17,15 @@
 // Dense mode: tokens [0, T), weight rows rowBase + n.
 //
 // Outliers: INT8 projections see unrotated inputs with several outliers per
-// token, so the tile gathers the union of its tokens' outlier columns once;
-// SQ expert inputs are Hadamard-rotated and rarely have any (direct reads).
+// token (GDN output: ~10 per token, ~200 distinct columns per 64 tokens), so
+// the weight columns at the segment's outlier union are gathered once per
+// chunk (outlier_union, outlier_gather: wu = corr, [rank][row - wuRow0] with
+// stride wuStride) and the epilogue reads them by the records' ranks. SQ
+// expert inputs are Hadamard-rotated and rarely have any (direct reads).
 #include "common.glsl"
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 128) in;
 layout(constant_id = 0) const uint CODEC = 8;
 layout(constant_id = 1) const uint RPS = 32; // weight rows per subgroup (16 or 32)
@@ -29,29 +33,26 @@ const uint NB = RPS / 16;
 
 layout(push_constant, scalar) uniform P {
   uint64_t w, a8, scaleOut, y, cnt, off, corr;
-  uint K, rows, rowsPerExpert, rowBase, T, ldy, yCol;
+  uint K, rows, rowsPerExpert, rowBase, T, ldy, yCol, wuStride, wuRow0;
 } p;
 
-const uint TN = 4 * RPS, TM = 64, KS = 64, KW = KS / 4; // KW words per staged row
+// (128-token INT8 tiles were measured slower: 256 VGPRs, 35 KB LDS.)
+const uint TN = 4 * RPS, TM = 64, MT = TM / 16, KS = 64, KW = KS / 4; // KW words per staged row
 const bool SHI4 = CODEC == 14;
 const uint BITS = SHI4 ? 4 : CODEC;
 const uint BB = CODEC == 8 ? 32 : 4 * BITS + 1;    // bytes per 32 weights (SQ)
 
-shared uint Ws[128 * KW];
-shared uint As[TM * KW];
+// Shared arrays a codec does not use are declared with one element, so the
+// workgroup only claims the LDS it needs (occupancy is LDS-bound).
+shared uint Ws[CODEC == 8 ? 1 : 128 * KW];
+shared uint As[CODEC == 8 ? 1 : TM * KW];
+const uint KP = KW + 4;            // padded INT8 staging row, words (80 bytes)
+shared uvec4 Wp[CODEC == 8 ? 128 * KP / 4 : 1];
+shared uvec4 Ap[CODEC == 8 ? TM * KP / 4 : 1];
 shared int Cst[4][256];
 shared float tokScale[TM];
 shared uint tokRec[TM];
 
-const uint MAXU = RPS == 16 ? 256 : 64; // union columns kept (narrow tiles: K = 4096 inputs, more outliers)
-shared uint obits[128];
-shared uint orank[128];
-shared uint ocols[MAXU];
-shared int8_t Wc[TN * MAXU];
-shared uint nU;
-shared uint tokOut[TM];
-shared uint tokCol[TM * 32];
-shared float tokVal[TM * 32];
 
 int code_at(uint a[7], uint e) {
   uint pos = e * BITS, wi = pos >> 5, bo = pos & 31;
@@ -167,48 +168,9 @@ void main() {
   }
   barrier();
 
-  uint U = 0;
-  if (CODEC == 8) {
-    obits[tid] = 0;
-    barrier();
-    if (tid < nt) {
-      uint64_t a8 = p.a8 + uint64_t(tokRec[tid]) * 4608;
-      uint no = U32(a8).v[1];
-      tokOut[tid] = no;
-      for (uint j = 0; j < no; ++j) {
-        uint c = U32(a8).v[2 + j];
-        tokCol[tid * 32 + j] = c;
-        tokVal[tid * 32 + j] = F32(a8).v[34 + j];
-        atomicOr(obits[c >> 5], 1u << (c & 31));
-      }
-    }
-    barrier();
-    if (tid == 0) {
-      uint run = 0;
-      for (uint wi = 0; wi < p.K / 32; ++wi) { orank[wi] = run; run += bitCount(obits[wi]); }
-      nU = run;
-    }
-    barrier();
-    if (tid < p.K / 32) {
-      uint bits = obits[tid], r0 = orank[tid];
-      while (bits != 0) {
-        uint b = findLSB(bits);
-        bits &= bits - 1;
-        if (r0 < MAXU) ocols[r0] = tid * 32 + b;
-        ++r0;
-      }
-    }
-    barrier();
-    U = min(nU, MAXU);
-    for (uint idx = tid; idx < TN * U; idx += 128) {
-      uint n = idx / U, u = idx % U;
-      Wc[n * MAXU + u] = int8_t(n0 + n < p.rows ? weight_at(rowOrigin + n0 + n, ocols[u]) : 0);
-    }
-  }
-
-  coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[NB][4];
-  for (uint j = 0; j < NB; ++j)
-    for (uint i = 0; i < 4; ++i)
+  coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[NB][MT];
+  [[unroll]] for (uint j = 0; j < NB; ++j)
+    [[unroll]] for (uint i = 0; i < MT; ++i)
       acc[j][i] = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
 
   // Thread tid stages weight row tid (all 64 columns) and half of token tid/2.
@@ -219,24 +181,34 @@ void main() {
   bool tokOk = at < nt;
 
   if (CODEC == 8) {
-    // INT8 needs no decode: cooperative loads straight from memory (rows past
-    // p.rows and tokens past nt read in-bounds padding, discarded below).
-    uint64_t rowFirst = rowOrigin + n0 + sg * RPS;
-    I8 Wg = I8(p.w + rowFirst * p.K);
-    I8 Ag = I8(p.a8 + uint64_t(tokRec[0]) * 4608 + A8_CODES);
-    bool ok0 = n0 + sg * RPS < p.rows, ok1 = NB > 1 && n0 + sg * RPS + 16 < p.rows;
-    if (ok0)
-      for (uint k0 = 0; k0 < p.K; k0 += 16) {
-        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
-        coopMatLoad(b0, Wg.v, k0, p.K, gl_CooperativeMatrixLayoutColumnMajor);
-        if (ok1) coopMatLoad(b1, Wg.v, 16 * p.K + k0, p.K, gl_CooperativeMatrixLayoutColumnMajor);
-        for (uint i = 0; i < 4; ++i) {
+    // INT8: weight and activation tiles staged in shared memory (rows padded
+    // to KP words against bank conflicts), the next K stage fetched into
+    // registers while this one is multiplied. Thread tid moves weight row
+    // tid (64 bytes) and half of token tid/2 (32 bytes).
+    uvec4 nw[4], na[2];
+    [[unroll]] for (uint q = 0; q < 4; ++q) nw[q] = rowOk ? V4(p.w + wrow * p.K).v[q] : uvec4(0);
+    [[unroll]] for (uint q = 0; q < 2; ++q) na[q] = tokOk ? V4(arec + ah * 32).v[q] : uvec4(0);
+    for (uint k0 = 0; k0 < p.K; k0 += KS) {
+      barrier();
+      if (tid < TN)
+        [[unroll]] for (uint q = 0; q < 4; ++q) Wp[tid * KP / 4 + q] = nw[q];
+      [[unroll]] for (uint q = 0; q < 2; ++q) Ap[at * KP / 4 + ah * 2 + q] = na[q];
+      barrier();
+      if (k0 + KS < p.K) {
+        [[unroll]] for (uint q = 0; q < 4; ++q) nw[q] = rowOk ? V4(p.w + wrow * p.K + k0 + KS).v[q] : uvec4(0);
+        [[unroll]] for (uint q = 0; q < 2; ++q) na[q] = tokOk ? V4(arec + k0 + KS + ah * 32).v[q] : uvec4(0);
+      }
+      [[unroll]] for (uint kk = 0; kk < KS; kk += 16) {
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b[NB];
+        [[unroll]] for (uint j = 0; j < NB; ++j)
+          coopMatLoad(b[j], Wp, (sg * RPS + j * 16) * KP / 4 + kk / 16, KP / 4, gl_CooperativeMatrixLayoutColumnMajor);
+        [[unroll]] for (uint i = 0; i < MT; ++i) {
           coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
-          coopMatLoad(a, Ag.v, i * 16 * 4608 + k0, 4608, gl_CooperativeMatrixLayoutRowMajor);
-          acc[0][i] = coopMatMulAdd(a, b0, acc[0][i]);
-          if (ok1) acc[NB - 1][i] = coopMatMulAdd(a, b1, acc[NB - 1][i]);
+          coopMatLoad(a, Ap, (i * 16) * KP / 4 + kk / 16, KP / 4, gl_CooperativeMatrixLayoutRowMajor);
+          [[unroll]] for (uint j = 0; j < NB; ++j) acc[j][i] = coopMatMulAdd(a, b[j], acc[j][i]);
         }
       }
+    }
   } else
   for (uint k0 = 0; k0 < p.K; k0 += KS) {
     barrier();
@@ -257,17 +229,16 @@ void main() {
       coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b[NB];
       for (uint j = 0; j < NB; ++j)
         coopMatLoad(b[j], Ws, (sg * RPS + j * 16) * KW + kk / 4, KW, gl_CooperativeMatrixLayoutColumnMajor);
-      for (uint i = 0; i < 4; ++i) {
+      [[unroll]] for (uint i = 0; i < MT; ++i) {
         coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
         coopMatLoad(a, As, (i * 16) * KW + kk / 4, KW, gl_CooperativeMatrixLayoutRowMajor);
         for (uint j = 0; j < NB; ++j) acc[j][i] = coopMatMulAdd(a, b[j], acc[j][i]);
       }
     }
   }
-  barrier(); // Wc writes (INT8) complete before the epilogue reads them
 
   for (uint j = 0; j < NB; ++j)
-    for (uint i = 0; i < 4; ++i) {
+    for (uint i = 0; i < MT; ++i) {
       coopMatStore(acc[j][i], Cst[sg], 0, 16, gl_CooperativeMatrixLayoutRowMajor);
       subgroupMemoryBarrierShared();
       subgroupBarrier();
@@ -276,14 +247,12 @@ void main() {
         if (t < nt && n0 + n < p.rows) {
           uint rec = tokRec[t];
           float sparse = 0;
-          if (CODEC == 8) {
-            uint no = tokOut[t];
-            for (uint q = 0; q < no; ++q) {
-              uint c = tokCol[t * 32 + q];
-              uint rk = orank[c >> 5] + bitCount(obits[c >> 5] & ((1u << (c & 31)) - 1u));
-              float wv = rk < MAXU ? float(Wc[n * MAXU + rk]) : float(weight_at(rowOrigin + n0 + n, c));
-              sparse += wv * tokVal[t * 32 + q];
-            }
+          if (CODEC == 8 && p.corr != 0) {
+            uint64_t a8 = p.a8 + uint64_t(rec) * 4608;
+            uint no = U32(a8).v[1];
+            uint wn = uint(rowOrigin + n0 + n) - p.wuRow0;
+            for (uint q = 0; q < no; ++q)
+              sparse += float(I8(p.corr + uint64_t(U32(a8).v[66 + q]) * p.wuStride + wn).v[0]) * F32(a8).v[34 + q];
           } else {
             uint64_t a8 = p.a8 + uint64_t(rec) * 4608;
             uint no = U32(a8).v[1];

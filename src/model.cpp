@@ -25,7 +25,7 @@ struct MergePush { uint64_t part, gate, out; uint32_t chunks, n0, gateStride, nh
 struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K; };
 struct SwigluPush { uint64_t gu, act; uint32_t F; };
 struct CombinePush { uint64_t x, y, wts; uint32_t n, K; };
-struct GemmPush { uint64_t w, a8, scaleOut, y, cnt, off, corr; uint32_t K, rows, rowsPerExpert, rowBase, T, ldy, yCol; };
+struct GemmPush { uint64_t w, a8, scaleOut, y, cnt, off, corr; uint32_t K, rows, rowsPerExpert, rowBase, T, ldy, yCol, wuStride, wuRow0; };
 struct GroupPush { uint64_t sel, cnt, off, tok, exp, pos; uint32_t T, K, E; };
 struct CombineMoePush { uint64_t x, yd, ys, wts, pos; uint32_t n, K; };
 struct ConvBPush { uint64_t x, w, ring, y; uint32_t C, qkHeads, dk, T, xStride; float eps; };
@@ -78,6 +78,8 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   pipe_["act_a4"] = mk("act_a4", 104); // 100-byte block, C++ struct padded to 104
   pipe_["prep_qs"] = mk("prep_qs", 32);
   pipe_["gemm_a4"] = mk("gemm_a4", 128);
+  pipe_["outlier_union"] = mk("outlier_union", 24);
+  pipe_["outlier_gather"] = mk("outlier_gather", 40);
 
   if (c.linKeyDim != 128 || c.linValueDim != 128 || c.headDim != 256 || c.experts != 256 ||
       c.hidden % 512 || c.topK + 1 > A8Slots)

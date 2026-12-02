@@ -17,7 +17,7 @@ namespace eng {
 
 namespace {
 struct QuantPush { uint64_t x, signs, scaleIn, sel, scaleMap, tok, out; uint32_t K, xStride, rowBase, rowStride, outStride; };
-struct GemmPush { uint64_t w, a8, scaleOut, y, cnt, off, corr; uint32_t K, rows, rowsPerExpert, rowBase, T, ldy, yCol; };
+struct GemmPush { uint64_t w, a8, scaleOut, y, cnt, off, corr; uint32_t K, rows, rowsPerExpert, rowBase, T, ldy, yCol, wuStride, wuRow0; };
 struct NormPush { uint64_t x, w, y, gate; uint32_t n, offset; float eps; };
 struct Bf16Push { uint64_t w, x, y; uint32_t K, rows; };
 struct PrepPush { uint64_t x, qnorm, knorm, q, kcache, vcache, qh; uint32_t nh, nkv, pos0, capacity, rot, xStride; float eps, theta; };
@@ -34,6 +34,7 @@ struct Bf16BPush { uint64_t w, x, y; uint32_t K, rows, T; };
 struct LogprobPush { uint64_t logits, out; uint32_t n, target, slot; };
 struct RecBPush { uint64_t qkv, ab, alog, dtb, state, out; uint32_t qkHeads, vHeads, T, C; };
 constexpr uint32_t Rec = 4608;      // A8 record stride
+constexpr uint64_t WuBytes = 12288ull * 2048; // gathered outlier columns: rows x K of the largest INT8 projection
 constexpr uint32_t AttnGroup = 32;  // tokens per batched attention dispatch
 std::string L(uint32_t i) { return "text/layers/" + std::to_string(i) + "/"; }
 std::string T(uint32_t i) { return "text.layers." + std::to_string(i) + "."; }
@@ -51,6 +52,8 @@ void Model::alloc_batch() {
   region("x", B * H * 4);
   region("xn", B * H * 4);
   region("recd", 4 * B * Rec);      // dense projections, up to 4 segments
+  region("ucols", 4 * (4096 + 1));  // INT8 outlier union (one segment at a time)
+  region("wu", WuBytes);            // INT8 weight columns at the union
   region("rece", E * B * Rec);      // routed experts
   region("big", B * 12288 * 4);
   region("z", B * 4096 * 4);
@@ -120,16 +123,36 @@ void Model::batch_linear(const std::string &name, uint64_t in, uint32_t Tn, uint
     gpu_.dispatch(pipe_["quant"], q, Tn);
   }
   gpu_.barrier();
-  // 64-row tiles for narrow projections (enough workgroups), 128 otherwise.
-  const uint32_t rps = w.n <= 4096 ? 16 : 32;
+  // INT8: 128-row tiles (bench_gemm_vk). SHI4: 64-row tiles for narrow
+  // projections (enough workgroups), 128 otherwise.
+  const uint32_t rps = !shi4 || w.n > 4096 ? 32 : 16;
   const std::string gp = std::string(shi4 ? "gemm14_" : "gemm8_") + std::to_string(rps);
   for (uint32_t s = 0; s < nseg; ++s) {
     uint64_t r0 = w.segments[s].begin, r1 = w.segments[s].end;
+    uint64_t wu = 0;
+    if (!shi4) {
+      // Outlier columns: union over the segment's records, weight columns
+      // gathered once for all GEMM tiles.
+      if ((r1 - r0) * w.k > WuBytes || w.k > 4096)
+        throw sq::Error("outlier gather buffer too small for " + name);
+      const uint64_t ucols = BA + boff_["ucols"];
+      wu = BA + boff_["wu"];
+      if (s > 0)
+        gpu_.barrier(); // previous segment's GEMMs done with ucols / wu
+      struct { uint64_t a8, ucols; uint32_t T, K; } un{recs + uint64_t(s) * Tn * Rec, ucols, Tn, uint32_t(w.k)};
+      gpu_.dispatch(pipe_["outlier_union"], un, 1);
+      gpu_.barrier();
+      struct { uint64_t w, ucols, wu; uint32_t K, row0, rows; } ga{addr(w.core), ucols, wu, uint32_t(w.k),
+                                                                    uint32_t(r0), uint32_t(r1 - r0)};
+      gpu_.dispatch(pipe_["outlier_gather"], ga, uint32_t((r1 - r0 + 255) / 256), uint32_t(w.k / 32));
+      gpu_.barrier();
+    }
     auto run = [&](uint64_t a, uint64_t b, uint64_t dst, uint32_t ld, uint64_t origin) {
       if (a >= b)
         return;
-      GemmPush g{addr(w.core), recs + uint64_t(s) * Tn * Rec, addr(w.outputScale), dst, 0, 0, corr,
-                 uint32_t(w.k), uint32_t(b - a), 0, uint32_t(a), Tn, ld, uint32_t(a - origin)};
+      GemmPush g{addr(w.core), recs + uint64_t(s) * Tn * Rec, addr(w.outputScale), dst, 0, 0, shi4 ? corr : wu,
+                 uint32_t(w.k), uint32_t(b - a), 0, uint32_t(a), Tn, ld, uint32_t(a - origin),
+                 uint32_t(r1 - r0), uint32_t(r0)};
       gpu_.dispatch(pipe_[gp], g, uint32_t((b - a + 4 * rps - 1) / (4 * rps)), (Tn + 63) / 64, 1);
     };
     if (split == 0) {

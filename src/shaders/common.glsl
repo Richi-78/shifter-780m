@@ -24,6 +24,7 @@ float bf16_at(uint64_t base, uint index) { return bf16(U16(base).v[index]); }
 
 // Quantized activation record ("A8"): FP32 scale, outlier list, INT8 codes.
 //   word 0: scale   word 1: outlier count   words 2..33: columns   34..65: values
+//   words 66..97: the outliers' ranks in the segment's union (INT8 prefill)
 //   bytes 512..512+K: codes
 const uint A8_CODES = 512u;
 const uint A8_MAX_OUT = 32u;

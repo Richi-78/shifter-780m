@@ -1,0 +1,49 @@
+#version 460
+// Prefill INT8 projections, outlier columns: the union of the outlier columns
+// of T A8 records (one segment), as a sorted list ucols = [U, c_0 .. c_U-1],
+// and each record's outliers' ranks in that list (record words 66 + q). The
+// projection's weight columns at the union are then gathered once
+// (outlier_gather) instead of per GEMM tile. One workgroup.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P { uint64_t a8, ucols; uint T, K; } p;
+shared uint bits[128];
+shared uint rank0[128];
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  if (tid < 128) bits[tid] = 0;
+  barrier();
+  for (uint t = tid; t < p.T; t += 256) {
+    U32 r = U32(p.a8 + uint64_t(t) * 4608);
+    uint no = r.v[1];
+    for (uint q = 0; q < no; ++q) {
+      uint c = r.v[2 + q], m = 1u << (c & 31);
+      // Outliers concentrate on a few columns: test before the atomic, or
+      // thousands of atomics on the same word serialize.
+      if ((bits[c >> 5] & m) == 0) atomicOr(bits[c >> 5], m);
+    }
+  }
+  barrier();
+  if (tid == 0) {
+    uint run = 0;
+    for (uint w = 0; w < p.K / 32; ++w) { rank0[w] = run; run += bitCount(bits[w]); }
+    U32(p.ucols).v[0] = run;
+  }
+  barrier();
+  if (tid < p.K / 32) {
+    uint b = bits[tid], rk = rank0[tid];
+    while (b != 0) {
+      uint i = findLSB(b);
+      b &= b - 1;
+      U32(p.ucols).v[1 + rk++] = tid * 32 + i;
+    }
+  }
+  for (uint t = tid; t < p.T; t += 256) {
+    U32 r = U32(p.a8 + uint64_t(t) * 4608);
+    uint no = r.v[1];
+    for (uint q = 0; q < no; ++q) {
+      uint c = r.v[2 + q];
+      r.v[66 + q] = rank0[c >> 5] + bitCount(bits[c >> 5] & ((1u << (c & 31)) - 1u));
+    }
+  }
+}
