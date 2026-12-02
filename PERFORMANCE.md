@@ -26,3 +26,11 @@ dominate; the INT8 WMMA GEMMs run at ~3 TOPS against a ~16 TOPS peak.
 Accuracy gates (all current): greedy "The capital of France is" continues
 " Paris, a city renowned for" as the float64 oracle does, KL 2e-4..2e-3 per
 position; batched prefill vs serial prefill KL 1.5e-4 on 1,000 tokens.
+
+## SHI4 checkpoints (2026-12-02)
+
+WikiText-2 perplexity (ctx 512, 80 chunks): official SQ4 6.4812, llama.cpp
+Q4_K_M 6.4725, SHI4 experts (A8) 6.4849, SHI4 experts with A4 6.5398, SHI4
+everything (A8) 6.6586, SHI4 everything with A4 6.8894. Decode after a
+1500-token prompt: SQ4 24.7 tok/s, SHI4 26.2, SHI4 experts 23.9. Details,
+native INT4 kernel numbers and the MoE projection in `INT4.md`.

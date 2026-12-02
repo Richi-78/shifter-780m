@@ -1,9 +1,8 @@
 #version 460
 // SHI4-G8 (planar) projection against A8 activation records, decode path.
 // Codes [N][K/2] (element k at bits 4*(k%2)), corrections [N][K/16] (group g
-// at bits 4*(g%2)). Operand P = clamp(16q + r, -128, 127); per group of eight
-//   sum P*x = 16*dot(q,x) + r*sum(x) - r*sum(x where q == -8)   (r < 0 only)
-// the last term undoing 16q + r < -128 (the only clamped case). Exact.
+// at bits 4*(g%2)). Operand P = clamp(16q + r, -128, 127), built exactly as
+// INT8 bytes with SWAR (16q + r < -128 only for q = -8, r < 0), then dotted.
 // LANES lanes per row (32, or 16 when K = 512); gl_WorkGroupID.y is the batch
 // slot: expert = sel ? sel[y] : y.
 #include "common.glsl"
@@ -22,6 +21,18 @@ uint spread(uint two) {
 }
 uint sext(uint u) { return u | ((u & 0x08080808u) * 30u); }
 uint is8(uint u) { return ((u >> 3) & ~(u | (u >> 1) | (u >> 2))) & 0x01010101u; }
+// Exact operand bytes clamp(16q + r) from unsigned nibbles u: 16q is the nibble
+// moved up a position, the byte add is carry-free, and q = -8 with r < 0
+// saturates to -128.
+uint shi4_bytes(uint u, uint rr, bool neg) {
+  uint v = (u << 4) & 0xF0F0F0F0u;
+  uint sum = ((v & 0x7F7F7F7Fu) + (rr & 0x7F7F7F7Fu)) ^ ((v ^ rr) & 0x80808080u);
+  if (neg) {
+    uint m = is8(u) * 0xFFu;
+    sum = (sum & ~m) | (0x80808080u & m);
+  }
+  return sum;
+}
 
 int weight_at(uint64_t row, uint c) {
   uint q = (uint(U8(p.w + row * (p.K / 2)).v[c / 2]) >> (4 * (c % 2))) & 15u;
@@ -50,15 +61,12 @@ void main() {
     uint rr = uint(R.v[b]);
     for (uint gi = 0; gi < 4; ++gi) {
       uint word = cw[gi];
-      uint u0 = spread(word), u1 = spread(word >> 16);
-      uvec2 x = X.v[b * 4 + gi];
-      int dot = dotPacked4x8EXT(int(sext(u0)), int(x.x)) + dotPacked4x8EXT(int(sext(u1)), int(x.y));
-      int xs = dotPacked4x8EXT(0x01010101, int(x.x)) + dotPacked4x8EXT(0x01010101, int(x.y));
       uint rn = (rr >> (4 * gi)) & 15u;
-      int ri = int(rn) - (rn >= 8u ? 16 : 0);
-      acc += 16 * dot + ri * xs;
-      if (ri < 0)
-        acc -= ri * (dotPacked4x8EXT(int(is8(u0)), int(x.x)) + dotPacked4x8EXT(int(is8(u1)), int(x.y)));
+      uint rrep = (rn | (rn >= 8u ? 0xF0u : 0u)) * 0x01010101u; // r sign-extended per byte
+      bool neg = rn >= 8u;
+      uvec2 x = X.v[b * 4 + gi];
+      acc += dotPacked4x8EXT(int(shi4_bytes(spread(word), rrep, neg)), int(x.x)) +
+             dotPacked4x8EXT(int(shi4_bytes(spread(word >> 16), rrep, neg)), int(x.y));
     }
   }
   for (uint o = LANES / 2; o >= 1; o >>= 1) acc += subgroupShuffleXor(acc, o);

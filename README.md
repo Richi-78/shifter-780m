@@ -55,7 +55,13 @@ per-projection debugging gates used to bring the engine up.
 Long GPU submissions trip the amdgpu ring timeout, so prefill submits one
 layer at a time (`--layers-per-submit`).
 
-See `PERFORMANCE.md` for numbers against llama.cpp on this machine.
+See `PERFORMANCE.md` for numbers against llama.cpp on this machine, and
+`INT4.md` for the SHI4 / native INT4 WMMA work (SHI4 checkpoints made from the
+BF16 model, quality and speed results, and the HSA stability problem).
+
+`--a4` prefills SHI4 projections with Shifter's A4 three-product activations
+(exact, evaluated with INT8 WMMA on Vulkan); `--a4-hsa` runs them on native
+INT4 WMMA through ROCr and is experimental (GPU resets on this machine).
 
 ## Tools
 
