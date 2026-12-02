@@ -38,15 +38,15 @@ into `models/`, then build and serve:
 ```sh
 make                                   # pure Vulkan: build/engine + build/spv/*.spv
 uv venv .venv && uv pip install --python .venv/bin/python numpy tokenizers jinja2
-.venv/bin/python serve.py --port 8000 --capacity 131072  # OpenAI-compatible API
+.venv/bin/python serve.py --port 8000  # OpenAI-compatible API (200K default capacity)
 
 curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"messages":[{"role":"user","content":"What is the capital of France?"}],
        "chat_template_kwargs":{"enable_thinking":false},"max_tokens":48,"temperature":0}'
 ```
 
-The model loads in ~2.7 s (~20.8 GiB resident at startup without MTP, ~21.9 GiB
-with MTP at 128K virtual context using Vulkan sparse paged KV, committing 22 MiB
+The model loads in ~2.7 s (~20.8 GiB resident at startup without MTP, ~22.1 GiB
+with MTP at the default 200K (`204800`) virtual context using Vulkan sparse paged KV, committing 22 MiB
 per 1,024 tokens on demand; pass `ENGINE_EAGER_KV=1` to pre-commit eagerly). `serve.py` enables lossless
 MTP speculative decoding by default (`--spec-k 3 --mtp-vocab 65536`; pass
 `--spec-k 0` to disable) and maintains the four-tier prefix cache (configurable

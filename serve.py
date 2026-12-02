@@ -2,7 +2,7 @@
 """OpenAI-compatible server for the shifter-780m engine.
 
   .venv/bin/python serve.py --model models/Qwen3.6-35B-A3B-SQ4.gguf [--port 8000]
-                            [--capacity 32768] [--host 127.0.0.1]
+                            [--capacity 204800] [--host 127.0.0.1]
 
 Endpoints: GET /v1/models, POST /v1/chat/completions (stream or not),
 POST /v1/completions (raw prompt). The tokenizer and chat template are the
@@ -805,7 +805,7 @@ def main():
     ap.add_argument("--name", default="qwen3.6-35b-a3b-sq4")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
-    ap.add_argument("--capacity", type=int, default=32768)
+    ap.add_argument("--capacity", type=int, default=204800)
     ap.add_argument("--cache-dir", default=DEFAULT_CACHE_DIR,
                     help="Directory for persisted system-prompt KV caches (empty to disable)")
     ap.add_argument("--no-preserve-thinking", action="store_true",
