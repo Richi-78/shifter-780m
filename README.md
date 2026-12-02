@@ -42,17 +42,24 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
        "chat_template_kwargs":{"enable_thinking":false},"max_tokens":48,"temperature":0}'
 ```
 
-The model loads in ~3 s (~21.0 GiB resident at 8K context, ~23.6 GiB at 128K
-context with 4K prefill chunks). `serve.py` keeps the engine's state between
-requests: a follow-up turn only prefills its new tokens (the snapshot is taken
-at the conversation boundary, before the generation prefix). Tool calls (Qwen
-XML format) come back as OpenAI `tool_calls` (with multi-turn JSON-string
-arguments normalized automatically); thinking text as `reasoning_content`. One
-request at a time.
+The model loads in ~3 s (~21.0 GiB resident at 8K context, ~24.7 GiB at 128K
+context with MTP enabled and 4K prefill chunks). `serve.py` enables lossless
+MTP speculative decoding by default (`--spec-k 3 --mtp-vocab 65536`; pass
+`--spec-k 0` to disable) and maintains a four-tier prefix cache (`live` >
+`active` state snapshots > GPU-pinned system+tools KV+GDN snapshots >
+disk-persisted caches in `~/.cache/shifter-780m/`, configurable via
+`--cache-dir`). Multi-turn thinking traces are preserved by default
+(`preserve_thinking=True`, disable with `--no-preserve-thinking`) so follow-up
+turns reuse the live KV cache, while one-shot utility prompts (such as
+OpenCode's session-naming requests) run ephemerally without clobbering the
+active session. Tool calls (Qwen XML format) come back as OpenAI `tool_calls`
+(with multi-turn JSON-string arguments normalized automatically); thinking text
+as `reasoning_content`. One request at a time.
 
-`build/engine --model M --ids 1,2,3 [--prefill] [--gen N] [--timing]` runs
-token IDs directly; `--trace`, `--layers`, `--probe` are the layer-wise and
-per-projection debugging gates used to bring the engine up.
+`build/engine --model M --ids 1,2,3 [--prefill] [--gen N] [--spec-k K]
+[--mtp-vocab V] [--timing]` runs token IDs directly; `--check-decode`,
+`--check-mtp`, `--check-verify`, `--trace`, `--layers`, `--probe` are the
+verification and debugging gates.
 
 Prefill defaults to `--chunk 4096` (clamped to `--capacity`) and
 `--layers-per-submit 4`, keeping each GPU submission short enough to avoid the
