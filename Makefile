@@ -5,7 +5,7 @@ SRC := src
 OBJS := $(BUILD)/vk.o $(BUILD)/checkpoint.o $(BUILD)/model.o $(BUILD)/prefill.o $(BUILD)/sampler.o $(BUILD)/serve.o $(BUILD)/main.o $(BUILD)/hsa_rt.o
 SHADERS := $(wildcard $(SRC)/shaders/*.comp) $(SRC)/shaders/common.glsl
 
-all: $(BUILD)/engine $(BUILD)/spv/.stamp $(BUILD)/bench_attn $(BUILD)/bench_fa $(BUILD)/bench_gemm_vk
+all: $(BUILD)/engine $(BUILD)/spv/.stamp $(BUILD)/bench_attn $(BUILD)/bench_fa $(BUILD)/bench_gemm_vk $(BUILD)/bench_moe_vk
 
 $(BUILD)/%.o: $(SRC)/%.cpp $(wildcard $(SRC)/*.hpp)
 	@mkdir -p $(BUILD)
@@ -21,6 +21,9 @@ $(BUILD)/bench_fa: bench/bench_fa.cpp $(BUILD)/vk.o
 	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
 
 $(BUILD)/bench_gemm_vk: bench/bench_gemm_vk.cpp $(BUILD)/vk.o
+	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
+
+$(BUILD)/bench_moe_vk: bench/bench_moe_vk.cpp $(BUILD)/vk.o
 	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
 
 $(BUILD)/spv/.stamp: $(SHADERS)
