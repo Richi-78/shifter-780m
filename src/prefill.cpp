@@ -22,7 +22,7 @@ struct NormPush { uint64_t x, w, y, gate; uint32_t n, offset; float eps; };
 struct Bf16Push { uint64_t w, x, y; uint32_t K, rows; };
 struct PrepPush { uint64_t x, qnorm, knorm, q, kcache, vcache, qh; uint32_t nh, nkv, pos0, capacity, rot, xStride; float eps, theta; };
 struct AttnPush { uint64_t q, kcache, vcache, part; uint32_t nh, nkv, n0, capacity, chunks; };
-struct MergePush { uint64_t part, gate, out; uint32_t chunks, n0, gateStride, nh; };
+struct MergePush { uint64_t part, gate, out; uint32_t chunks, n0, gateStride, nh, chunkSize; };
 struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K; };
 struct SwigluPush { uint64_t gu, act; uint32_t F; };
 struct CombinePush { uint64_t x, y, wts; uint32_t n, K; };
@@ -222,7 +222,7 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
         gpu_.dispatch(pipe_["attn"], at, c.heads, chunks, nt);
         gpu_.barrier();
         MergePush mg{R("part"), R("big") + (uint64_t(t0) * QW + c.heads * 256 + c.kvHeads * 256) * 4,
-                     R("attn_o") + uint64_t(t0) * c.heads * 256 * 4, maxChunks, n0, QW, c.heads};
+                     R("attn_o") + uint64_t(t0) * c.heads * 256 * 4, maxChunks, n0, QW, c.heads, 256};
         gpu_.dispatch(pipe_["attn_merge"], mg, c.heads, nt);
         gpu_.barrier();
       }

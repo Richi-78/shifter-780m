@@ -21,7 +21,7 @@ struct ConvPush { uint64_t x, w, ring, y; uint32_t C, qkHeads, dk; float eps; };
 struct RecPush { uint64_t qkv, ab, alog, dtb, state, out; uint32_t qkHeads, vHeads; };
 struct PrepPush { uint64_t x, qnorm, knorm, q, kcache, vcache, qh; uint32_t nh, nkv, pos0, capacity, rot, xStride; float eps, theta; };
 struct AttnPush { uint64_t q, kcache, vcache, part; uint32_t nh, nkv, n, capacity, chunks; };
-struct MergePush { uint64_t part, gate, out; uint32_t chunks, n0, gateStride, nh; };
+struct MergePush { uint64_t part, gate, out; uint32_t chunks, n0, gateStride, nh, chunkSize; };
 struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K; };
 struct SwigluPush { uint64_t gu, act; uint32_t F; };
 struct CombinePush { uint64_t x, y, wts; uint32_t n, K; };
@@ -33,7 +33,7 @@ struct RecBPush { uint64_t qkv, ab, alog, dtb, state, out; uint32_t qkHeads, vHe
 
 constexpr uint32_t A8Stride = 4608; // 512-byte header + up to 4096 codes
 constexpr uint32_t A8Slots = 16;
-constexpr uint32_t AttnChunk = 256;
+constexpr uint32_t AttnChunk = 128; // positions per attn_dec workgroup (its CHUNK)
 
 std::string L(uint32_t i) { return "text/layers/" + std::to_string(i) + "/"; }
 std::string T(uint32_t i) { return "text.layers." + std::to_string(i) + "."; }
@@ -429,14 +429,16 @@ void Model::record_layer(uint32_t i) {
                 c.heads, c.kvHeads, pos_, opt_.capacity, c.rotaryDim, 0, c.eps, c.ropeTheta};
     gpu_.dispatch(pipe_["attn_prep"], pp, c.heads + 2 * c.kvHeads);
     gpu_.barrier();
+    stamp("attn.prep");
     uint32_t n = pos_ + 1, chunks = (n + AttnChunk - 1) / AttnChunk;
     AttnPush at{R("q"), kc, vc, R("part"), c.heads, c.kvHeads, n, opt_.capacity, chunks};
     if (c.heads / c.kvHeads != 8)
       throw sq::Error("attn_dec assumes 8 query heads per KV head");
     gpu_.dispatch(pipe_["attn_dec"], at, c.kvHeads, chunks);
     gpu_.barrier();
+    stamp("attn.dec");
     MergePush mg{R("part"), R("big") + uint64_t(c.heads * 256 + c.kvHeads * 256) * 4, R("attn_o"),
-                 chunks, n, 0, c.heads};
+                 chunks, n, 0, c.heads, AttnChunk};
     gpu_.dispatch(pipe_["attn_merge"], mg, c.heads);
     gpu_.barrier();
     stamp("attn.core");

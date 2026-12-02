@@ -25,6 +25,7 @@ static std::vector<uint32_t> parse_ids(const std::string &s) {
 }
 
 int main(int argc, char **argv) try {
+  bool checkDecode = false;
   std::string model, spv, logitsFile, hiddenFile, traceFile, probeW, probeIn, probeOut;
   uint32_t probeE = 0;
   bool serve = false, prefillMode = false;
@@ -63,6 +64,7 @@ int main(int argc, char **argv) try {
     else if (a == "--chunk") o.chunk = uint32_t(std::stoul(next()));
     else if (a == "--layers-per-submit") o.layersPerSubmit = uint32_t(std::stoul(next()));
     else if (a == "--prefill") prefillMode = true;
+    else if (a == "--check-decode") checkDecode = true;
     else throw std::runtime_error("unknown argument " + a);
   }
   if (!layersIn.empty()) {
@@ -179,6 +181,33 @@ int main(int argc, char **argv) try {
       for (auto &[k, v] : m.last_timing()) std::fprintf(stderr, "   %-12s %8.3f ms\n", k.c_str(), v);
     }
   };
+  if (checkDecode) {
+    // Decode-vs-prefill consistency at the end of a long prompt: the last
+    // token through the decode path (attn_dec) and through the batched path
+    // (flash attention), from the same prefix state.
+    // (Two tokens: a one-token prefill would itself take the decode path.)
+    std::vector<uint32_t> head(ids.begin(), ids.end() - 2);
+    m.prefill(head);
+    m.snapshot(0);
+    m.step(ids[ids.size() - 2]);
+    std::vector<float> a = m.step(ids.back());
+    m.restore(0);
+    m.prefill({ids[ids.size() - 2], ids.back()});
+    std::vector<float> b = m.current_logits();
+    auto lsm = [](const std::vector<float> &x) {
+      double mx = *std::max_element(x.begin(), x.end()), s = 0;
+      for (float v : x) s += std::exp(v - mx);
+      std::vector<double> r(x.size());
+      for (size_t i = 0; i < x.size(); ++i) r[i] = x[i] - mx - std::log(s);
+      return r;
+    };
+    auto la = lsm(a), lb = lsm(b);
+    double kl = 0;
+    for (size_t i = 0; i < la.size(); ++i) kl += std::exp(lb[i]) * (lb[i] - la[i]);
+    size_t ta = std::max_element(a.begin(), a.end()) - a.begin(), tb = std::max_element(b.begin(), b.end()) - b.begin();
+    std::printf("check-decode n=%zu KL(prefill||decode)=%.3e argmax %zu %zu\n", ids.size(), kl, ta, tb);
+    return 0;
+  }
   if (prefillMode) {
     // Batched prompt, then greedy continuation from its last logits.
     auto s = std::chrono::steady_clock::now();
