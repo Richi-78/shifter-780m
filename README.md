@@ -42,18 +42,21 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
        "chat_template_kwargs":{"enable_thinking":false},"max_tokens":48,"temperature":0}'
 ```
 
-The model loads in about 5 s (19.4 GiB resident). `serve.py` keeps the
-engine's state between requests: a follow-up turn only prefills its new tokens
-(the snapshot is taken at the conversation boundary, before the generation
-prefix). Tool calls (Qwen XML format) come back as OpenAI `tool_calls`;
-thinking text as `reasoning_content`. One request at a time.
+The model loads in ~3 s (~21.0 GiB resident at 8K context, ~23.6 GiB at 128K
+context with 4K prefill chunks). `serve.py` keeps the engine's state between
+requests: a follow-up turn only prefills its new tokens (the snapshot is taken
+at the conversation boundary, before the generation prefix). Tool calls (Qwen
+XML format) come back as OpenAI `tool_calls` (with multi-turn JSON-string
+arguments normalized automatically); thinking text as `reasoning_content`. One
+request at a time.
 
 `build/engine --model M --ids 1,2,3 [--prefill] [--gen N] [--timing]` runs
 token IDs directly; `--trace`, `--layers`, `--probe` are the layer-wise and
 per-projection debugging gates used to bring the engine up.
 
-Long GPU submissions trip the amdgpu ring timeout, so prefill submits one
-layer at a time (`--layers-per-submit`).
+Prefill defaults to `--chunk 4096` (clamped to `--capacity`) and
+`--layers-per-submit 4`, keeping each GPU submission short enough to avoid the
+amdgpu ring timeout while minimizing submit stalls.
 
 See `PERFORMANCE.md` for numbers against llama.cpp on this machine, and
 `INT4.md` for the SHI4 / native INT4 WMMA work (SHI4 checkpoints made from the

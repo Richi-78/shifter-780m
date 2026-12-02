@@ -119,6 +119,38 @@ def parse_tool_calls(text):
     return content, calls
 
 
+def normalize_messages(messages):
+    """Parse JSON-string tool_call arguments into dicts for the Qwen Jinja template."""
+    out = []
+    for msg in messages:
+        if msg.get("tool_calls"):
+            m = dict(msg)
+            tcs = []
+            for tc in msg["tool_calls"]:
+                tc = dict(tc)
+                fn = tc.get("function")
+                if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+                    fn = dict(fn)
+                    try:
+                        parsed = json.loads(fn["arguments"]) if fn["arguments"].strip() else {}
+                        fn["arguments"] = parsed if isinstance(parsed, dict) else {"value": parsed}
+                    except ValueError:
+                        fn["arguments"] = {"raw": fn["arguments"]}
+                    tc["function"] = fn
+                elif isinstance(tc.get("arguments"), str):
+                    try:
+                        parsed = json.loads(tc["arguments"]) if tc["arguments"].strip() else {}
+                        tc["arguments"] = parsed if isinstance(parsed, dict) else {"value": parsed}
+                    except ValueError:
+                        tc["arguments"] = {"raw": tc["arguments"]}
+                tcs.append(tc)
+            m["tool_calls"] = tcs
+            out.append(m)
+        else:
+            out.append(msg)
+    return out
+
+
 class Model:
     def __init__(self, args):
         g = sqref.Gguf(args.model)
@@ -138,7 +170,7 @@ class Model:
 
     def render(self, body):
         kwargs = dict(body.get("chat_template_kwargs") or {})
-        return self.template.render(messages=body["messages"], tools=body.get("tools"),
+        return self.template.render(messages=normalize_messages(body["messages"]), tools=body.get("tools"),
                                     add_generation_prompt=True, **kwargs)
 
     def sampling(self, body):
@@ -155,7 +187,7 @@ class Model:
         """Token count of the conversation without the generation prefix."""
         try:
             kwargs = dict(body.get("chat_template_kwargs") or {})
-            base = self.template.render(messages=body["messages"], tools=body.get("tools"),
+            base = self.template.render(messages=normalize_messages(body["messages"]), tools=body.get("tools"),
                                         add_generation_prompt=False, **kwargs)
         except Exception:
             return None
