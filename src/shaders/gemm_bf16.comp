@@ -1,31 +1,93 @@
 #version 460
 // Token-batched BF16 projection (router, GDN a/b): y[t][r] = sum_k W[r,k] x[t][k].
-// Workgroup = 16 rows (4 per subgroup), held in registers as BF16 pairs
-// (K = 2048: 32 words per lane per row); tokens [t0, t0 + 64) stream past them.
+// FP16 cooperative-matrix GEMM (64 rows x 64 tokens, KS = 32, 4 subgroups = 128
+// threads, each subgroup owns 16 rows x 64 tokens = 4 FP32 accumulators).
+// BF16 weights and FP32 activations are converted to FP16 on load and staged in
+// 72-byte conflict-free LDS rows (9 uvec2 = 36 halfs).
 #include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 128) in;
+
 layout(push_constant, scalar) uniform P { uint64_t w, x, y; uint K, rows, T; } p;
+
+const uint TN = 64, TM = 64, KS = 32, KP2 = 9; // 9 uvec2 = 36 halfs = 72 bytes (conflict-free ds_load_b64)
+shared uvec2 Wp[TN * KP2];
+shared uvec2 Ap[TM * KP2];
+shared float Cst[4][256];
+
+uvec2 bf16_to_f16_pair(uvec2 bw) {
+  vec2 a = vec2(uintBitsToFloat(bw.x << 16), uintBitsToFloat(bw.x & 0xFFFF0000u));
+  vec2 b = vec2(uintBitsToFloat(bw.y << 16), uintBitsToFloat(bw.y & 0xFFFF0000u));
+  return uvec2(packHalf2x16(a), packHalf2x16(b));
+}
+
 void main() {
-  uint lane = gl_SubgroupInvocationID;
-  uint r0 = gl_WorkGroupID.x * 16 + gl_SubgroupID * 4;
-  uint t0 = gl_WorkGroupID.y * 64, t1 = min(p.T, t0 + 64);
-  uint w[4][32]; // BF16 pairs
-  for (uint r = 0; r < 4; ++r) {
-    uint row = min(r0 + r, p.rows - 1);
-    U32 W = U32(p.w + uint64_t(row) * p.K * 2);
-    for (uint i = 0; i < 32; ++i) w[r][i] = W.v[i * 32 + lane];
+  uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  uint n0 = gl_WorkGroupID.x * TN;
+  uint t0 = gl_WorkGroupID.y * TM;
+  if (n0 >= p.rows || t0 >= p.T) return;
+  uint nt = min(TM, p.T - t0);
+
+  uint r = tid >> 1, h = tid & 1u; // row 0..63, half 0..1 (16 cols)
+  uint wRow = min(n0 + r, p.rows - 1);
+  bool wOk = n0 + r < p.rows;
+  uint aTok = t0 + min(r, nt - 1);
+  bool aOk = r < nt;
+
+  V4 W4 = V4(p.w + uint64_t(wRow) * p.K * 2);
+  F4 X4 = F4(p.x + uint64_t(aTok) * p.K * 4);
+
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[4];
+  [[unroll]] for (uint i = 0; i < 4; ++i)
+    acc[i] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+  // Prefetch k0 = 0 (16 BF16 weights = 2 uvec4, 16 FP32 activations = 4 vec4).
+  uvec4 nw0 = W4.v[h * 2 + 0], nw1 = W4.v[h * 2 + 1];
+  vec4 nx0 = X4.v[h * 4 + 0], nx1 = X4.v[h * 4 + 1], nx2 = X4.v[h * 4 + 2], nx3 = X4.v[h * 4 + 3];
+
+  for (uint k0 = 0; k0 < p.K; k0 += KS) {
+    barrier();
+    Wp[r * KP2 + h * 4 + 0] = wOk ? bf16_to_f16_pair(nw0.xy) : uvec2(0);
+    Wp[r * KP2 + h * 4 + 1] = wOk ? bf16_to_f16_pair(nw0.zw) : uvec2(0);
+    Wp[r * KP2 + h * 4 + 2] = wOk ? bf16_to_f16_pair(nw1.xy) : uvec2(0);
+    Wp[r * KP2 + h * 4 + 3] = wOk ? bf16_to_f16_pair(nw1.zw) : uvec2(0);
+    Ap[r * KP2 + h * 4 + 0] = aOk ? uvec2(packHalf2x16(nx0.xy), packHalf2x16(nx0.zw)) : uvec2(0);
+    Ap[r * KP2 + h * 4 + 1] = aOk ? uvec2(packHalf2x16(nx1.xy), packHalf2x16(nx1.zw)) : uvec2(0);
+    Ap[r * KP2 + h * 4 + 2] = aOk ? uvec2(packHalf2x16(nx2.xy), packHalf2x16(nx2.zw)) : uvec2(0);
+    Ap[r * KP2 + h * 4 + 3] = aOk ? uvec2(packHalf2x16(nx3.xy), packHalf2x16(nx3.zw)) : uvec2(0);
+    barrier();
+
+    if (k0 + KS < p.K) {
+      uint kw = (k0 + KS) / 8 + h * 2;  // uvec4 index (8 BF16s per uvec4)
+      uint kx = (k0 + KS) / 4 + h * 4;  // vec4 index (4 FP32s per vec4)
+      nw0 = W4.v[kw + 0]; nw1 = W4.v[kw + 1];
+      nx0 = X4.v[kx + 0]; nx1 = X4.v[kx + 1]; nx2 = X4.v[kx + 2]; nx3 = X4.v[kx + 3];
+    }
+
+    [[unroll]] for (uint kk = 0; kk < 2; ++kk) {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+      coopMatLoad(b, Wp, (sg * 16) * KP2 + kk * 4, KP2, gl_CooperativeMatrixLayoutColumnMajor);
+      [[unroll]] for (uint i = 0; i < 4; ++i) {
+        if (i * 16 >= nt) break;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+        coopMatLoad(a, Ap, (i * 16) * KP2 + kk * 4, KP2, gl_CooperativeMatrixLayoutRowMajor);
+        acc[i] = coopMatMulAdd(a, b, acc[i]);
+      }
+    }
   }
-  for (uint t = t0; t < t1; ++t) {
-    F32 X = F32(p.x + uint64_t(t) * p.K * 4);
-    float s[4] = float[4](0, 0, 0, 0);
-    for (uint i = 0; i < 32; ++i) {
-      vec2 x = vec2(X.v[2 * (i * 32 + lane)], X.v[2 * (i * 32 + lane) + 1]);
-      for (uint r = 0; r < 4; ++r)
-        s[r] += uintBitsToFloat(w[r][i] << 16) * x.x + uintBitsToFloat(w[r][i] & 0xFFFF0000u) * x.y;
+
+  for (uint i = 0; i < 4; ++i) {
+    if (i * 16 >= nt) break;
+    coopMatStore(acc[i], Cst[sg], 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    for (uint e = lane; e < 256; e += 32) {
+      uint t = i * 16 + e / 16, n = sg * 16 + e % 16;
+      if (t < nt && n0 + n < p.rows)
+        F32(p.y + (uint64_t(t0 + t) * p.rows + n0 + n) * 4).v[0] = Cst[sg][e];
     }
-    for (uint r = 0; r < 4; ++r) {
-      float v = subgroupAdd(s[r]);
-      if (lane == r && r0 + r < p.rows) F32(p.y + (uint64_t(t) * p.rows + r0 + r) * 4).v[0] = v;
-    }
+    subgroupBarrier();
   }
 }

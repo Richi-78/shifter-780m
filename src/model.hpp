@@ -63,6 +63,8 @@ private:
   void upload_weights();
   void record_layer(uint32_t layer);
   void record_linear(const std::string &weight, uint64_t in, uint64_t out, uint32_t slotBase);
+  void record_linear_quant(const sq::Weight &w, uint64_t in, uint32_t slotBase);
+  void record_linear_gemv(const sq::Weight &w, uint64_t out, uint32_t slotBase);
   void record_quant(uint64_t x, uint64_t signs, uint64_t scaleIn, uint64_t sel, uint32_t K,
                     uint32_t xStride, uint32_t rowBase, uint32_t slot, uint32_t count,
                     uint64_t scaleMap = 0);
@@ -101,6 +103,7 @@ private:
                     uint32_t ldy, uint32_t split = 0, uint64_t y2 = 0, uint32_t ldy2 = 0);
   void U32Set(uint32_t expert);
   const vk::Pipeline &sq_pipe(const sq::Weight &w);
+  const vk::Pipeline &quant_pipe(uint32_t K);
   void record_expert_gemv(const sq::Weight &w, uint64_t a8, uint64_t out, uint32_t outStride,
                           uint32_t E);
 

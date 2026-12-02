@@ -78,6 +78,7 @@ public:
   void begin();
   void dispatch(const Pipeline &p, const void *push, uint32_t gx, uint32_t gy = 1,
                 uint32_t gz = 1);
+  void dispatch_indirect(const Pipeline &p, const void *push, const Buffer &buf, std::size_t off);
   void barrier(); // compute -> compute/transfer memory barrier
   void host_barrier(); // make shader/transfer writes visible to host reads
   void copy(const Buffer &src, std::size_t so, const Buffer &dst, std::size_t dof, std::size_t n);
@@ -91,6 +92,12 @@ public:
     if (sizeof(T) != p.push)
       throw Error("push constant size mismatch for " + p.name);
     dispatch(p, static_cast<const void *>(&push), gx, gy, gz);
+  }
+  template <class T> void dispatch_indirect(const Pipeline &p, const T &push, const Buffer &buf,
+                                            std::size_t off) {
+    if (sizeof(T) != p.push)
+      throw Error("push constant size mismatch for " + p.name);
+    dispatch_indirect(p, static_cast<const void *>(&push), buf, off);
   }
 
 private:

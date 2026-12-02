@@ -39,14 +39,18 @@ int main(int argc, char **argv) {
     vk::Buffer wb = gpu.alloc(w.size(), "w"), sb = gpu.alloc(so.size() * 2, "so"), yb = gpu.alloc(size_t(T) * s.N * 4, "y");
     gpu.upload(wb, 0, w.data(), w.size());
     gpu.upload(sb, 0, so.data(), so.size() * 2);
+    const uint32_t tm = std::getenv("TM") ? uint32_t(std::atoi(std::getenv("TM"))) : 64;
+    const uint32_t sw = std::getenv("SW") ? uint32_t(std::atoi(std::getenv("SW"))) : 4;
     const uint32_t rps = std::getenv("RPS") ? uint32_t(std::atoi(std::getenv("RPS"))) : (s.N <= 4096 ? 16 : 32);
-    auto pipe = gpu.pipeline(spv, sizeof(GemmPush), {8u, rps});
+    auto pipe = tm == 128 ? gpu.pipeline(spv, sizeof(GemmPush), {sw})
+                          : gpu.pipeline(spv, sizeof(GemmPush), {8u, rps});
+    const uint32_t tn = tm == 128 ? 128 : 4 * rps;
     GemmPush g{wb.address, a8.address, sb.address, yb.address, 0, 0, 0, s.K, s.N, 0, 0, T, s.N, 0};
     const int reps = 10;
     gpu.begin();
-    for (int r = 0; r < 3; ++r) { gpu.dispatch(pipe, g, s.N / (4 * rps), T / 64, 1); gpu.barrier(); }
+    for (int r = 0; r < 3; ++r) { gpu.dispatch(pipe, g, s.N / tn, T / tm, 1); gpu.barrier(); }
     gpu.write_ts(0);
-    for (int r = 0; r < reps; ++r) { gpu.dispatch(pipe, g, s.N / (4 * rps), T / 64, 1); gpu.barrier(); }
+    for (int r = 0; r < reps; ++r) { gpu.dispatch(pipe, g, s.N / tn, T / tm, 1); gpu.barrier(); }
     gpu.write_ts(1);
     gpu.submit_wait();
     double ms = gpu.read_ts(2)[1] / 1e6 / reps;

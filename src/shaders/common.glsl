@@ -18,6 +18,10 @@ layout(buffer_reference, scalar, buffer_reference_align = 1) buffer U8 { uint8_t
 layout(buffer_reference, scalar, buffer_reference_align = 1) buffer I8 { int8_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { uvec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer V2 { uvec2 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer V4U { uvec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer V2U { uvec2 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F4 { vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F16V2 { f16vec2 v[]; };
 
 float bf16(uint16_t x) { return uintBitsToFloat(uint(x) << 16); }
 float bf16_at(uint64_t base, uint index) { return bf16(U16(base).v[index]); }

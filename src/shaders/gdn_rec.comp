@@ -6,13 +6,15 @@
 //   S *= exp(g);  delta = (v - k.S) * beta;  S += k (x) delta;  o = q.S
 // g = -exp(A_log) * softplus(a + dt_bias), beta = sigmoid(b).
 #include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 128) in;
 layout(push_constant, scalar) uniform P {
   uint64_t qkv, ab, alog, dtb, state, out_;
   uint qkHeads, vHeads;
 } p;
 shared float kq[256];
-shared float red[4][32];
+shared float red1[4][32];
+shared float red2[4][32];
 void main() {
   uint h = gl_WorkGroupID.x, slice = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
   uint jl = tid & 31, part = tid >> 5, j = slice * 32 + jl, i0 = part * 32;
@@ -26,24 +28,41 @@ void main() {
   float beta = sigmoid(b);
   F32 S = F32(p.state + uint64_t(h) * 128 * 128 * 4);
   float s[32];
-  float kv = 0;
-  for (uint i = 0; i < 32; ++i) {
-    s[i] = S.v[(i0 + i) * 128 + j] * g;
-    kv += kq[128 + i0 + i] * s[i];
+  float kv0 = 0.0, kv1 = 0.0, kv2 = 0.0, kv3 = 0.0;
+  [[unroll]] for (uint m = 0; m < 8; ++m) {
+    uint b0 = m * 4;
+    s[b0 + 0] = S.v[(i0 + b0 + 0) * 128 + j] * g;
+    s[b0 + 1] = S.v[(i0 + b0 + 1) * 128 + j] * g;
+    s[b0 + 2] = S.v[(i0 + b0 + 2) * 128 + j] * g;
+    s[b0 + 3] = S.v[(i0 + b0 + 3) * 128 + j] * g;
+    kv0 = fma(kq[128 + i0 + b0 + 0], s[b0 + 0], kv0);
+    kv1 = fma(kq[128 + i0 + b0 + 1], s[b0 + 1], kv1);
+    kv2 = fma(kq[128 + i0 + b0 + 2], s[b0 + 2], kv2);
+    kv3 = fma(kq[128 + i0 + b0 + 3], s[b0 + 3], kv3);
   }
-  red[part][jl] = kv;
+  red1[part][jl] = (kv0 + kv1) + (kv2 + kv3);
   barrier();
-  kv = red[0][jl] + red[1][jl] + red[2][jl] + red[3][jl];
+  float kv = (red1[0][jl] + red1[1][jl]) + (red1[2][jl] + red1[3][jl]);
   float v = qkv.v[2 * p.qkHeads * 128 + h * 128 + j];
   float delta = (v - kv) * beta;
-  float o = 0;
-  for (uint i = 0; i < 32; ++i) {
-    s[i] += kq[128 + i0 + i] * delta;
-    o += kq[i0 + i] * s[i];
-    S.v[(i0 + i) * 128 + j] = s[i];
+  float o0 = 0.0, o1 = 0.0, o2 = 0.0, o3 = 0.0;
+  [[unroll]] for (uint m = 0; m < 8; ++m) {
+    uint b0 = m * 4;
+    s[b0 + 0] = fma(kq[128 + i0 + b0 + 0], delta, s[b0 + 0]);
+    s[b0 + 1] = fma(kq[128 + i0 + b0 + 1], delta, s[b0 + 1]);
+    s[b0 + 2] = fma(kq[128 + i0 + b0 + 2], delta, s[b0 + 2]);
+    s[b0 + 3] = fma(kq[128 + i0 + b0 + 3], delta, s[b0 + 3]);
+    o0 = fma(kq[i0 + b0 + 0], s[b0 + 0], o0);
+    o1 = fma(kq[i0 + b0 + 1], s[b0 + 1], o1);
+    o2 = fma(kq[i0 + b0 + 2], s[b0 + 2], o2);
+    o3 = fma(kq[i0 + b0 + 3], s[b0 + 3], o3);
+    S.v[(i0 + b0 + 0) * 128 + j] = s[b0 + 0];
+    S.v[(i0 + b0 + 1) * 128 + j] = s[b0 + 1];
+    S.v[(i0 + b0 + 2) * 128 + j] = s[b0 + 2];
+    S.v[(i0 + b0 + 3) * 128 + j] = s[b0 + 3];
   }
+  red2[part][jl] = (o0 + o1) + (o2 + o3);
   barrier();
-  red[part][jl] = o;
-  barrier();
-  if (part == 0) F32(p.out_).v[h * 128 + j] = red[0][jl] + red[1][jl] + red[2][jl] + red[3][jl];
+  if (part == 0)
+    F32(p.out_).v[h * 128 + j] = (red2[0][jl] + red2[1][jl]) + (red2[2][jl] + red2[3][jl]);
 }

@@ -2,24 +2,15 @@
 // Prefill attention with FP16 cooperative matrices, single pass (online
 // softmax). Workgroup = (16-token query tile, KV head), 16 subgroups: two per
 // query head sharing that KV head, each owning half of the head dimension.
-// Each 16-key block of K and V is staged once in shared memory and used by
-// all 16 subgroups. Per block, subgroup (head, half):
-//   S_half = Q[:, half] K[:, half]^T            (8 MMAs, its 128 dims)
-//   S = (S_half + partner's S_half) / 16;  m' = max(m, rowmax S)
-//   P = exp(S - m') (FP16);  l = l exp(m - m') + rowsum P
-//   O[:, half] = O[:, half] exp(m - m') + P V[:, half]   (8 MMAs)
-// Splitting the head dimension keeps 8 Q tiles and 8 accumulators per
-// subgroup (all 16 of each would not fit the register file). Both halves run
-// the same softmax on the same S, so they agree on m and l without exchanging
-// them. Accumulator rows are rescaled element by element: the row of each
-// element a lane holds is found once by loading a matrix of row indices, so no
-// particular cooperative-matrix layout is assumed.
-// Measured alternatives (bench_fa, 8K prompt, one layer): 4 heads per
-// workgroup (8 waves, 240 VGPRs, no spills) 137 ms; 32-key blocks (58 KB LDS,
-// one workgroup per CU) 182 ms; this layout 124 ms (16 waves get 128 VGPRs, a
-// few spill); the two-pass predecessor 587 ms.
-// Output: out[t][h*256+d] = O / l * sigmoid(gate).
-// q: FP16 [T][nh*256] (written by attn_prep); caches FP16 [kvh][pos][256].
+// Optimizations over baseline:
+// - rowOf (8 row indices in 0..15) packed into a single uint32 (-7 VGPRs).
+// - exp2() with log2(e) folded into scale (direct hardware V_EXP_F32).
+// - Raw 16-bit V transpose (no unpackHalf2x16 -> float16_t round-trip) and
+//   conflict-free 40-byte (20-half) strides for Vt and Ps (eliminating 4-way
+//   LDS bank conflicts on ds_load_b64).
+// - Packed packHalf2x16 uint32 stores into Ps (2x fewer LDS writes).
+// - Q tiles reloaded on the fly from L1/L2 (8 KB/head) so o[8] stays 100%
+//   VGPR-resident with zero register spills (0 B scratch vs 6,912 B baseline).
 #include "common.glsl"
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
@@ -31,11 +22,13 @@ layout(push_constant, scalar) uniform P {
   uint nh, nkv, pos0, capacity, T, gateStride;
 } p;
 
-const uint RS = 33;                // staged K row stride in uvec4 (256 halfs + 8 pad)
+const uint RS = 33;                // staged K row stride in uvec4 (256 halfs + 8 pad: ds_load_b128)
+const uint VS = 20;                // Vt row stride in halfs (40 B = 10 dwords: conflict-free ds_load_b64)
+const uint PS = 10;                // Ps row stride in uints (20 halfs = 40 B: conflict-free ds_load_b64)
 shared uvec4 Ks[16 * RS];
-shared float16_t Vt[256 * 16];     // V block transposed: [dim][key]
+shared float16_t Vt[256 * VS];     // V block transposed: [dim][key]
 shared float Ss[16][256];
-shared float16_t Ps[16][256];
+shared uint Ps[16][16 * PS];       // packed FP16 pairs
 shared float al[16][16];
 
 void main() {
@@ -48,33 +41,29 @@ void main() {
   uint nkb = lastPos / 16 + 1;
   uint qStride = p.nh * 256;
   uint qBase = (tok0 * qStride) + h * 256 + hf * 128;
-  F16 Q = F16(p.qh);
+  V4 Q4 = V4(p.qh);
+  uint qStride4 = qStride >> 3;    // stride in uvec4 (8 halfs per uvec4)
+  uint qBase4 = qBase >> 3;
   V4 K = V4(p.kcache + uint64_t(kvh) * p.capacity * 512);
   V4 V = V4(p.vcache + uint64_t(kvh) * p.capacity * 512);
 
   uint r = lane >> 1, c0 = (lane & 1) * 8;
   uint qpos = p.pos0 + tok0 + min(r, rows - 1);
-  const float scale = 1.0 / 16.0; // 1/sqrt(256)
+  const float scale = (1.0 / 16.0) * 1.4426950408889634; // (1/sqrt(256)) * log2(e)
 
-  // Row index of each accumulator element this lane holds.
+  // Pack the 8 row indices (0..15) of this lane's accumulator elements into 1 uint32.
   for (uint c = c0; c < c0 + 8; ++c) Ss[sg][r * 16 + c] = float(r);
   subgroupMemoryBarrierShared();
   subgroupBarrier();
   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> rowOf;
   coopMatLoad(rowOf, Ss[sg], 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+  uint rowPack = 0u;
+  [[unroll]] for (uint i = 0; i < 8; ++i) rowPack |= (uint(rowOf[i]) & 15u) << (i * 4u);
 
-  coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> qa[8];
-  [[unroll]] for (uint k = 0; k < 8; ++k)
-    coopMatLoad(qa[k], Q.v, qBase + k * 16, qStride, gl_CooperativeMatrixLayoutRowMajor);
   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o[8];
   [[unroll]] for (uint k = 0; k < 8; ++k) o[k] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
   float m = -1e30, l = 0;
 
-  // Staging: the next block is fetched into registers while this one is
-  // computed. K: thread moves row tid/32, column tid%32. V is stored
-  // transposed so the P V operand is read as contiguous columns (a row-major
-  // V tile would be gathered one half at a time): thread moves key tid%16,
-  // column tid/16.
   uint srow = tid >> 5, scol = tid & 31u, vkey = tid & 15u, vcol = tid >> 4;
   uvec4 nk = K.v[srow * 32 + scol], nv = V.v[vkey * 32 + vcol];
   barrier(); // rowOf loaded before Ss is reused
@@ -82,9 +71,9 @@ void main() {
     barrier(); // previous block's K/V and partial scores no longer in use
     Ks[srow * RS + scol] = nk;
     [[unroll]] for (uint e = 0; e < 4; ++e) {
-      vec2 a = unpackHalf2x16(nv[e]);
-      Vt[(vcol * 8 + 2 * e) * 16 + vkey] = float16_t(a.x);
-      Vt[(vcol * 8 + 2 * e + 1) * 16 + vkey] = float16_t(a.y);
+      uint w = nv[e];
+      Vt[(vcol * 8 + 2 * e) * VS + vkey]     = uint16BitsToFloat16(uint16_t(w & 0xFFFFu));
+      Vt[(vcol * 8 + 2 * e + 1) * VS + vkey] = uint16BitsToFloat16(uint16_t(w >> 16));
     }
     barrier();
     if (kb + 1 < nkb) {
@@ -96,9 +85,11 @@ void main() {
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s =
         coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
     [[unroll]] for (uint k = 0; k < 8; ++k) {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> qa;
+      coopMatLoad(qa, Q4.v, qBase4 + k * 2, qStride4, gl_CooperativeMatrixLayoutRowMajor);
       coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
       coopMatLoad(b, Ks, (hf * 8 + k) * 2, RS, gl_CooperativeMatrixLayoutColumnMajor);
-      s = coopMatMulAdd(qa[k], b, s);
+      s = coopMatMulAdd(qa, b, s);
     }
     coopMatStore(s, Ss[sg], 0, 16, gl_CooperativeMatrixLayoutRowMajor);
     barrier(); // partner's partial scores visible
@@ -110,11 +101,13 @@ void main() {
       bm = max(bm, v[c]);
     }
     bm = max(bm, subgroupShuffleXor(bm, 1));
-    float mn = max(m, bm), alpha = exp(m - mn), rs = 0;
-    [[unroll]] for (uint c = 0; c < 8; ++c) {
-      float e = v[c] <= -1e29 ? 0.0 : exp(v[c] - mn);
-      Ps[sg][r * 16 + c0 + c] = float16_t(e);
-      rs += e;
+    float mn = max(m, bm), alpha = exp2(m - mn), rs = 0;
+    uint pBase = r * PS + (c0 >> 1);
+    [[unroll]] for (uint c = 0; c < 8; c += 2) {
+      float e0 = v[c]     <= -1e29 ? 0.0 : exp2(v[c] - mn);
+      float e1 = v[c + 1] <= -1e29 ? 0.0 : exp2(v[c + 1] - mn);
+      Ps[sg][pBase + (c >> 1)] = packHalf2x16(vec2(e0, e1));
+      rs += e0 + e1;
     }
     rs += subgroupShuffleXor(rs, 1);
     l = l * alpha + rs;
@@ -124,13 +117,13 @@ void main() {
     subgroupBarrier();
 
     float a[8];
-    [[unroll]] for (uint i = 0; i < 8; ++i) a[i] = al[sg][uint(rowOf[i])];
+    [[unroll]] for (uint i = 0; i < 8; ++i) a[i] = al[sg][(rowPack >> (i * 4u)) & 15u];
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> pa;
-    coopMatLoad(pa, Ps[sg], 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(pa, Ps[sg], 0, PS, gl_CooperativeMatrixLayoutRowMajor);
     [[unroll]] for (uint k = 0; k < 8; ++k) {
       [[unroll]] for (uint i = 0; i < 8; ++i) o[k][i] *= a[i];
       coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vb;
-      coopMatLoad(vb, Vt, (hf * 8 + k) * 256, 16, gl_CooperativeMatrixLayoutColumnMajor);
+      coopMatLoad(vb, Vt, (hf * 8 + k) * (16 * VS), VS, gl_CooperativeMatrixLayoutColumnMajor);
       o[k] = coopMatMulAdd(pa, vb, o[k]);
     }
   }

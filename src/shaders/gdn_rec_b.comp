@@ -1,36 +1,139 @@
 #version 460
-// gdn_rec over T tokens in order (see gdn_rec.comp); the state column stays
-// in registers. qkv: [T][C], ab: [T][2*vHeads], out: [T][vHeads*128].
+// gdn_rec + fused GDN RMSNorm & SiLU gate over T tokens in order.
+// Grid = (vHeads = 32), local_size_x = 512 (16 wave32s/WG):
+//   each wave owns 8 columns (jl = lane & 7) split into 4 parts (part = lane >> 3,
+//   i0 = part * 32), so each thread holds only s[32] (32 VGPRs) and kv / o
+//   reduce in-wave via subgroupShuffleXor(..., 8) + subgroupShuffleXor(..., 16).
+//   k, q, v, g, beta are ALL prefetched BT = 8 tokens at a time into LDS so
+//   the inner token loop has zero global memory loads; k/q are padded to stride
+//   34 floats per 32-element part (banks 0,2,4,6 -> zero 4-way LDS bank conflicts
+//   on ds_load_b64). Outputs o[BT][128] are RMSNorm+SiLU-gated in parallel
+//   (1 wave32 per token) directly into `out_` (gated).
 #include "common.glsl"
-layout(local_size_x = 128) in;
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 512) in;
 layout(push_constant, scalar) uniform P {
-  uint64_t qkv, ab, alog, dtb, state, out_;
+  uint64_t qkv, ab, alog, dtb, state, out_, normW, gate;
   uint qkHeads, vHeads, T, C;
+  float eps;
 } p;
-shared float kq[256];
+
+const uint BT = 8u;
+// 4 parts x 34 floats (32 + 2 pad) = 136 floats per q or k -> 272 floats/token.
+// part 0..3 start at bank 0, 2, 4, 6 -> conflict-free ds_load_b64 across parts!
+const uint PS = 34u;
+const uint QS = 4u * PS; // 136
+shared float kq[BT][2u * QS];
+shared float vBuf[BT][128];
+shared float oBuf[BT][128];
+shared float gS[BT];
+shared float bS[BT];
+shared float wS[128];
+
 void main() {
-  uint h = gl_WorkGroupID.x, j = gl_LocalInvocationID.x;
+  uint h = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  uint jl = lane & 7u, part = lane >> 3;
+  uint j = sg * 8u + jl;
+  uint i0 = part * 32u;
+  uint pOff = part * PS;
   uint kh = h / (p.vHeads / p.qkHeads);
-  F32 S = F32(p.state + uint64_t(h) * 128 * 128 * 4);
-  float s[128];
-  for (uint i = 0; i < 128; ++i) s[i] = S.v[i * 128 + j];
+
+  if (tid < 128u) wS[tid] = bf16_at(p.normW, tid);
+
+  // Use a single 64-bit base pointer per row-group of 8 rows to prevent ACO
+  // from CSE-spilling 32 separate 64-bit addresses across the T loop.
+  uint64_t sBase = p.state + (uint64_t(h) * 128u * 128u + uint64_t(i0) * 128u + j) * 4u;
+  float s[32];
+  [[unroll]] for (uint i = 0; i < 32; ++i) s[i] = F32(sBase).v[i * 128u];
+
   float alog = -exp(F32(p.alog).v[h]), dtb = F32(p.dtb).v[h];
-  for (uint t = 0; t < p.T; ++t) {
-    F32 qkv = F32(p.qkv + uint64_t(t) * p.C * 4);
+
+  // Prefetch mapping for BT=8 tokens across 512 threads:
+  //   tid 0..255: k/q (slot 0..255 -> q[0..127], k[0..127])
+  //   tid 256..383: v (slot 0..127 -> v[h*128 + slot])
+  // Wait: better yet, all 512 threads load 384 floats/token = 3072 floats / 512 = 6 loads/thread!
+  uint slot = tid & 255u;
+  uint slotPart = (slot & 127u) >> 5;
+  uint slotIn = slot & 31u;
+  uint kqDst = (slot < 128u ? 0u : QS) + slotPart * PS + slotIn;
+  uint qOff = (slot < 128u) ? (kh * 128u + slot) : (p.qkHeads * 128u + kh * 128u + (slot - 128u));
+  uint vOff = 2u * p.qkHeads * 128u + h * 128u + (tid & 127u);
+
+  for (uint t0 = 0; t0 < p.T; t0 += BT) {
+    uint nt = min(BT, p.T - t0);
     barrier();
-    kq[j] = qkv.v[kh * 128 + j];
-    kq[128 + j] = qkv.v[p.qkHeads * 128 + kh * 128 + j];
+    // Load k, q (2 tokens per step across 512 threads -> 4 steps for BT=8)
+    uint b0 = tid >> 8;
+    [[unroll]] for (uint step = 0; step < 4; ++step) {
+      uint b = step * 2u + b0;
+      if (b < nt)
+        kq[b][kqDst] = F32(p.qkv + uint64_t(t0 + b) * p.C * 4).v[qOff];
+    }
+    // Load v (4 tokens per step across 512 threads -> 2 steps for BT=8)
+    uint vb0 = tid >> 7;
+    if (vb0 < nt)
+      vBuf[vb0][tid & 127u] = F32(p.qkv + uint64_t(t0 + vb0) * p.C * 4).v[vOff];
+    if (vb0 + 4u < nt)
+      vBuf[vb0 + 4u][tid & 127u] = F32(p.qkv + uint64_t(t0 + vb0 + 4u) * p.C * 4).v[vOff];
+    if (tid < nt) {
+      F32 ab = F32(p.ab + uint64_t(t0 + tid) * 2 * p.vHeads * 4);
+      gS[tid] = exp(alog * softplus(ab.v[h] + dtb));
+      bS[tid] = sigmoid(ab.v[p.vHeads + h]);
+    }
     barrier();
-    F32 ab = F32(p.ab + uint64_t(t) * 2 * p.vHeads * 4);
-    float g = exp(alog * softplus(ab.v[h] + dtb));
-    float beta = sigmoid(ab.v[p.vHeads + h]);
-    float v = qkv.v[2 * p.qkHeads * 128 + h * 128 + j];
-    float kv = 0;
-    for (uint i = 0; i < 128; ++i) { s[i] *= g; kv += kq[128 + i] * s[i]; }
-    float delta = (v - kv) * beta;
-    float o = 0;
-    for (uint i = 0; i < 128; ++i) { s[i] += kq[128 + i] * delta; o += kq[i] * s[i]; }
-    F32(p.out_ + uint64_t(t) * p.vHeads * 128 * 4).v[h * 128 + j] = o;
+
+    for (uint b = 0; b < nt; ++b) {
+      float g = gS[b], beta = bS[b], v = vBuf[b][j];
+
+      float kv0 = 0.0, kv1 = 0.0, kv2 = 0.0, kv3 = 0.0;
+      [[unroll]] for (uint i = 0; i < 32; i += 4) {
+        s[i + 0] *= g; s[i + 1] *= g; s[i + 2] *= g; s[i + 3] *= g;
+        kv0 = fma(kq[b][QS + pOff + i + 0], s[i + 0], kv0);
+        kv1 = fma(kq[b][QS + pOff + i + 1], s[i + 1], kv1);
+        kv2 = fma(kq[b][QS + pOff + i + 2], s[i + 2], kv2);
+        kv3 = fma(kq[b][QS + pOff + i + 3], s[i + 3], kv3);
+      }
+      float kvPart = (kv0 + kv1) + (kv2 + kv3);
+      kvPart += subgroupShuffleXor(kvPart, 8);
+      kvPart += subgroupShuffleXor(kvPart, 16);
+      float delta = (v - kvPart) * beta;
+
+      float o0 = 0.0, o1 = 0.0, o2 = 0.0, o3 = 0.0;
+      [[unroll]] for (uint i = 0; i < 32; i += 4) {
+        s[i + 0] = fma(kq[b][QS + pOff + i + 0], delta, s[i + 0]);
+        s[i + 1] = fma(kq[b][QS + pOff + i + 1], delta, s[i + 1]);
+        s[i + 2] = fma(kq[b][QS + pOff + i + 2], delta, s[i + 2]);
+        s[i + 3] = fma(kq[b][QS + pOff + i + 3], delta, s[i + 3]);
+        o0 = fma(kq[b][pOff + i + 0], s[i + 0], o0);
+        o1 = fma(kq[b][pOff + i + 1], s[i + 1], o1);
+        o2 = fma(kq[b][pOff + i + 2], s[i + 2], o2);
+        o3 = fma(kq[b][pOff + i + 3], s[i + 3], o3);
+      }
+      float oPart = (o0 + o1) + (o2 + o3);
+      oPart += subgroupShuffleXor(oPart, 8);
+      oPart += subgroupShuffleXor(oPart, 16);
+      if (part == 0u) oBuf[b][j] = oPart;
+    }
+
+    barrier();
+    if (sg < nt) {
+      uint t = t0 + sg;
+      float x0 = oBuf[sg][lane + 0u];
+      float x1 = oBuf[sg][lane + 32u];
+      float x2 = oBuf[sg][lane + 64u];
+      float x3 = oBuf[sg][lane + 96u];
+      float ss = subgroupAdd(x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3);
+      float inv = inversesqrt(ss * (1.0 / 128.0) + p.eps);
+      uint64_t rowOff = (uint64_t(t) * p.vHeads + h) * 128u * 4u;
+      F32 G = F32(p.gate + rowOff);
+      F32 Y = F32(p.out_ + rowOff);
+      Y.v[lane + 0u]  = x0 * inv * wS[lane + 0u]  * silu(G.v[lane + 0u]);
+      Y.v[lane + 32u] = x1 * inv * wS[lane + 32u] * silu(G.v[lane + 32u]);
+      Y.v[lane + 64u] = x2 * inv * wS[lane + 64u] * silu(G.v[lane + 64u]);
+      Y.v[lane + 96u] = x3 * inv * wS[lane + 96u] * silu(G.v[lane + 96u]);
+    }
   }
-  for (uint i = 0; i < 128; ++i) S.v[i * 128 + j] = s[i];
+  uint64_t sOut = p.state + (uint64_t(h) * 128u * 128u + uint64_t(i0) * 128u + j) * 4u;
+  [[unroll]] for (uint i = 0; i < 32; ++i) F32(sOut).v[i * 128u] = s[i];
 }

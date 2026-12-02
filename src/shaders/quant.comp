@@ -1,112 +1,158 @@
 #version 460
 // Shifter protected-A8 activation quantization (channel_quant.cuh), with the
 // optional signed H512 rotation and per-assignment input channel scale.
-// One workgroup per assignment (gl_WorkGroupID.x = id).
-//   v = x                      (x + src*xStride, src = tok ? tok[id] : id)
-//   v = H512(v * signs)/sqrt(512)    if signs != 0
-//   v = v * scaleIn[row]       row = sel ? sel[id] : rowBase + id*rowStride, then
-//                              row = scaleMap[row] when given (expert ->
-//                              input-scale segment; experts may share one)
-// then threshold = 6*RMS(v), doubled until at most 32 values exceed it; those
-// stay FP32 (sorted by column), the rest round-to-even to INT8 with
-// scale = max(peak/127, 1e-30).
+// One workgroup per assignment (gl_WorkGroupID.x = id), sized by spec constant
+// 0 (local_size_x = K / 16 = 32 * (K / 512) for K in {512, 1024, 2048, 4096}):
+// each 32-lane subgroup owns one 512-element block entirely in registers
+// (vec4 v[4], 16 floats/lane), so H512 runs barrier-free via DPP /
+// V_PERMLANEX16_B32 + in-register VOPD butterflies, with zero LDS staging.
+// For K = 512 (single wave32), the entire shader runs with zero workgroup
+// barriers. Codes are packed 4-per-dword for coalesced 32-bit stores.
 #include "common.glsl"
-layout(local_size_x = 256) in;
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x_id = 0) in;
 
 layout(push_constant, scalar) uniform P {
   uint64_t x, signs, scaleIn, sel, scaleMap, tok, out_;
   uint K, xStride, rowBase, rowStride, outStride;
 } p;
 
-shared float v[4096];
 shared float red[8];
 shared uint redc[8];
-shared float thr, scl;
-shared uint cnt, slots;
+shared uint slots;
 shared uint ocol[32];
 shared float oval[32];
 
-float block_sum(float s) {
-  s = subgroupAdd(s);
-  uint sg = gl_SubgroupID;
-  if (subgroupElect()) red[sg] = s;
-  barrier();
-  float t = 0;
-  for (uint i = 0; i < gl_NumSubgroups; ++i) t += red[i];
-  barrier();
-  return t;
-}
-
 void main() {
-  uint id = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x, K = p.K;
+  const uint WAVES = gl_WorkGroupSize.x / 32u;
+  uint id = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  uint K = p.K;
   uint src = p.tok != 0 ? U32(p.tok).v[id] : id;
-  F32 x = F32(p.x + uint64_t(src) * p.xStride * 4);
-  for (uint c = tid; c < K; c += 256) {
-    float a = x.v[c];
-    if (p.signs != 0) a *= bf16_at(p.signs, c);
-    v[c] = a;
-  }
-  barrier();
+
+  // Each wave owns 512 elements: chunk c in [0..3], lane in [0..31], elem 0..3.
+  // Element index = sg*512 + c*128 + lane*4 + e -> vec4 index qidx = sg*128 + c*32 + lane.
+  F4 X4 = F4(p.x + uint64_t(src) * p.xStride * 4);
+  vec4 v[4];
+  [[unroll]] for (uint c = 0; c < 4; ++c) v[c] = X4.v[sg * 128 + c * 32 + lane];
+
   if (p.signs != 0) {
-    for (uint h = 1; h < 512; h <<= 1) {
-      for (uint j = tid; j < K / 2; j += 256) {
-        uint i = (j / h) * 2 * h + (j % h);
-        float a = v[i], b = v[i + h];
-        v[i] = a + b;
-        v[i + h] = a - b;
-      }
-      barrier();
+    V2U S2 = V2U(p.signs);
+    [[unroll]] for (uint c = 0; c < 4; ++c) {
+      uvec2 s = S2.v[sg * 128 + c * 32 + lane];
+      v[c] *= vec4(uintBitsToFloat(s.x << 16), uintBitsToFloat(s.x & 0xFFFF0000u),
+                   uintBitsToFloat(s.y << 16), uintBitsToFloat(s.y & 0xFFFF0000u));
     }
+    // H512 in exact stride order h = 1, 2, 4, 8, 16, 32, 64, 128, 256.
+    [[unroll]] for (uint c = 0; c < 4; ++c) {
+      float a0 = v[c].x + v[c].y, a1 = v[c].x - v[c].y;
+      float a2 = v[c].z + v[c].w, a3 = v[c].z - v[c].w;
+      v[c] = vec4(a0 + a2, a1 + a3, a0 - a2, a1 - a3);
+    }
+    [[unroll]] for (uint mask = 1; mask <= 16; mask <<= 1) {
+      bool hi = (lane & mask) != 0u;
+      [[unroll]] for (uint c = 0; c < 4; ++c) {
+        vec4 p4 = subgroupShuffleXor(v[c], mask);
+        v[c] = hi ? (p4 - v[c]) : (v[c] + p4);
+      }
+    }
+    vec4 t0 = v[0] + v[1], t1 = v[0] - v[1];
+    vec4 t2 = v[2] + v[3], t3 = v[2] - v[3];
+    v[0] = t0 + t2;
+    v[1] = t1 + t3;
+    v[2] = t0 - t2;
+    v[3] = t1 - t3;
   }
+
   uint row = p.sel != 0 ? U32(p.sel).v[id] : p.rowBase + id * p.rowStride;
   if (p.scaleMap != 0) row = U32(p.scaleMap).v[row];
   float norm = p.signs != 0 ? inversesqrt(512.0) : 1.0;
-  float e = 0;
-  for (uint c = tid; c < K; c += 256) {
-    float a = v[c] * norm * bf16_at(p.scaleIn, row * K + c);
-    v[c] = a;
-    e += a * a;
+  V2U SC2 = V2U(p.scaleIn + uint64_t(row) * K * 2);
+  float e = 0.0;
+  [[unroll]] for (uint c = 0; c < 4; ++c) {
+    uvec2 s = SC2.v[sg * 128 + c * 32 + lane];
+    vec4 sc = vec4(uintBitsToFloat(s.x << 16), uintBitsToFloat(s.x & 0xFFFF0000u),
+                   uintBitsToFloat(s.y << 16), uintBitsToFloat(s.y & 0xFFFF0000u)) * norm;
+    v[c] *= sc;
+    e += dot(v[c], v[c]);
   }
-  float energy = block_sum(e);
-  if (tid == 0) thr = 6.0 * sqrt(energy / float(K));
-  barrier();
+
+  e = subgroupAdd(e);
+  if (WAVES > 1) {
+    if (subgroupElect()) red[sg] = e;
+    if (tid == 0) slots = 0u;
+    barrier();
+    float tot = 0.0;
+    [[unroll]] for (uint i = 0; i < WAVES; ++i) tot += red[i];
+    e = tot;
+  } else {
+    if (lane == 0) slots = 0u;
+  }
+  float lthr = 6.0 * sqrt(e / float(K));
+  float lscl = 1e-30;
+  uint totalOut = 0u;
+
   for (int it = 0; it < 32; ++it) {
-    uint n = 0;
-    float peak = 0;
-    for (uint c = tid; c < K; c += 256) {
-      float a = abs(v[c]);
-      if (a > thr) ++n;
-      else peak = max(peak, a);
+    if (WAVES > 1 && it > 0) barrier();
+    uint n = 0u;
+    float peak = 0.0;
+    [[unroll]] for (uint c = 0; c < 4; ++c) {
+      vec4 av = abs(v[c]);
+      if (av.x > lthr) ++n; else peak = max(peak, av.x);
+      if (av.y > lthr) ++n; else peak = max(peak, av.y);
+      if (av.z > lthr) ++n; else peak = max(peak, av.z);
+      if (av.w > lthr) ++n; else peak = max(peak, av.w);
     }
     n = subgroupAdd(n);
     peak = subgroupMax(peak);
-    if (subgroupElect()) { redc[gl_SubgroupID] = n; red[gl_SubgroupID] = peak; }
-    barrier();
-    if (tid == 0) {
-      uint total = 0;
-      float m = 0;
-      for (uint i = 0; i < gl_NumSubgroups; ++i) { total += redc[i]; m = max(m, red[i]); }
-      cnt = total;
-      scl = max(m / 127.0, 1e-30);
-      if (total > 32) thr *= 2.0;
-      slots = 0;
+    if (WAVES > 1) {
+      if (subgroupElect()) { redc[sg] = n; red[sg] = peak; }
+      barrier();
+      uint tot = 0u;
+      float m = 0.0;
+      [[unroll]] for (uint i = 0; i < WAVES; ++i) { tot += redc[i]; m = max(m, red[i]); }
+      n = tot;
+      peak = m;
     }
-    barrier();
-    if (cnt <= 32) break;
+    lscl = max(peak / 127.0, 1e-30);
+    totalOut = n;
+    if (n <= 32u) break;
+    lthr *= 2.0;
   }
+
+  float invScl = 1.0 / lscl;
   uint64_t base = p.out_ + uint64_t(id) * p.outStride;
-  I8 codes = I8(base + A8_CODES);
-  for (uint c = tid; c < K; c += 256) {
-    float a = v[c];
-    bool out_ = abs(a) > thr;
-    codes.v[c] = int8_t(out_ ? 0 : int(clamp(roundEven(a / scl), -127.0, 127.0)));
-    if (out_) {
-      uint s = atomicAdd(slots, 1u);
-      ocol[s] = c;
-      oval[s] = a;
+  U32 codes4 = U32(base + A8_CODES);
+  if (WAVES == 1 && totalOut > 0u) subgroupMemoryBarrierShared();
+
+  [[unroll]] for (uint c = 0; c < 4; ++c) {
+    uint qidx = sg * 128 + c * 32 + lane;
+    vec4 a = v[c];
+    bvec4 isOut = greaterThan(abs(a), vec4(lthr));
+    ivec4 q = ivec4(clamp(roundEven(a * invScl), vec4(-127.0), vec4(127.0)));
+    q = mix(q, ivec4(0), isOut);
+    codes4.v[qidx] = (uint(q.x) & 0xFFu) | ((uint(q.y) & 0xFFu) << 8) |
+                     ((uint(q.z) & 0xFFu) << 16) | ((uint(q.w) & 0xFFu) << 24);
+    if (totalOut > 0u && any(isOut)) {
+      uint cbase = qidx * 4;
+      if (isOut.x) { uint s = atomicAdd(slots, 1u); ocol[s] = cbase + 0; oval[s] = a.x; }
+      if (isOut.y) { uint s = atomicAdd(slots, 1u); ocol[s] = cbase + 1; oval[s] = a.y; }
+      if (isOut.z) { uint s = atomicAdd(slots, 1u); ocol[s] = cbase + 2; oval[s] = a.z; }
+      if (isOut.w) { uint s = atomicAdd(slots, 1u); ocol[s] = cbase + 3; oval[s] = a.w; }
     }
   }
-  barrier();
+
+  if (totalOut == 0u) {
+    if (tid == 0) {
+      F32(base).v[0] = lscl;
+      U32(base).v[1] = 0u;
+    }
+    return;
+  }
+
+  if (WAVES > 1) barrier();
+  else subgroupMemoryBarrierShared();
+
   if (tid == 0) {
     uint n = slots;
     for (uint i = 1; i < n; ++i) {
@@ -118,7 +164,7 @@ void main() {
       oval[j] = a;
     }
     F32 hdr = F32(base);
-    hdr.v[0] = scl;
+    hdr.v[0] = lscl;
     U32(base).v[1] = n;
     for (uint i = 0; i < n; ++i) {
       U32(base).v[2 + i] = ocol[i];

@@ -1,0 +1,49 @@
+#version 460
+// Signed H512 rotation (barrier-free, register-resident):
+//   y[t] = H512(x[t] * signs) / sqrt(512)
+// One workgroup per token t (local_size_x_id = 0 = K / 16 = 32 * (K / 512)).
+// Used before MoE gate/up quantization in prefill so H512 runs once per token
+// rather than E = 8 times across its routed experts.
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x_id = 0) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t x, signs, y;
+  uint K;
+} p;
+
+void main() {
+  uint tok = gl_WorkGroupID.x;
+  uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  uint64_t rowOff = uint64_t(tok) * p.K * 4;
+  F4 X4 = F4(p.x + rowOff);
+  F4 Y4 = F4(p.y + rowOff);
+  V2U S2 = V2U(p.signs);
+  const float norm = inversesqrt(512.0);
+  vec4 v[4];
+  [[unroll]] for (uint c = 0; c < 4; ++c) {
+    uint qidx = sg * 128 + c * 32 + lane;
+    uvec2 s = S2.v[qidx];
+    v[c] = X4.v[qidx] * vec4(uintBitsToFloat(s.x << 16), uintBitsToFloat(s.x & 0xFFFF0000u),
+                             uintBitsToFloat(s.y << 16), uintBitsToFloat(s.y & 0xFFFF0000u));
+  }
+  [[unroll]] for (uint c = 0; c < 4; ++c) {
+    float a0 = v[c].x + v[c].y, a1 = v[c].x - v[c].y;
+    float a2 = v[c].z + v[c].w, a3 = v[c].z - v[c].w;
+    v[c] = vec4(a0 + a2, a1 + a3, a0 - a2, a1 - a3);
+  }
+  [[unroll]] for (uint mask = 1; mask <= 16; mask <<= 1) {
+    bool hi = (lane & mask) != 0u;
+    [[unroll]] for (uint c = 0; c < 4; ++c) {
+      vec4 p4 = subgroupShuffleXor(v[c], mask);
+      v[c] = hi ? (p4 - v[c]) : (v[c] + p4);
+    }
+  }
+  vec4 t0 = v[0] + v[1], t1 = v[0] - v[1];
+  vec4 t2 = v[2] + v[3], t3 = v[2] - v[3];
+  Y4.v[sg * 128 + 0 * 32 + lane] = (t0 + t2) * norm;
+  Y4.v[sg * 128 + 1 * 32 + lane] = (t1 + t3) * norm;
+  Y4.v[sg * 128 + 2 * 32 + lane] = (t0 - t2) * norm;
+  Y4.v[sg * 128 + 3 * 32 + lane] = (t1 - t3) * norm;
+}

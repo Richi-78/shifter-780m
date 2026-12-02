@@ -44,11 +44,13 @@ const uint BB = CODEC == 8 ? 32 : 4 * BITS + 1;    // bytes per 32 weights (SQ)
 
 // Shared arrays a codec does not use are declared with one element, so the
 // workgroup only claims the LDS it needs (occupancy is LDS-bound).
-const uint KP = KW + 4; // padded staging row, words (80 bytes: conflict-free 16-byte column reads)
+// KP = 18 words (72 bytes, gcd(18, 32) = 2): conflict-free ds_load_b64 reads.
+const uint KP = KW + 2;
+const uint KP2 = KP / 2;
 shared uint Ws[CODEC == 8 ? 1 : 128 * KP];
 shared uint As[CODEC == 8 ? 1 : TM * KP];
-shared uvec4 Wp[CODEC == 8 ? 128 * KP / 4 : 1];
-shared uvec4 Ap[CODEC == 8 ? TM * KP / 4 : 1];
+shared uvec2 Wp[CODEC == 8 ? 128 * KP2 : 1];
+shared uvec2 Ap[CODEC == 8 ? TM * KP2 : 1];
 shared int Cst[4][256];
 shared float tokScale[TM];
 shared uint tokRec[TM];
@@ -86,20 +88,48 @@ int weight_at(uint64_t row, uint c) {
   return (2 * code_at(a, e) + int(s & 1u)) << (s >> 1);
 }
 
-uint sq4_expand(uint two) {
+// Full-rate biased SWAR decode for SQ{4,5,6}-G8A1S1 (no quarter-rate 32-bit
+// multiplies, no per-weight branches): four unsigned BITS-bit codes in byte
+// lanes 0..3 -> exact signed INT8 operands (2*q + (st&1)) << (st>>1).
+void sq_state_params(uint st, out uint bias, out uint gain) {
+  const uint B0 = (BITS == 4 ? 0x70707070u : BITS == 5 ? 0x60606060u : 0x40404040u);
+  const uint B1 = B0 + 0x01010101u;
+  const uint B2 = (BITS == 4 ? 0x60606060u : BITS == 5 ? 0x40404040u : 0x00000000u);
+  const uint B3 = B2 + 0x02020202u;
+  bias = (st & 2u) == 0u ? ((st & 1u) == 0u ? B0 : B1) : ((st & 1u) == 0u ? B2 : B3);
+  gain = 1u + (st >> 1);
+}
+uint sq_biased_finish(uint lanes, uint bias, uint gain) {
+  const uint SIGN = (1u << (BITS - 1)) * 0x01010101u;
+  return ((((lanes ^ SIGN) << gain) + bias) ^ 0x80808080u);
+}
+uint sq4_quad(uint two, uint bias, uint gain) {
   uint x = (two & 0xFFu) | ((two & 0xFF00u) << 8);
-  uint q = (x | (x << 4)) & 0x0F0F0F0Fu;
-  return q | ((q & 0x08080808u) * 30u);
+  uint lanes = (x | (x << 4)) & 0x0F0F0F0Fu;
+  return sq_biased_finish(lanes, bias, gain);
+}
+uint sq5_quad(uint p20, uint bias, uint gain) {
+  uint lanes = (p20 & 0x1Fu) | ((p20 & 0x3E0u) << 3) | ((p20 & 0x7C00u) << 6) | ((p20 & 0xF8000u) << 9);
+  return sq_biased_finish(lanes, bias, gain);
+}
+uint sq6_quad(uint p24, uint bias, uint gain) {
+  uint lanes = (p24 & 0x3Fu) | ((p24 & 0xFC0u) << 2) | ((p24 & 0x3F000u) << 4) | ((p24 & 0xFC0000u) << 6);
+  return sq_biased_finish(lanes, bias, gain);
 }
 // SHI4: four unsigned nibbles u (one per byte) and the group correction r ->
-// clamp(16q + r) per byte. 16q is the nibble moved up; the byte add is
-// carry-free; q = -8 with r < 0 saturates to -128.
+// clamp(16q + r) per byte, using full-rate ops only (no 32-bit multiplies).
+uint splat_byte(uint b) {
+  uint x = b & 0xFFu;
+  x |= x << 8;
+  return x | (x << 16);
+}
 uint shi4_apply(uint u, int r) {
   uint v = (u << 4) & 0xF0F0F0F0u;
-  uint rr = (uint(r) & 0xFFu) * 0x01010101u;
+  uint rr = splat_byte(uint(r));
   uint sum = ((v & 0x7F7F7F7Fu) + (rr & 0x7F7F7F7Fu)) ^ ((v ^ rr) & 0x80808080u);
   if (r < 0) {
-    uint m = (((u >> 3) & ~(u | (u >> 1) | (u >> 2))) & 0x01010101u) * 0xFFu;
+    uint is8 = ((u >> 3) & ~(u | (u >> 1) | (u >> 2))) & 0x01010101u;
+    uint m = (is8 << 8) - is8;
     sum = (sum & ~m) | (0x80808080u & m);
   }
   return sum;
@@ -108,69 +138,139 @@ uint nib_spread(uint two) {
   uint x = (two & 0xFFu) | ((two & 0xFF00u) << 8);
   return (x | (x << 4)) & 0x0F0F0F0Fu;
 }
-uint sq_apply(uint q, uint st) {
-  uint v = ((q << 1) & 0xFEFEFEFEu) | ((st & 1u) * 0x01010101u);
-  return (st >> 1) != 0 ? (v << 1) & 0xFEFEFEFEu : v;
-}
 
-// SQ / SHI4 staging is split so the next K stage's raw blocks can be fetched
-// into registers while the current stage is multiplied. Raw block of `row`:
-// SQ: the BB-byte block's covering dwords (unaligned, NA + 1 <= 8); SHI4:
-// codes in w[0..3], corrections in w[4].
-void fetch_block(uint64_t row, bool ok, uint blk, out uint w[8]) {
-  [[unroll]] for (uint j = 0; j < 8; ++j) w[j] = 0;
+// Fetch TWO consecutive blocks (64 weights) into registers using 128-bit loads.
+// SQ: 2*BB consecutive bytes starting at off (SQ4: 34 B -> 9..10 dwords;
+//     SQ5: 42 B -> 11..12 dwords; SQ6: 50 B -> 13..14 dwords).
+// SHI4: 8 code dwords in w[0..7], 1 correction dword (two u16s) in w[8].
+const uint PAIR_WORDS = (2 * BB + 6) / 4; // max covering dwords for any byte alignment
+void fetch_two_blocks(uint64_t row, bool ok, uint blkPair, out uint w[14]) {
+  [[unroll]] for (uint j = 0; j < 14; ++j) w[j] = 0u;
   if (!ok) return;
   if (SHI4) {
-    uvec4 cw = V4(p.w + row * (p.K / 2) + blk * 16).v[0];
-    w[0] = cw.x; w[1] = cw.y; w[2] = cw.z; w[3] = cw.w;
-    w[4] = uint(U16(p.corr + row * (p.K / 16) + blk * 2).v[0]);
+    V4 csrc = V4(p.w + row * (p.K / 2) + blkPair * 32);
+    uvec4 c0 = csrc.v[0], c1 = csrc.v[1];
+    w[0] = c0.x; w[1] = c0.y; w[2] = c0.z; w[3] = c0.w;
+    w[4] = c1.x; w[5] = c1.y; w[6] = c1.z; w[7] = c1.w;
+    w[8] = U32(p.corr + row * (p.K / 16) + blkPair * 4).v[0];
     return;
   }
-  uint64_t off = row * (p.K / 32) * BB + blk * BB;
-  U32 src = U32(p.w + (off & ~uint64_t(3)));
-  const uint NA = (BB + 3) / 4;
-  [[unroll]] for (uint j = 0; j <= NA; ++j) w[j] = src.v[j];
+  uint64_t off = row * (p.K / 32) * BB + blkPair * (2 * BB);
+  uint64_t base = p.w + (off & ~uint64_t(3));
+  uint lastW = (uint(off & 3) + 2 * BB - 1) >> 2;
+  V4U v4 = V4U(base);
+  U32 u32 = U32(base);
+  uvec4 v0 = v4.v[0], v1 = v4.v[1];
+  w[0] = v0.x; w[1] = v0.y; w[2] = v0.z; w[3] = v0.w;
+  w[4] = v1.x; w[5] = v1.y; w[6] = v1.z; w[7] = v1.w;
+  if (CODEC == 4) {
+    w[8] = u32.v[8];
+    if (lastW >= 9u) w[9] = u32.v[9];
+  } else if (CODEC == 5) {
+    uvec2 v2 = V2U(base).v[4];
+    w[8] = v2.x; w[9] = v2.y; w[10] = u32.v[10];
+    if (lastW >= 11u) w[11] = u32.v[11];
+  } else {
+    uvec4 v2 = v4.v[2];
+    w[8] = v2.x; w[9] = v2.y; w[10] = v2.z; w[11] = v2.w;
+    w[12] = u32.v[12];
+    if (lastW >= 13u) w[13] = u32.v[13];
+  }
 }
 
-// Decode a fetched block (32 operands) into Ws[r][wordBase..wordBase+8).
-void store_block(uint64_t row, bool ok, uint blk, uint w[8], uint r, uint wordBase) {
-  if (SHI4) {
-    uint rr = w[4];
+void decode_sq_block(uint a[7], bool ok, uint r, uint wordBase) {
+  uint states = ok ? (a[CODEC] & 0xFFu) : 0u;
+  if (CODEC == 4) {
     [[unroll]] for (uint g = 0; g < 4; ++g) {
+      uint bias, gain;
+      sq_state_params((states >> (2 * g)) & 3u, bias, gain);
+      Ws[r * KP + wordBase + g * 2 + 0] = ok ? sq4_quad(a[g], bias, gain) : 0u;
+      Ws[r * KP + wordBase + g * 2 + 1] = ok ? sq4_quad(a[g] >> 16, bias, gain) : 0u;
+    }
+  } else if (CODEC == 5) {
+    uint b0, g0, b1, g1, b2, g2, b3, g3;
+    sq_state_params((states >> 0) & 3u, b0, g0);
+    sq_state_params((states >> 2) & 3u, b1, g1);
+    sq_state_params((states >> 4) & 3u, b2, g2);
+    sq_state_params((states >> 6) & 3u, b3, g3);
+    Ws[r * KP + wordBase + 0] = ok ? sq5_quad(a[0], b0, g0) : 0u;
+    Ws[r * KP + wordBase + 1] = ok ? sq5_quad((a[0] >> 20) | (a[1] << 12), b0, g0) : 0u;
+    Ws[r * KP + wordBase + 2] = ok ? sq5_quad(a[1] >> 8, b1, g1) : 0u;
+    Ws[r * KP + wordBase + 3] = ok ? sq5_quad((a[1] >> 28) | (a[2] << 4), b1, g1) : 0u;
+    Ws[r * KP + wordBase + 4] = ok ? sq5_quad((a[2] >> 16) | (a[3] << 16), b2, g2) : 0u;
+    Ws[r * KP + wordBase + 5] = ok ? sq5_quad(a[3] >> 4, b2, g2) : 0u;
+    Ws[r * KP + wordBase + 6] = ok ? sq5_quad((a[3] >> 24) | (a[4] << 8), b3, g3) : 0u;
+    Ws[r * KP + wordBase + 7] = ok ? sq5_quad(a[4] >> 12, b3, g3) : 0u;
+  } else {
+    uint b0, g0, b1, g1, b2, g2, b3, g3;
+    sq_state_params((states >> 0) & 3u, b0, g0);
+    sq_state_params((states >> 2) & 3u, b1, g1);
+    sq_state_params((states >> 4) & 3u, b2, g2);
+    sq_state_params((states >> 6) & 3u, b3, g3);
+    Ws[r * KP + wordBase + 0] = ok ? sq6_quad(a[0], b0, g0) : 0u;
+    Ws[r * KP + wordBase + 1] = ok ? sq6_quad((a[0] >> 24) | (a[1] << 8), b0, g0) : 0u;
+    Ws[r * KP + wordBase + 2] = ok ? sq6_quad((a[1] >> 16) | (a[2] << 16), b1, g1) : 0u;
+    Ws[r * KP + wordBase + 3] = ok ? sq6_quad(a[2] >> 8, b1, g1) : 0u;
+    Ws[r * KP + wordBase + 4] = ok ? sq6_quad(a[3], b2, g2) : 0u;
+    Ws[r * KP + wordBase + 5] = ok ? sq6_quad((a[3] >> 24) | (a[4] << 8), b2, g2) : 0u;
+    Ws[r * KP + wordBase + 6] = ok ? sq6_quad((a[4] >> 16) | (a[5] << 16), b3, g3) : 0u;
+    Ws[r * KP + wordBase + 7] = ok ? sq6_quad(a[5] >> 8, b3, g3) : 0u;
+  }
+}
+
+// Decode a fetched pair of blocks (64 operands) into Ws[r][0..16).
+void store_two_blocks(uint64_t row, bool ok, uint blkPair, uint w[14], uint r) {
+  if (SHI4) {
+    uint rr = w[8];
+    [[unroll]] for (uint g = 0; g < 8; ++g) {
       uint rn = (rr >> (4 * g)) & 15u;
       int ri = int(rn) - (rn >= 8u ? 16 : 0);
-      Ws[r * KP + wordBase + g * 2] = ok ? shi4_apply(nib_spread(w[g]), ri) : 0u;
-      Ws[r * KP + wordBase + g * 2 + 1] = ok ? shi4_apply(nib_spread(w[g] >> 16), ri) : 0u;
+      Ws[r * KP + g * 2] = ok ? shi4_apply(nib_spread(w[g]), ri) : 0u;
+      Ws[r * KP + g * 2 + 1] = ok ? shi4_apply(nib_spread(w[g] >> 16), ri) : 0u;
     }
     return;
   }
-  uint sh = uint((row * (p.K / 32) * BB + blk * BB) & 3) * 8;
-  uint a[7];
+  uint64_t off0 = row * (p.K / 32) * BB + blkPair * (2 * BB);
+  uint rem0 = uint(off0 & 3);
+  uint sh0 = rem0 * 8;
+  uint sh1 = ((rem0 + BB) & 3) * 8;
+  const uint B1 = BB >> 2;
+  bool hi = (rem0 + (BB & 3)) >= 4u; // w1Base is strictly B1 or B1 + 1 (constant index!)
   const uint NA = (BB + 3) / 4;
+  uint a[7];
   [[unroll]] for (uint j = 0; j < 7; ++j)
-    a[j] = j >= NA ? 0u : sh == 0 ? w[j] : (w[j] >> sh) | (w[j + 1] << (32 - sh));
-  uint states = ok ? (a[CODEC] & 0xFFu) : 0u;
-  [[unroll]] for (uint g = 0; g < 4; ++g) {
-    uint st = (states >> (2 * g)) & 3u, w0 = 0, w1 = 0;
-    if (ok) {
-      if (CODEC == 4) {
-        w0 = sq_apply(sq4_expand(a[g]), st);
-        w1 = sq_apply(sq4_expand(a[g] >> 16), st);
-      } else {
-        for (uint e = 0; e < 4; ++e) {
-          w0 |= (uint((2 * code_at(a, g * 8 + e) + int(st & 1u)) << (st >> 1)) & 0xFFu) << (8 * e);
-          w1 |= (uint((2 * code_at(a, g * 8 + 4 + e) + int(st & 1u)) << (st >> 1)) & 0xFFu) << (8 * e);
-        }
-      }
+    a[j] = j < NA ? (sh0 == 0 ? w[j] : (w[j] >> sh0) | (w[j + 1] << (32 - sh0))) : 0u;
+  decode_sq_block(a, ok, r, 0);
+  [[unroll]] for (uint j = 0; j < 7; ++j) {
+    if (j < NA) {
+      uint x0 = hi ? w[B1 + 1 + j] : w[B1 + j];
+      uint x1 = hi ? w[B1 + 2 + j] : w[B1 + 1 + j];
+      a[j] = sh1 == 0 ? x0 : (x0 >> sh1) | (x1 << (32 - sh1));
+    } else {
+      a[j] = 0u;
     }
-    Ws[r * KP + wordBase + g * 2] = w0;
-    Ws[r * KP + wordBase + g * 2 + 1] = w1;
   }
+  decode_sq_block(a, ok, r, 8);
 }
 
 void main() {
   uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
-  uint n0 = gl_WorkGroupID.x * TN;
+  uint gx = gl_WorkGroupID.x, gy = gl_WorkGroupID.y;
+  if (p.cnt == 0) {
+    // L2-friendly super-tile swizzle: walk all token tiles (y) across strips
+    // of SW weight tiles (x) so weight strips stay hot in the 2 MB L2.
+    const uint SW = 4u;
+    uint nx = gl_NumWorkGroups.x, ny = gl_NumWorkGroups.y;
+    uint lin = gy * nx + gx;
+    uint gsz = SW * ny;
+    uint gid = lin / gsz;
+    uint x0 = gid * SW;
+    uint w = min(SW, nx - x0);
+    uint rem = lin - gid * gsz;
+    gx = x0 + (rem % w);
+    gy = rem / w;
+  }
+  uint n0 = gx * TN;
   uint expert = gl_WorkGroupID.z;
   uint count = p.T, base = 0;
   uint64_t rowOrigin = p.rowBase;
@@ -179,7 +279,7 @@ void main() {
     base = U32(p.off).v[expert];
     rowOrigin = uint64_t(expert) * p.rowsPerExpert;
   }
-  uint t0 = gl_WorkGroupID.y * TM;
+  uint t0 = gy * TM;
   if (t0 >= count) return;
   uint nt = min(TM, count - t0);
   if (tid < TM) {
@@ -202,18 +302,23 @@ void main() {
   bool tokOk = at < nt;
 
   if (CODEC == 8) {
-    // INT8: weight and activation tiles staged in shared memory (rows padded
-    // to KP words against bank conflicts), the next K stage fetched into
-    // registers while this one is multiplied. Thread tid moves weight row
-    // tid (64 bytes) and half of token tid/2 (32 bytes).
+    // INT8: weight and activation tiles staged in shared memory (72-byte rows:
+    // conflict-free ds_load_b64), the next K stage fetched into registers while
+    // this one is multiplied.
     uvec4 nw[4], na[2];
     [[unroll]] for (uint q = 0; q < 4; ++q) nw[q] = rowOk ? V4(p.w + wrow * p.K).v[q] : uvec4(0);
     [[unroll]] for (uint q = 0; q < 2; ++q) na[q] = tokOk ? V4(arec + ah * 32).v[q] : uvec4(0);
     for (uint k0 = 0; k0 < p.K; k0 += KS) {
       barrier();
       if (tid < TN)
-        [[unroll]] for (uint q = 0; q < 4; ++q) Wp[tid * KP / 4 + q] = nw[q];
-      [[unroll]] for (uint q = 0; q < 2; ++q) Ap[at * KP / 4 + ah * 2 + q] = na[q];
+        [[unroll]] for (uint q = 0; q < 4; ++q) {
+          Wp[tid * KP2 + q * 2] = nw[q].xy;
+          Wp[tid * KP2 + q * 2 + 1] = nw[q].zw;
+        }
+      [[unroll]] for (uint q = 0; q < 2; ++q) {
+        Ap[at * KP2 + ah * 4 + q * 2] = na[q].xy;
+        Ap[at * KP2 + ah * 4 + q * 2 + 1] = na[q].zw;
+      }
       barrier();
       if (k0 + KS < p.K) {
         [[unroll]] for (uint q = 0; q < 4; ++q) nw[q] = rowOk ? V4(p.w + wrow * p.K + k0 + KS).v[q] : uvec4(0);
@@ -222,39 +327,30 @@ void main() {
       [[unroll]] for (uint kk = 0; kk < KS; kk += 16) {
         coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b[NB];
         [[unroll]] for (uint j = 0; j < NB; ++j)
-          coopMatLoad(b[j], Wp, (sg * RPS + j * 16) * KP / 4 + kk / 16, KP / 4, gl_CooperativeMatrixLayoutColumnMajor);
+          coopMatLoad(b[j], Wp, (sg * RPS + j * 16) * KP2 + kk / 8, KP2, gl_CooperativeMatrixLayoutColumnMajor);
         [[unroll]] for (uint i = 0; i < MT; ++i) {
           coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
-          coopMatLoad(a, Ap, (i * 16) * KP / 4 + kk / 16, KP / 4, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatLoad(a, Ap, (i * 16) * KP2 + kk / 8, KP2, gl_CooperativeMatrixLayoutRowMajor);
           [[unroll]] for (uint j = 0; j < NB; ++j) acc[j][i] = coopMatMulAdd(a, b[j], acc[j][i]);
         }
       }
     }
   } else {
-    // Decoding codecs: raw weight blocks and activations of the next K stage
-    // are fetched into registers while this stage is multiplied.
-    uint rw0[8], rw1[8];
+    // Decoding codecs: raw weight block pairs and activations of the next K
+    // stage are fetched into registers while this stage is multiplied.
+    uint rw[14];
     uvec4 ra0 = uvec4(0), ra1 = uvec4(0);
-    if (tid < TN) {
-      fetch_block(wrow, rowOk, 0, rw0);
-      fetch_block(wrow, rowOk, 1, rw1);
-    }
+    if (tid < TN) fetch_two_blocks(wrow, rowOk, 0, rw);
     if (tokOk) { ra0 = V4(arec + ah * 32).v[0]; ra1 = V4(arec + ah * 32 + 16).v[0]; }
     for (uint k0 = 0; k0 < p.K; k0 += KS) {
       barrier();
-      if (tid < TN) {
-        store_block(wrow, rowOk, k0 / 32, rw0, tid, 0);
-        store_block(wrow, rowOk, k0 / 32 + 1, rw1, tid, 8);
-      }
+      if (tid < TN) store_two_blocks(wrow, rowOk, k0 / 64, rw, tid);
       uint wb = at * KP + ah * 8;
       As[wb + 0] = ra0.x; As[wb + 1] = ra0.y; As[wb + 2] = ra0.z; As[wb + 3] = ra0.w;
       As[wb + 4] = ra1.x; As[wb + 5] = ra1.y; As[wb + 6] = ra1.z; As[wb + 7] = ra1.w;
       barrier();
       if (k0 + KS < p.K) {
-        if (tid < TN) {
-          fetch_block(wrow, rowOk, (k0 + KS) / 32, rw0);
-          fetch_block(wrow, rowOk, (k0 + KS) / 32 + 1, rw1);
-        }
+        if (tid < TN) fetch_two_blocks(wrow, rowOk, (k0 + KS) / 64, rw);
         if (tokOk) { ra0 = V4(arec + k0 + KS + ah * 32).v[0]; ra1 = V4(arec + k0 + KS + ah * 32 + 16).v[0]; }
       }
       [[unroll]] for (uint kk = 0; kk < KS; kk += 16) {

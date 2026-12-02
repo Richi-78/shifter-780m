@@ -6,6 +6,8 @@
 // LANES lanes per row (32, or 16 when K = 512); gl_WorkGroupID.y is the batch
 // slot: expert = sel ? sel[y] : y.
 #include "common.glsl"
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 128) in;
 layout(constant_id = 0) const uint LANES = 32;
 
@@ -19,16 +21,20 @@ uint spread(uint two) {
   uint x = (two & 0xFFu) | ((two & 0xFF00u) << 8);
   return (x | (x << 4)) & 0x0F0F0F0Fu;
 }
-uint sext(uint u) { return u | ((u & 0x08080808u) * 30u); }
+uint splat_byte(uint b) {
+  uint x = b & 0xFFu;
+  x |= x << 8;
+  return x | (x << 16);
+}
 uint is8(uint u) { return ((u >> 3) & ~(u | (u >> 1) | (u >> 2))) & 0x01010101u; }
-// Exact operand bytes clamp(16q + r) from unsigned nibbles u: 16q is the nibble
-// moved up a position, the byte add is carry-free, and q = -8 with r < 0
-// saturates to -128.
+// Exact operand bytes clamp(16q + r) from unsigned nibbles u using full-rate
+// ops only (no quarter-rate 32-bit multiplies).
 uint shi4_bytes(uint u, uint rr, bool neg) {
   uint v = (u << 4) & 0xF0F0F0F0u;
   uint sum = ((v & 0x7F7F7F7Fu) + (rr & 0x7F7F7F7Fu)) ^ ((v ^ rr) & 0x80808080u);
   if (neg) {
-    uint m = is8(u) * 0xFFu;
+    uint f = is8(u);
+    uint m = (f << 8) - f;
     sum = (sum & ~m) | (0x80808080u & m);
   }
   return sum;
@@ -59,23 +65,25 @@ void main() {
   for (uint b = l; b < blocks; b += LANES) {
     uvec4 cw = C.v[b];
     uint rr = uint(R.v[b]);
-    for (uint gi = 0; gi < 4; ++gi) {
+    [[unroll]] for (uint gi = 0; gi < 4; ++gi) {
       uint word = cw[gi];
       uint rn = (rr >> (4 * gi)) & 15u;
-      uint rrep = (rn | (rn >= 8u ? 0xF0u : 0u)) * 0x01010101u; // r sign-extended per byte
       bool neg = rn >= 8u;
+      uint rrep = splat_byte(rn | (neg ? 0xF0u : 0u));
       uvec2 x = X.v[b * 4 + gi];
       acc += dotPacked4x8EXT(int(shi4_bytes(spread(word), rrep, neg)), int(x.x)) +
              dotPacked4x8EXT(int(shi4_bytes(spread(word >> 16), rrep, neg)), int(x.y));
     }
   }
-  for (uint o = LANES / 2; o >= 1; o >>= 1) acc += subgroupShuffleXor(acc, o);
+  acc = LANES == 16 ? subgroupClusteredAdd(acc, 16) : subgroupAdd(acc);
 
   uint n = U32(a8).v[1];
   float sparse = 0;
-  for (uint j = l; j < n; j += LANES)
-    sparse += float(weight_at(g, U32(a8).v[2 + j])) * F32(a8).v[34 + j];
-  for (uint o = LANES / 2; o >= 1; o >>= 1) sparse += subgroupShuffleXor(sparse, o);
+  if (n != 0) {
+    for (uint j = l; j < n; j += LANES)
+      sparse += float(weight_at(g, U32(a8).v[2 + j])) * F32(a8).v[34 + j];
+    sparse = LANES == 16 ? subgroupClusteredAdd(sparse, 16) : subgroupAdd(sparse);
+  }
 
   if (l == 0) {
     float sc = F32(a8).v[0];

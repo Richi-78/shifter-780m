@@ -1,101 +1,145 @@
 #version 460
 // Decode attention, GQA-shared: workgroup (KV head, CHUNK-position chunk)
 // handles all G = nh/nkv query heads of that KV head, so each K row and V
-// element is read once. Scores: thread pair (2j, 2j+1) scores position
-// chunk*CHUNK + j for every head, each thread reading one 256-byte half of the
-// key row in a single burst (all loads issued before use, so the wave's rows
-// are fetched once rather than evicted between small steps). Values: thread t
-// accumulates dims 2*(t%128), +1 over half t/128 of the chunk. Writes split-K
-// partials (max, sum, out[256]) per (head, chunk), merged by attn_merge.
+// element is read once.
+// RDNA3 optimizations:
+// - Coalesced 32-lane-per-key K reads: each lane holds 8 Q dims in FP32
+//   registers (zero LDS reads for Q) and loads one contiguous 16-byte H8
+//   (f16vec4 pair) per key row (512-byte coalesced burst across the wave32,
+//   4 key rows prefetched per step).
+// - Native V_FMA_MIX_F32 for both Q.K (FP32 Q * FP16 K) and P*V (FP32 P *
+//   FP16 V), zero unpackHalf2x16 conversions, full FP32 Q precision.
+// - exp2() with log2(e) folded into scale (direct hardware V_EXP_F32).
 #include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
   uint64_t q, kcache, vcache, part;
   uint nh, nkv, n, capacity, chunks;
 } p;
+
+struct H8 { f16vec4 a, b; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer F16V8 { H8 v[]; };
+
 const uint G = 8;
 const uint CHUNK = 128;
-shared float qs[G][256];
+const float LOG2E = 1.4426950408889634;
+const float LN2   = 0.6931471805599453;
+
 shared float pr[G][CHUNK];
 shared float red[G][8];
+shared float os[G][256];
+
 void main() {
   uint kvh = gl_WorkGroupID.x, chunk = gl_WorkGroupID.y, t = gl_LocalInvocationID.x;
-  uint sg = gl_SubgroupID;
-  for (uint h = 0; h < G; ++h) qs[h][t] = F32(p.q).v[(kvh * G + h) * 256 + t];
-  barrier();
-  uint j = t >> 1, hk = t & 1u;
-  uint pos = chunk * CHUNK + j;
-  float sc[G];
-  for (uint h = 0; h < G; ++h) sc[h] = 0;
-  if (pos < p.n) {
-    V4 K = V4(p.kcache + (uint64_t(kvh) * p.capacity + pos) * 512 + hk * 256);
-    uvec4 w[16];
-    for (uint i = 0; i < 16; ++i) w[i] = K.v[i];
-    for (uint i = 0; i < 16; ++i) {
-      vec2 k0 = unpackHalf2x16(w[i].x), k1 = unpackHalf2x16(w[i].y), k2 = unpackHalf2x16(w[i].z), k3 = unpackHalf2x16(w[i].w);
-      uint b = hk * 128 + i * 8;
-      for (uint h = 0; h < G; ++h)
-        sc[h] += qs[h][b] * k0.x + qs[h][b + 1] * k0.y + qs[h][b + 2] * k1.x + qs[h][b + 3] * k1.y +
-                 qs[h][b + 4] * k2.x + qs[h][b + 5] * k2.y + qs[h][b + 6] * k3.x + qs[h][b + 7] * k3.y;
+  uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+
+  // Each lane holds its 8 Q dims in FP32 registers for all G = 8 query heads.
+  vec4 qa[G], qb[G];
+  [[unroll]] for (uint h = 0; h < G; ++h) {
+    F4 Q4 = F4(p.q + uint64_t((kvh * G + h) * 256u + lane * 8u) * 4u);
+    qa[h] = Q4.v[0];
+    qb[h] = Q4.v[1];
+  }
+
+  F16V8 K = F16V8(p.kcache + uint64_t(kvh) * p.capacity * 512);
+  float mySc[G];
+  [[unroll]] for (uint h = 0; h < G; ++h) mySc[h] = -1e30;
+  uint pos0 = chunk * CHUNK + sg * 16u;
+  const float scale2 = (1.0 / 16.0) * LOG2E;
+
+  for (uint p0 = 0; p0 < 16u; p0 += 4u) {
+    H8 k[4];
+    [[unroll]] for (uint u = 0; u < 4u; ++u) {
+      uint pos = pos0 + p0 + u;
+      if (pos < p.n) k[u] = K.v[pos * 32u + lane];
+    }
+    [[unroll]] for (uint u = 0; u < 4u; ++u) {
+      uint pos = pos0 + p0 + u;
+      if (pos < p.n) {
+        f16vec4 ka = k[u].a, kb = k[u].b;
+        [[unroll]] for (uint h = 0; h < G; ++h) {
+          float s = fma(qa[h].x, float(ka.x), 0.0);
+          s = fma(qa[h].y, float(ka.y), s);
+          s = fma(qa[h].z, float(ka.z), s);
+          s = fma(qa[h].w, float(ka.w), s);
+          s = fma(qb[h].x, float(kb.x), s);
+          s = fma(qb[h].y, float(kb.y), s);
+          s = fma(qb[h].z, float(kb.z), s);
+          s = fma(qb[h].w, float(kb.w), s);
+          s = subgroupAdd(s) * scale2;
+          if (lane == p0 + u) mySc[h] = s;
+        }
+      }
     }
   }
-  for (uint h = 0; h < G; ++h) {
-    sc[h] = (sc[h] + subgroupShuffleXor(sc[h], 1)) * (1.0 / 16.0);
-    if (pos >= p.n) sc[h] = -1e30;
-  }
-  // Both threads of a pair hold the same score; only the even one counts.
+
   float m[G];
-  for (uint h = 0; h < G; ++h) {
-    float v = subgroupMax(sc[h]);
+  [[unroll]] for (uint h = 0; h < G; ++h) {
+    float v = subgroupMax(mySc[h]);
     if (subgroupElect()) red[h][sg] = v;
   }
   barrier();
-  for (uint h = 0; h < G; ++h) {
-    m[h] = red[h][0];
-    for (uint i = 1; i < gl_NumSubgroups; ++i) m[h] = max(m[h], red[h][i]);
+  [[unroll]] for (uint h = 0; h < G; ++h) {
+    float mh = red[h][0];
+    [[unroll]] for (uint i = 1; i < 8; ++i) mh = max(mh, red[h][i]);
+    m[h] = mh;
   }
   barrier();
-  for (uint h = 0; h < G; ++h) {
-    float e = (pos < p.n && hk == 0) ? exp(sc[h] - m[h]) : 0.0;
-    if (hk == 0) pr[h][j] = e;
+  uint j = sg * 16u + lane;
+  uint pos = chunk * CHUNK + j;
+  [[unroll]] for (uint h = 0; h < G; ++h) {
+    float e = (lane < 16u && pos < p.n) ? exp2(mySc[h] - m[h]) : 0.0;
+    if (lane < 16u) pr[h][j] = e;
     float s = subgroupAdd(e);
     if (subgroupElect()) red[h][sg] = s;
   }
   barrier();
 
   uint count = min(CHUNK, p.n - chunk * CHUNK);
-  U32 V = U32(p.vcache + (uint64_t(kvh) * p.capacity + chunk * CHUNK) * 512);
+  F16V2 V = F16V2(p.vcache + (uint64_t(kvh) * p.capacity + chunk * CHUNK) * 512);
   uint dp = t & 127u, hf = t >> 7;
   uint i0 = hf * (CHUNK / 2), i1 = min(count, i0 + CHUNK / 2);
   vec2 o[G];
-  for (uint h = 0; h < G; ++h) o[h] = vec2(0);
+  [[unroll]] for (uint h = 0; h < G; ++h) o[h] = vec2(0.0);
   uint i = i0;
   for (; i + 8 <= i1; i += 8) {
-    vec2 v[8];
-    for (uint k = 0; k < 8; ++k) v[k] = unpackHalf2x16(V.v[(i + k) * 128 + dp]);
-    for (uint h = 0; h < G; ++h)
-      for (uint k = 0; k < 8; ++k) o[h] += pr[h][i + k] * v[k];
+    f16vec2 v[8];
+    [[unroll]] for (uint k = 0; k < 8; ++k) v[k] = V.v[(i + k) * 128 + dp];
+    [[unroll]] for (uint h = 0; h < G; ++h) {
+      vec2 oh = o[h];
+      [[unroll]] for (uint k = 0; k < 8; ++k) {
+        float w = pr[h][i + k];
+        oh.x = fma(w, float(v[k].x), oh.x);
+        oh.y = fma(w, float(v[k].y), oh.y);
+      }
+      o[h] = oh;
+    }
   }
   for (; i < i1; ++i) {
-    vec2 v = unpackHalf2x16(V.v[i * 128 + dp]);
-    for (uint h = 0; h < G; ++h) o[h] += pr[h][i] * v;
+    f16vec2 v = V.v[i * 128 + dp];
+    [[unroll]] for (uint h = 0; h < G; ++h) {
+      float w = pr[h][i];
+      o[h].x = fma(w, float(v.x), o[h].x);
+      o[h].y = fma(w, float(v.y), o[h].y);
+    }
   }
   if (hf == 1)
-    for (uint h = 0; h < G; ++h) {
-      qs[h][2 * dp] = o[h].x;
-      qs[h][2 * dp + 1] = o[h].y;
+    [[unroll]] for (uint h = 0; h < G; ++h) {
+      os[h][2 * dp] = o[h].x;
+      os[h][2 * dp + 1] = o[h].y;
     }
   barrier();
   if (hf == 0)
-    for (uint h = 0; h < G; ++h) {
+    [[unroll]] for (uint h = 0; h < G; ++h) {
       F32 part = F32(p.part + (uint64_t(kvh * G + h) * p.chunks + chunk) * 258 * 4);
       if (t == 0) {
-        float l = 0;
-        for (uint k = 0; k < gl_NumSubgroups; ++k) l += red[h][k];
-        part.v[0] = m[h];
+        float l = 0.0;
+        [[unroll]] for (uint k = 0; k < 8; ++k) l += red[h][k];
+        part.v[0] = m[h] * LN2;
         part.v[1] = l;
       }
-      part.v[2 + 2 * dp] = o[h].x + qs[h][2 * dp];
-      part.v[3 + 2 * dp] = o[h].y + qs[h][2 * dp + 1];
+      part.v[2 + 2 * dp] = o[h].x + os[h][2 * dp];
+      part.v[3 + 2 * dp] = o[h].y + os[h][2 * dp + 1];
     }
 }
