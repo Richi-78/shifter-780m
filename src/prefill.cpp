@@ -31,11 +31,12 @@ struct CombineMoeNormPush { uint64_t x, yd, ys, wts, pos, normW, yn; uint32_t n,
 struct H512Push { uint64_t x, signs, y; uint32_t K; };
 struct GroupPush { uint64_t sel, cnt, off, tok, exp, pos, ind; uint32_t T, K, E, gxGu, gxDn, tm; };
 struct CombineMoePush { uint64_t x, yd, ys, wts, pos; uint32_t n, K; };
-struct ConvBPush { uint64_t x, w, ring, y; uint32_t C, qkHeads, dk, T, xStride; float eps; };
+struct ConvBPush { uint64_t x, w, ring, y, ringOut; uint32_t C, qkHeads, dk, T, xStride; float eps; };
 struct FaPush { uint64_t qh, kcache, vcache, gate, out; uint32_t nh, nkv, pos0, capacity, T, gateStride; };
 struct Bf16BPush { uint64_t w, x, y; uint32_t K, rows, T; };
 struct LogprobPush { uint64_t logits, out; uint32_t n, target, slot; };
 struct RecBPush { uint64_t qkv, ab, alog, dtb, state, out, normW, gate; uint32_t qkHeads, vHeads, T, C; float eps; };
+struct MtpPrepPush { uint64_t emb, hid, embW, hidW, out; uint32_t H, swapOrder; float eps; };
 constexpr uint32_t Rec = 4608;      // A8 record stride
 constexpr uint64_t WuBytes = 12288ull * 2048; // gathered outlier columns: rows x K of the largest INT8 projection
 constexpr uint32_t AttnGroup = 32;  // tokens per batched attention dispatch
@@ -75,6 +76,7 @@ void Model::alloc_batch() {
   region("wts", B * (E + 1) * 4);
   region("cnt", c.experts * 4);
   region("off", c.experts * 4);
+  region("actExp", c.experts * 4);
   region("ind", 6 * 4);
   region("rtok", B * E * 4);
   region("rexp", B * E * 4);
@@ -216,7 +218,7 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
     gpu_.dispatch(pipe_["gemm_bf16"], ab, (2 * c.linValueHeads + 63) / 64, (Tn + 63) / 64);
     gpu_.barrier();
     stamp("gdn.in");
-    ConvBPush cv{R("big"), addr(p + "gdn.convolution"), ring, R("conv"), C, c.linKeyHeads, 128, Tn, C, c.eps};
+    ConvBPush cv{R("big"), addr(p + "gdn.convolution"), ring, R("conv"), 0, C, c.linKeyHeads, 128, Tn, C, c.eps};
     gpu_.dispatch(pipe_["gdn_conv_b"], cv, C / 128);
     gpu_.barrier();
     stamp("gdn.conv");
@@ -427,6 +429,33 @@ std::vector<float> Model::prefill_logprobs(const std::vector<uint32_t> &ids,
   return std::move(lpOut_);
 }
 
+void Model::record_mtp_kv_batch(uint64_t embAddr, uint64_t hidAddr, uint32_t Tn, uint32_t mtpPos0) {
+  const auto &c = ck_.config();
+  const uint64_t BA = batch_.address;
+  auto R = [&](const char *n) { return BA + boff_[n]; };
+  const uint32_t H = c.hidden;
+  const uint32_t QW = (2 * c.heads + 2 * c.kvHeads) * 256;
+  MtpPrepPush mp{embAddr, hidAddr, addr(ck_.param_tensor("mtp/embedding_norm")),
+                 addr(ck_.param_tensor("mtp/hidden_norm")), R("gated"), H, 0u, c.eps};
+  gpu_.dispatch(pipe_["mtp_prep"], mp, Tn);
+  gpu_.barrier();
+  batch_linear("mtp.input_projection", R("gated"), Tn, R("tmp"), H);
+  gpu_.barrier();
+  NormPush nm{R("tmp"), addr(ck_.param_tensor("mtp/layers/0/input_norm")), R("xn"), 0, H, 1, c.eps};
+  gpu_.dispatch(pipe_["rmsnorm"], nm, Tn);
+  gpu_.barrier();
+  batch_linear("mtp.layers.0.attention.query", R("xn"), Tn, R("big"), QW);
+  gpu_.barrier();
+  uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2;
+  uint64_t kc = kv_.address + uint64_t(mtpKvLayer_) * 2 * kvBytes, vc = kc + kvBytes;
+  PrepPush pp{R("big"), addr(ck_.param_tensor("mtp/layers/0/attention/query_norm")),
+              addr(ck_.param_tensor("mtp/layers/0/attention/key_norm")), R("q"), kc, vc, 0,
+              c.heads, c.kvHeads, mtpPos0, opt_.capacity, c.rotaryDim, QW, c.eps, c.ropeTheta};
+  gpu_.dispatch(pipe_["attn_prep"], pp, c.heads + 2 * c.kvHeads, Tn);
+  gpu_.barrier();
+  stamp("mtp.kv");
+}
+
 // Consume `ids` from position(); the logits of the last one become current.
 void Model::prefill(const std::vector<uint32_t> &ids) {
   const auto &c = ck_.config();
@@ -500,6 +529,32 @@ void Model::prefill(const std::vector<uint32_t> &ids) {
         }
       }
       gpu_.begin();
+    }
+    if (mtpEnabled_) {
+      NormPush nm{batch_.address + boff_["x"], addr(ck_.param_tensor("text/final_norm")),
+                  batch_.address + boff_["attn_o"], 0, H, 1, c.eps};
+      gpu_.dispatch(pipe_["rmsnorm"], nm, Tn);
+      gpu_.barrier();
+      const uint64_t hidSrcOff = boff_["attn_o"];
+      if (pos_ == 0) {
+        uint32_t mtpCount = Tn - 1;
+        gpu_.copy(io_, ioEmbedOff_ + uint64_t(H) * 4, batch_, boff_["tmp"],
+                  uint64_t(mtpCount) * H * 4);
+        gpu_.barrier();
+        record_mtp_kv_batch(batch_.address + boff_["tmp"], batch_.address + hidSrcOff, mtpCount, 0);
+      } else {
+        gpu_.copy(io_, ioEmbedOff_, batch_, boff_["tmp"], uint64_t(Tn) * H * 4);
+        gpu_.copy(scratch_, off_["mtp_last_h"], batch_, boff_["xn"], uint64_t(H) * 4);
+        if (Tn > 1)
+          gpu_.copy(batch_, hidSrcOff, batch_, boff_["xn"] + uint64_t(H) * 4,
+                    uint64_t(Tn - 1) * H * 4);
+        gpu_.barrier();
+        record_mtp_kv_batch(batch_.address + boff_["tmp"], batch_.address + boff_["xn"], Tn,
+                            pos_ - 1);
+      }
+      gpu_.copy(batch_, hidSrcOff + uint64_t(Tn - 1) * H * 4, scratch_, off_["mtp_last_h"],
+                uint64_t(H) * 4);
+      gpu_.barrier();
     }
     if (last) {
       // Logits of the final token only, through the decode head.

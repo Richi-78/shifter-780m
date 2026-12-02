@@ -5,27 +5,34 @@
 
 namespace eng {
 
-uint32_t sample(std::span<const float> logits, const SampleParams &p, std::mt19937_64 &rng,
-                const std::unordered_set<uint32_t> &seen) {
+SparseDist sample_dist(std::span<const float> logits, std::span<const uint32_t> idMap,
+                       const SampleParams &p, const std::unordered_set<uint32_t> &seen) {
   const uint32_t n = uint32_t(logits.size());
-  auto value = [&](uint32_t i) {
+  const bool mapped = !idMap.empty();
+  auto tokId = [&](uint32_t i) -> uint32_t { return mapped ? idMap[i] : i; };
+  auto value = [&](uint32_t i) -> float {
     float v = logits[i];
-    if (p.presence != 0 && seen.count(i))
+    if (p.presence != 0 && seen.count(tokId(i)))
       v -= p.presence;
     return v;
   };
+  SparseDist out;
   if (p.temperature <= 0) {
-    uint32_t best = 0;
+    uint32_t best = tokId(0);
     float bv = value(0);
-    for (uint32_t i = 1; i < n; ++i)
-      if (float v = value(i); v > bv)
-        bv = v, best = i;
-    return best;
+    for (uint32_t i = 1; i < n; ++i) {
+      float v = value(i);
+      uint32_t tid = tokId(i);
+      if (v > bv || (v == bv && tid < best))
+        bv = v, best = tid;
+    }
+    out.items.push_back({best, 1.0});
+    return out;
   }
   uint32_t k = p.topK ? std::min(p.topK, n) : std::min<uint32_t>(n, 1024);
   std::vector<std::pair<float, uint32_t>> c(n);
   for (uint32_t i = 0; i < n; ++i)
-    c[i] = {value(i), i};
+    c[i] = {value(i), tokId(i)};
   std::partial_sort(c.begin(), c.begin() + k, c.end(), [](auto &a, auto &b) {
     return a.first > b.first || (a.first == b.first && a.second < b.second);
   });
@@ -48,15 +55,78 @@ uint32_t sample(std::span<const float> logits, const SampleParams &p, std::mt199
   if (p.minP > 0)
     while (keep > 1 && pr[keep - 1] < p.minP * pr[0])
       --keep;
-  std::uniform_real_distribution<double> u(0.0, 1.0);
   double total = 0;
   for (uint32_t i = 0; i < keep; ++i)
     total += pr[i];
-  double r = u(rng) * total;
+  out.items.reserve(keep);
   for (uint32_t i = 0; i < keep; ++i)
-    if ((r -= pr[i]) <= 0)
-      return c[i].second;
-  return c[keep - 1].second;
+    out.items.push_back({c[i].second, pr[i] / total});
+  return out;
+}
+
+uint32_t draw_dist(const SparseDist &d, std::mt19937_64 &rng) {
+  if (d.items.size() <= 1)
+    return d.items[0].first;
+  std::uniform_real_distribution<double> u(0.0, 1.0);
+  double r = u(rng);
+  for (const auto &[tok, pr] : d.items)
+    if ((r -= pr) <= 0.0)
+      return tok;
+  return d.items.back().first;
+}
+
+bool verify_sample(uint32_t tok, const SparseDist &q, const SparseDist &p,
+                   std::mt19937_64 &rng, uint32_t &correction) {
+  if (q.items.size() == 1 && p.items.size() == 1) {
+    if (tok == p.items[0].first)
+      return true;
+    correction = p.items[0].first;
+    return false;
+  }
+  auto prob_of = [](const SparseDist &d, uint32_t id) -> double {
+    for (const auto &[t, pr] : d.items)
+      if (t == id)
+        return pr;
+    return 0.0;
+  };
+  double pTok = prob_of(p, tok);
+  double qTok = prob_of(q, tok);
+  if (pTok >= qTok && pTok > 0.0)
+    return true;
+  if (qTok > 0.0) {
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    if (u(rng) * qTok < pTok)
+      return true;
+  }
+  // Rejected: resample from normalize(max(0, p - q)).
+  std::vector<std::pair<uint32_t, double>> res;
+  res.reserve(p.items.size());
+  double sum = 0.0;
+  for (const auto &[t, pr] : p.items) {
+    double diff = pr - prob_of(q, t);
+    if (diff > 0.0) {
+      res.push_back({t, diff});
+      sum += diff;
+    }
+  }
+  if (sum <= 1e-12) {
+    correction = draw_dist(p, rng);
+    return false;
+  }
+  std::uniform_real_distribution<double> u(0.0, sum);
+  double r = u(rng);
+  for (const auto &[t, pr] : res)
+    if ((r -= pr) <= 0.0) {
+      correction = t;
+      return false;
+    }
+  correction = res.back().first;
+  return false;
+}
+
+uint32_t sample(std::span<const float> logits, const SampleParams &p, std::mt19937_64 &rng,
+                const std::unordered_set<uint32_t> &seen) {
+  return draw_dist(sample_dist(logits, {}, p, seen), rng);
 }
 
 } // namespace eng

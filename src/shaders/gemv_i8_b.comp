@@ -1,0 +1,52 @@
+#version 460
+// Small-batch INT8-per-channel projection against BT A8 activation records:
+//   y[t][r] = (scale_t * sum_k W[r,k]*code_t[k] + sum_outliers W[r,c]*v_{t,c}) * scaleOut[r]
+// One row per 32-lane subgroup, four rows per workgroup. Reads each weight
+// word ONCE from memory and reuses it across all BT tokens in registers.
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint BT = 4;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t w, a8, scaleOut, out_;
+  uint K, rows, a8Stride, outStride;
+} p;
+
+void main() {
+  uint lane = gl_SubgroupInvocationID;
+  uint row = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+  if (row >= p.rows) return;
+  uint words = p.K / 16u;
+  uint64_t wRow = p.w + uint64_t(row) * p.K;
+  V4 W = V4(wRow);
+
+  int acc[BT];
+  [[unroll]] for (uint t = 0; t < BT; ++t) acc[t] = 0;
+
+  for (uint i = lane; i < words; i += 32u) {
+    uvec4 w = W.v[i];
+    [[unroll]] for (uint t = 0; t < BT; ++t) {
+      uvec4 x = V4(p.a8 + uint64_t(t) * p.a8Stride + A8_CODES).v[i];
+      acc[t] += dotPacked4x8EXT(int(w.x), int(x.x)) + dotPacked4x8EXT(int(w.y), int(x.y)) +
+                dotPacked4x8EXT(int(w.z), int(x.z)) + dotPacked4x8EXT(int(w.w), int(x.w));
+    }
+  }
+
+  float so = bf16_at(p.scaleOut, row);
+  [[unroll]] for (uint t = 0; t < BT; ++t) {
+    int a = subgroupAdd(acc[t]);
+    uint64_t a8 = p.a8 + uint64_t(t) * p.a8Stride;
+    uint n = U32(a8).v[1];
+    float sparse = 0.0;
+    if (lane < n) {
+      uint c = U32(a8).v[2u + lane];
+      sparse = float(I8(wRow).v[c]) * F32(a8).v[34u + lane];
+    }
+    sparse = subgroupAdd(sparse);
+    if (lane == 0u) {
+      float s = F32(a8).v[0];
+      F32(p.out_ + uint64_t(t) * p.outStride * 4u).v[row] = (float(a) * s + sparse) * so;
+    }
+  }
+}

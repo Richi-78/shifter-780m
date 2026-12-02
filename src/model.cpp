@@ -13,7 +13,7 @@ namespace eng {
 namespace {
 // Push-constant blocks; field order and types mirror the shaders (scalar layout).
 struct QuantPush { uint64_t x, signs, scaleIn, sel, scaleMap, tok, out; uint32_t K, xStride, rowBase, rowStride, outStride; };
-struct GemvI8Push { uint64_t w, a8, scaleOut, out; uint32_t K, rows, a8Stride, outStride; };
+struct GemvI8Push { uint64_t w, a8, scaleOut, out, sel; uint32_t K, rows, a8Stride, outStride; };
 struct GemvSqPush { uint64_t w, a8, scaleOut, out, sel; uint32_t K, rowsPerExpert, a8Stride, outStride; };
 struct GemvShi4Push { uint64_t w, corr, a8, scaleOut, out, sel; uint32_t K, rowsPerExpert, a8Stride, outStride; };
 struct NormPush { uint64_t x, w, y, gate; uint32_t n, offset; float eps; };
@@ -32,8 +32,13 @@ struct GemmPush { uint64_t w, a8, scaleOut, y, cnt, off, corr; uint32_t K, rows,
 struct H512Push { uint64_t x, signs, y; uint32_t K; };
 struct GroupPush { uint64_t sel, cnt, off, tok, exp, pos, ind; uint32_t T, K, E, gxGu, gxDn, tm; };
 struct CombineMoePush { uint64_t x, yd, ys, wts, pos; uint32_t n, K; };
-struct ConvBPush { uint64_t x, w, ring, y; uint32_t C, qkHeads, dk, T, xStride; float eps; };
+struct ConvBPush { uint64_t x, w, ring, y, ringOut; uint32_t C, qkHeads, dk, T, xStride; float eps; };
 struct RecBPush { uint64_t qkv, ab, alog, dtb, state, out, normW, gate; uint32_t qkHeads, vHeads, T, C; float eps; };
+struct MtpPrepPush { uint64_t emb, hid, embW, hidW, out; uint32_t H, swapOrder; float eps; };
+struct GemvI8BPush { uint64_t w, a8, scaleOut, out; uint32_t K, rows, a8Stride, outStride; };
+struct GemvSqBPush { uint64_t w, a8, scaleOut, out, actExp, cntBuf, offBuf; uint32_t K, rowsPerExpert, a8Stride, outStride, T; };
+struct RecSPush { uint64_t qkv, ab, alog, dtb, stateIn, stateOut, out, normW, gate; uint32_t qkHeads, vHeads, T, C, gateStride; float eps; };
+struct GroupSmallPush { uint64_t sel, cnt, off, tok, exp, pos, actExp, ind; uint32_t T, K, E, gxGu, gxDn; };
 
 constexpr uint32_t A8Stride = 4608; // 512-byte header + up to 4096 codes
 constexpr uint32_t A8Slots = 16;
@@ -60,7 +65,19 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   for (uint32_t bits : {4u, 5u, 6u})
     for (uint32_t lanes : {16u, 32u})
       pipe_["sq" + std::to_string(bits) + "_" + std::to_string(lanes)] =
-          mk("gemv_sq", sizeof(GemvSqPush), {bits, lanes});
+          mk("gemv_sq", sizeof(GemvSqPush), {bits, lanes, 0u});
+  pipe_["sq6_32_idx"] = mk("gemv_sq", sizeof(GemvSqPush), {6u, 32u, 1u});
+  pipe_["mtp_prep"] = mk("mtp_prep", sizeof(MtpPrepPush));
+  for (uint32_t bt = 2; bt <= MaxVerify; ++bt) {
+    pipe_["gemv_i8_b" + std::to_string(bt)] = mk("gemv_i8_b", sizeof(GemvI8BPush), {bt});
+    pipe_["attn_dec_b" + std::to_string(bt)] = mk("attn_dec_b", sizeof(AttnPush), {bt});
+  }
+  for (uint32_t bits : {4u, 5u, 6u})
+    for (uint32_t lanes : {16u, 32u})
+      pipe_["sqb" + std::to_string(bits) + "_" + std::to_string(lanes)] =
+          mk("gemv_sq_b", sizeof(GemvSqBPush), {bits, lanes, MaxVerify});
+  pipe_["gdn_rec_s"] = mk("gdn_rec_s", sizeof(RecSPush));
+  pipe_["group_small"] = mk("group_small", sizeof(GroupSmallPush));
   for (uint32_t lanes : {16u, 32u})
     pipe_["shi4_" + std::to_string(lanes)] = mk("gemv_shi4", sizeof(GemvShi4Push), {lanes});
   pipe_["rmsnorm"] = mk("rmsnorm", sizeof(NormPush));
@@ -104,6 +121,7 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
       c.hidden % 512 || c.topK + 1 > A8Slots)
     throw sq::Error("model geometry differs from the kernels' assumptions");
 
+  mtpEnabled_ = (opt_.mtp || opt_.specK > 0) && ck_.has_mtp();
   upload_weights();
 
   // Scratch regions.
@@ -133,18 +151,33 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   region("act", (c.topK + 1) * F * 4);
   region("yd", (c.topK + 1) * H * 4);
   region("lp", 32 * 4);
+  region("mtp_last_h", H * 4);
+  region("mtp_chain_h", H * 4);
+  region("mtp_emb", H * 4);
+  region("mtp_cat", 2 * H * 4);
   scratch_ = gpu_.alloc(at, "scratch");
 
   // Recurrent and attention state.
   uint32_t gdnLayers = 0, attnLayers = 0;
   for (bool full : c.fullAttention)
     (full ? attnLayers : gdnLayers)++;
+  gdnLayers_ = gdnLayers;
+  mtpKvLayer_ = attnLayers;
+  uint32_t totalKvLayers = attnLayers + (mtpEnabled_ ? 1u : 0u);
   uint64_t gdnBytes = uint64_t(c.linValueHeads) * 128 * 128 * 4 + 3 * 8192 * 4;
   uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2 * 2;
   state_ = gpu_.alloc(gdnLayers * gdnBytes, "gdn state");
-  kv_ = gpu_.alloc(attnLayers * kvBytes, "kv cache");
+  kv_ = gpu_.alloc(totalKvLayers * kvBytes, "kv cache");
+  if (mtpEnabled_) {
+    uint32_t C = 2 * c.linKeyHeads * 128 + c.linValueHeads * 128;
+    specState_ = gpu_.alloc(state_.size, "spec gdn backup");
+    specGdnQkv_ = gpu_.alloc(uint64_t(gdnLayers) * MaxVerify * C * 4, "spec gdn qkv");
+    specGdnAb_ = gpu_.alloc(uint64_t(gdnLayers) * MaxVerify * 2 * c.linValueHeads * 4, "spec gdn ab");
+    specHiddens_ = gpu_.alloc(uint64_t(MaxVerify) * H * 4, "spec hiddens");
+  }
+  uint64_t logitsRegion = uint64_t(mtpEnabled_ ? MaxVerify : 1u) * c.vocab * 4;
   ioLogitsOff_ = H * 4 + 256;
-  ioEmbedOff_ = (ioLogitsOff_ + uint64_t(c.vocab) * 4 + uint64_t(c.layers) * H * 4 + 4095) & ~uint64_t(4095);
+  ioEmbedOff_ = (ioLogitsOff_ + logitsRegion + uint64_t(c.layers) * H * 4 + 4095) & ~uint64_t(4095);
   io_ = gpu_.alloc_host(ioEmbedOff_ + uint64_t(opt_.chunk) * H * 4, "io");
   alloc_batch();
   if (opt_.a4 && opt_.a4hsa) {
@@ -181,6 +214,11 @@ Model::~Model() {
   gpu_.free(kv_);
   gpu_.free(io_);
   gpu_.free(batch_);
+  gpu_.free(mtpShortlist_);
+  gpu_.free(specState_);
+  gpu_.free(specGdnQkv_);
+  gpu_.free(specGdnAb_);
+  gpu_.free(specHiddens_);
 }
 
 void Model::upload_weights() {
@@ -211,6 +249,17 @@ void Model::upload_weights() {
     for (auto &n : ws)
       all.push_back(&m.weight(n));
   }
+  if (mtpEnabled_) {
+    for (const char *wname : {
+             "mtp.input_projection", "mtp.embedding_norm", "mtp.hidden_norm", "mtp.final_norm",
+             "mtp.layers.0.input_norm", "mtp.layers.0.post_attention_norm",
+             "mtp.layers.0.attention.query", "mtp.layers.0.attention.output",
+             "mtp.layers.0.attention.query_norm", "mtp.layers.0.attention.key_norm",
+             "mtp.layers.0.moe.router", "mtp.layers.0.moe.experts.0.gate",
+             "mtp.layers.0.moe.experts.0.down", "mtp.layers.0.moe.shared.gate",
+             "mtp.layers.0.moe.shared.down"})
+      all.push_back(&m.weight(wname));
+  }
   for (auto *w : all) {
     add(w->core), add(w->inputScale), add(w->outputScale), add(w->signs), add(w->corrections);
     if (opt_.a4 && w->codec == sq::Codec::SHI4P) {
@@ -228,6 +277,43 @@ void Model::upload_weights() {
       gpu_.upload(b, 0, map.data(), map.size() * 4);
       scaleMaps_[w.name] = b;
     }
+  if (mtpEnabled_) {
+    for (auto s : {"mtp.layers.0.moe.experts.0.gate", "mtp.layers.0.moe.experts.0.down"}) {
+      auto &w = m.weight(s);
+      auto map = expert_scale_rows(w);
+      vk::Buffer b = gpu_.alloc(map.size() * 4, "scale map");
+      gpu_.upload(b, 0, map.data(), map.size() * 4);
+      scaleMaps_[w.name] = b;
+    }
+    const auto &prop = m.mtp_proposal();
+    if (opt_.mtpVocab > 0 && opt_.mtpVocab < m.config().vocab && !prop.empty()) {
+      uint32_t target = std::min<uint32_t>(opt_.mtpVocab, uint32_t(prop.size()));
+      target = (target / 4u) * 4u;
+      std::vector<uint32_t> special;
+      for (uint32_t id : prop)
+        if (id >= 248000u && id < m.config().vocab)
+          special.push_back(id);
+      std::vector<uint8_t> seen(m.config().vocab, 0);
+      mtpVocabIds_.clear();
+      mtpVocabIds_.reserve(target);
+      for (uint32_t id : special) {
+        if (!seen[id] && mtpVocabIds_.size() < target) {
+          seen[id] = 1;
+          mtpVocabIds_.push_back(id);
+        }
+      }
+      for (uint32_t id : prop) {
+        if (mtpVocabIds_.size() >= target)
+          break;
+        if (id < m.config().vocab && !seen[id]) {
+          seen[id] = 1;
+          mtpVocabIds_.push_back(id);
+        }
+      }
+      mtpShortlist_ = gpu_.alloc(mtpVocabIds_.size() * 4, "mtp shortlist");
+      gpu_.upload(mtpShortlist_, 0, mtpVocabIds_.data(), mtpVocabIds_.size() * 4);
+    }
+  }
   // Place tensors in arenas of up to 1 GiB (exportable for HSA when A4 is on),
   // first-fit decreasing so little of each arena is left unused.
   const uint64_t cap = 1ull << 30;
@@ -373,7 +459,7 @@ void Model::record_linear_gemv(const sq::Weight &w, uint64_t out, uint32_t slotB
     uint64_t a8 = scratch_.address + off_["a8"] + uint64_t(slotBase + s) * A8Stride;
     if (w.codec == sq::Codec::I8) {
       GemvI8Push p{addr(w.core) + seg.begin * w.k, a8, addr(w.outputScale) + seg.begin * 2,
-                   out + seg.begin * 4, uint32_t(w.k), rows, 0, 0};
+                   out + seg.begin * 4, 0, uint32_t(w.k), rows, 0, 0};
       gpu_.dispatch(pipe_["gemv_i8"], p, (rows + 3) / 4);
     } else {
       GemvShi4Push p{addr(w.core) + seg.begin * (w.k / 2), addr(w.corrections) + seg.begin * (w.k / 16),
@@ -403,6 +489,10 @@ void Model::record_expert_gemv(const sq::Weight &w, uint64_t a8, uint64_t out, u
     GemvShi4Push p{addr(w.core), addr(w.corrections), a8, addr(w.outputScale), out, sel,
                    uint32_t(w.k), rows, A8Stride, outStride};
     gpu_.dispatch(pipe_["shi4_" + std::to_string(lanes)], p, rows / (4 * 32 / lanes), E);
+  } else if (w.codec == sq::Codec::I8) {
+    GemvI8Push p{addr(w.core), a8, addr(w.outputScale), out, sel,
+                 uint32_t(w.k), rows, A8Stride, outStride};
+    gpu_.dispatch(pipe_["gemv_i8"], p, (rows + 3) / 4, E);
   } else {
     GemvSqPush p{addr(w.core), a8, addr(w.outputScale), out, sel, uint32_t(w.k), rows, A8Stride,
                  outStride};
@@ -549,7 +639,7 @@ std::vector<float> Model::probe(const std::string &name, uint32_t expert,
   uint64_t outOff = uint64_t(w.k) * 4 + 256;
   if (w.codec == sq::Codec::I8) {
     GemvI8Push p{addr(w.core) + uint64_t(expert) * rows * w.k, S + off_["a8"],
-                 addr(w.outputScale) + uint64_t(expert) * rows * 2, io_.address + outOff,
+                 addr(w.outputScale) + uint64_t(expert) * rows * 2, io_.address + outOff, 0,
                  uint32_t(w.k), rows, 0, 0};
     gpu_.dispatch(pipe_["gemv_i8"], p, (rows + 3) / 4);
   } else {
@@ -590,17 +680,166 @@ std::vector<float> Model::layer_once(uint32_t layer, const std::vector<float> &x
   return out;
 }
 
+uint32_t Model::kv_slice_count() const {
+  const auto &c = ck_.config();
+  uint32_t attnLayers = 0;
+  for (bool full : c.fullAttention)
+    attnLayers += full;
+  return (attnLayers + (mtpEnabled_ ? 1u : 0u)) * 2 * c.kvHeads;
+}
+
+void Model::embed_token(uint32_t token, float *dst) const {
+  const auto &c = ck_.config();
+  if (token >= c.vocab)
+    throw sq::Error("token id out of range");
+  const uint32_t H = c.hidden;
+  const int8_t *row = reinterpret_cast<const int8_t *>(embed_) + uint64_t(token) * H;
+  const float so = embedScaleOut_[token];
+  for (uint32_t k = 0; k < H; ++k)
+    dst[k] = float(row[k]) * so * embedScaleIn_[k];
+}
+
+void Model::record_mtp_kv_single(uint64_t embAddr, uint64_t hidAddr, uint32_t mtpPos) {
+  const auto &c = ck_.config();
+  const uint64_t S = scratch_.address;
+  auto R = [&](const char *n) { return S + off_[n]; };
+  const uint32_t H = c.hidden;
+  MtpPrepPush mp{embAddr, hidAddr, addr(ck_.param_tensor("mtp/embedding_norm")),
+                 addr(ck_.param_tensor("mtp/hidden_norm")), R("mtp_cat"), H, 0u, c.eps};
+  gpu_.dispatch(pipe_["mtp_prep"], mp, 1);
+  gpu_.barrier();
+  record_linear("mtp.input_projection", R("mtp_cat"), R("tmp"), 0);
+  gpu_.barrier();
+  record_norm(R("tmp"), "mtp/layers/0/input_norm", R("xn"), H, 1, true);
+  gpu_.barrier();
+  record_linear("mtp.layers.0.attention.query", R("xn"), R("big"), 0);
+  gpu_.barrier();
+  uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2;
+  uint64_t kc = kv_.address + uint64_t(mtpKvLayer_) * 2 * kvBytes, vc = kc + kvBytes;
+  PrepPush pp{R("big"), addr(ck_.param_tensor("mtp/layers/0/attention/query_norm")),
+              addr(ck_.param_tensor("mtp/layers/0/attention/key_norm")), R("q"), kc, vc, 0,
+              c.heads, c.kvHeads, mtpPos, opt_.capacity, c.rotaryDim, 0, c.eps, c.ropeTheta};
+  gpu_.dispatch(pipe_["attn_prep"], pp, c.heads + 2 * c.kvHeads);
+  gpu_.barrier();
+}
+
+std::vector<float> Model::mtp_draft(uint32_t token, uint32_t mtpPos, bool useChainHidden,
+                                    bool useShortlist) {
+  if (!mtpEnabled_)
+    throw sq::Error("mtp_draft called with MTP disabled");
+  if (mtpPos >= opt_.capacity)
+    throw sq::Error("mtp context capacity exhausted");
+  const auto &c = ck_.config();
+  const uint32_t H = c.hidden, F = c.expertFf, E = c.topK;
+  const uint64_t S = scratch_.address;
+  auto R = [&](const char *n) { return S + off_[n]; };
+
+  std::vector<float> emb(H);
+  embed_token(token, emb.data());
+  std::memcpy(io_.map, emb.data(), H * 4);
+
+  const bool doShort = useShortlist && !mtpVocabIds_.empty();
+  const uint32_t outRows = doShort ? uint32_t(mtpVocabIds_.size()) : c.vocab;
+
+  gpu_.begin();
+  gpu_.copy(io_, 0, scratch_, off_["mtp_emb"], H * 4);
+  gpu_.barrier();
+
+  MtpPrepPush mp{R("mtp_emb"), R(useChainHidden ? "mtp_chain_h" : "mtp_last_h"),
+                 addr(ck_.param_tensor("mtp/embedding_norm")),
+                 addr(ck_.param_tensor("mtp/hidden_norm")), R("mtp_cat"), H, 0u, c.eps};
+  gpu_.dispatch(pipe_["mtp_prep"], mp, 1);
+  gpu_.barrier();
+  record_linear("mtp.input_projection", R("mtp_cat"), R("x"), 0);
+  gpu_.barrier();
+  record_norm(R("x"), "mtp/layers/0/input_norm", R("xn"), H, 1, true);
+  gpu_.barrier();
+
+  uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2;
+  uint64_t kc = kv_.address + uint64_t(mtpKvLayer_) * 2 * kvBytes, vc = kc + kvBytes;
+  record_linear("mtp.layers.0.attention.query", R("xn"), R("big"), 0);
+  gpu_.barrier();
+  PrepPush pp{R("big"), addr(ck_.param_tensor("mtp/layers/0/attention/query_norm")),
+              addr(ck_.param_tensor("mtp/layers/0/attention/key_norm")), R("q"), kc, vc, 0,
+              c.heads, c.kvHeads, mtpPos, opt_.capacity, c.rotaryDim, 0, c.eps, c.ropeTheta};
+  gpu_.dispatch(pipe_["attn_prep"], pp, c.heads + 2 * c.kvHeads);
+  gpu_.barrier();
+  uint32_t n = mtpPos + 1, chunks = (n + AttnChunk - 1) / AttnChunk;
+  AttnPush at{R("q"), kc, vc, R("part"), c.heads, c.kvHeads, n, opt_.capacity, chunks};
+  gpu_.dispatch(pipe_["attn_dec"], at, c.kvHeads, chunks);
+  gpu_.barrier();
+  MergePush mg{R("part"), R("big") + uint64_t(c.heads * 256 + c.kvHeads * 256) * 4, R("attn_o"),
+               chunks, n, 0, c.heads, AttnChunk};
+  gpu_.dispatch(pipe_["attn_merge"], mg, c.heads);
+  gpu_.barrier();
+  record_linear("mtp.layers.0.attention.output", R("attn_o"), R("tmp"), 0);
+  gpu_.barrier();
+
+  CombineNormPush cn{R("x"), R("tmp"), addr(ck_.param_tensor("mtp/layers/0/post_attention_norm")),
+                     R("xn"), H, 1, c.eps};
+  gpu_.dispatch(pipe_["combine_norm"], cn, 1);
+  gpu_.barrier();
+
+  Bf16Push rt{addr("mtp.layers.0.moe.router"), R("xn"), R("rlog"), H, c.experts + 1};
+  gpu_.dispatch(pipe_["gemv_bf16"], rt, (c.experts + 1 + 3) / 4);
+  gpu_.barrier();
+  TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E};
+  gpu_.dispatch(pipe_["topk"], tk, 1);
+  gpu_.barrier();
+
+  const sq::Weight &gw = ck_.weight("mtp.layers.0.moe.experts.0.gate");
+  const sq::Weight &dw = ck_.weight("mtp.layers.0.moe.experts.0.down");
+  const sq::Weight &sg = ck_.weight("mtp.layers.0.moe.shared.gate");
+  const sq::Weight &sd = ck_.weight("mtp.layers.0.moe.shared.down");
+  record_quant(R("xn"), addr(gw.signs), addr(gw.inputScale), R("sel"), H, 0, 0, 0, E,
+               scale_map(gw));
+  record_linear_quant(sg, R("xn"), E);
+  gpu_.barrier();
+  record_expert_gemv(gw, S + off_["a8"], R("gu"), 2 * F, E);
+  record_linear_gemv(sg, R("gu") + uint64_t(E) * 2 * F * 4, E);
+  gpu_.barrier();
+  record_quant(R("gu"), addr(dw.signs), addr(dw.inputScale), R("sel"), F, 2 * F, 0, 0, E,
+               scale_map(dw), true);
+  record_linear_quant(sd, R("gu") + uint64_t(E) * 2 * F * 4, E, true);
+  gpu_.barrier();
+  record_expert_gemv(dw, S + off_["a8"], R("yd"), H, E);
+  record_linear_gemv(sd, R("yd") + uint64_t(E) * H * 4, E);
+  gpu_.barrier();
+
+  CombineMoeNormPush cb{R("x"), R("yd"), 0, R("wts"), 0,
+                        addr(ck_.param_tensor("mtp/final_norm")), R("xn"), H, E, c.eps};
+  gpu_.dispatch(pipe_["combine_moe_norm"], cb, 1);
+  gpu_.barrier();
+  gpu_.copy(scratch_, off_["xn"], scratch_, off_["mtp_chain_h"], H * 4);
+
+  const sq::Weight &hw = ck_.weight("text.output_head");
+  record_quant(R("xn"), addr(hw.signs), addr(hw.inputScale), 0, H, 0, 0, 0, 1);
+  gpu_.barrier();
+  if (doShort) {
+    GemvSqPush hd{addr(hw.core), S + off_["a8"], addr(hw.outputScale), io_.address + ioLogitsOff_,
+                  mtpShortlist_.address, H, outRows, A8Stride, 0};
+    gpu_.dispatch(pipe_["sq6_32_idx"], hd, outRows / 4, 1);
+  } else {
+    GemvSqPush hd{addr(hw.core), S + off_["a8"], addr(hw.outputScale), io_.address + ioLogitsOff_,
+                  0, H, outRows, A8Stride, 0};
+    gpu_.dispatch(sq_pipe(hw), hd, outRows / 4, 1);
+  }
+  gpu_.host_barrier();
+  gpu_.submit_wait();
+
+  std::vector<float> logits(outRows);
+  std::memcpy(logits.data(), static_cast<const char *>(io_.map) + ioLogitsOff_,
+              uint64_t(outRows) * 4);
+  return logits;
+}
+
 void Model::snapshot(uint32_t slot, bool saveKv) {
   if (slot >= snapshots_.size())
     snapshots_.resize(slot + 1);
   auto &sn = snapshots_[slot];
   if (!sn.state.buffer)
     sn.state = gpu_.alloc(state_.size, "snapshot");
-  const auto &c = ck_.config();
-  uint32_t attnLayers = 0;
-  for (bool full : c.fullAttention)
-    attnLayers += full;
-  const uint32_t nSlices = attnLayers * 2 * c.kvHeads;
+  const uint32_t nSlices = kv_slice_count();
   const uint64_t sliceStride = uint64_t(opt_.capacity) * 256 * 2;
   const uint64_t sliceBytes = uint64_t(pos_) * 256 * 2;
   if (saveKv && pos_ > 0) {
@@ -610,16 +849,27 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
       sn.kv = gpu_.alloc(need, "snapshot kv");
     }
   }
+  const uint32_t H = ck_.config().hidden;
   gpu_.begin();
   gpu_.copy(state_, 0, sn.state, 0, state_.size);
   if (saveKv && pos_ > 0) {
     for (uint32_t s = 0; s < nSlices; ++s)
       gpu_.copy(kv_, uint64_t(s) * sliceStride, sn.kv, uint64_t(s) * sliceBytes, sliceBytes);
   }
+  if (mtpEnabled_ && pos_ > 0) {
+    gpu_.copy(scratch_, off_["mtp_last_h"], io_, 0, H * 4);
+    gpu_.host_barrier();
+  }
   gpu_.submit_wait();
   sn.pos = pos_;
   sn.hasKv = saveKv && pos_ > 0;
   sn.logits = lastLogits_;
+  if (mtpEnabled_ && pos_ > 0) {
+    sn.lastHidden.resize(H);
+    std::memcpy(sn.lastHidden.data(), io_.map, H * 4);
+  } else {
+    sn.lastHidden.clear();
+  }
   sn.valid = true;
 }
 
@@ -627,19 +877,20 @@ bool Model::restore(uint32_t slot) {
   if (slot >= snapshots_.size() || !snapshots_[slot].valid)
     return false;
   auto &sn = snapshots_[slot];
-  const auto &c = ck_.config();
-  uint32_t attnLayers = 0;
-  for (bool full : c.fullAttention)
-    attnLayers += full;
-  const uint32_t nSlices = attnLayers * 2 * c.kvHeads;
+  const uint32_t nSlices = kv_slice_count();
   const uint64_t sliceStride = uint64_t(opt_.capacity) * 256 * 2;
   const uint64_t sliceBytes = uint64_t(sn.pos) * 256 * 2;
+  const uint32_t H = ck_.config().hidden;
+  if (mtpEnabled_ && sn.lastHidden.size() == H)
+    std::memcpy(io_.map, sn.lastHidden.data(), H * 4);
   gpu_.begin();
   gpu_.copy(sn.state, 0, state_, 0, state_.size);
   if (sn.hasKv && sn.pos > 0) {
     for (uint32_t s = 0; s < nSlices; ++s)
       gpu_.copy(sn.kv, uint64_t(s) * sliceBytes, kv_, uint64_t(s) * sliceStride, sliceBytes);
   }
+  if (mtpEnabled_ && sn.lastHidden.size() == H)
+    gpu_.copy(io_, 0, scratch_, off_["mtp_last_h"], H * 4);
   gpu_.submit_wait();
   // KV entries at positions >= sn.pos are stale but never read: attention
   // only covers [0, pos] and each step overwrites its own position.
@@ -657,7 +908,7 @@ struct KvSnapHeader {
   uint32_t pos;
   uint32_t nSlices;
   uint32_t logitsCount;
-  uint32_t reserved;
+  uint32_t hiddenCount; // 0 if no MTP lastHidden, else hidden_size
 };
 constexpr char kKvSnapMagic[8] = {'S', 'H', 'F', 'T', 'K', 'V', '0', '1'};
 } // namespace
@@ -667,11 +918,7 @@ bool Model::save_snapshot(uint32_t slot, const std::filesystem::path &path) {
       snapshots_[slot].pos == 0)
     return false;
   auto &sn = snapshots_[slot];
-  const auto &c = ck_.config();
-  uint32_t attnLayers = 0;
-  for (bool full : c.fullAttention)
-    attnLayers += full;
-  const uint32_t nSlices = attnLayers * 2 * c.kvHeads;
+  const uint32_t nSlices = kv_slice_count();
   const uint64_t kvBytes = uint64_t(nSlices) * sn.pos * 256 * 2;
   if (sn.kv.size < kvBytes)
     return false;
@@ -693,6 +940,7 @@ bool Model::save_snapshot(uint32_t slot, const std::filesystem::path &path) {
   hdr.pos = sn.pos;
   hdr.nSlices = nSlices;
   hdr.logitsCount = uint32_t(sn.logits.size());
+  hdr.hiddenCount = uint32_t(sn.lastHidden.size());
   out.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
 
   constexpr std::size_t kChunk = 16u << 20;
@@ -715,6 +963,10 @@ bool Model::save_snapshot(uint32_t slot, const std::filesystem::path &path) {
   if (!sn.logits.empty()) {
     out.write(reinterpret_cast<const char *>(sn.logits.data()),
               std::streamsize(sn.logits.size() * sizeof(float)));
+  }
+  if (!sn.lastHidden.empty()) {
+    out.write(reinterpret_cast<const char *>(sn.lastHidden.data()),
+              std::streamsize(sn.lastHidden.size() * sizeof(float)));
   }
   out.flush();
   if (!out) {
@@ -741,18 +993,18 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
     return false;
 
   const auto &c = ck_.config();
-  uint32_t attnLayers = 0;
-  for (bool full : c.fullAttention)
-    attnLayers += full;
-  const uint32_t nSlices = attnLayers * 2 * c.kvHeads;
+  const uint32_t nSlices = kv_slice_count();
+  const uint32_t needHidden = mtpEnabled_ ? c.hidden : 0u;
   if (hdr.modelSize != ck_.file_size() || hdr.stateBytes != state_.size ||
       hdr.nSlices != nSlices || hdr.pos == 0 || hdr.pos >= opt_.capacity ||
       hdr.kvBytes != uint64_t(nSlices) * hdr.pos * 256 * 2 ||
-      (hdr.logitsCount != 0 && hdr.logitsCount != c.vocab))
+      (hdr.logitsCount != 0 && hdr.logitsCount != c.vocab) ||
+      hdr.hiddenCount != needHidden)
     return false;
 
   std::error_code ec;
-  uint64_t expectedSize = sizeof(hdr) + hdr.stateBytes + hdr.kvBytes + uint64_t(hdr.logitsCount) * 4;
+  uint64_t expectedSize = sizeof(hdr) + hdr.stateBytes + hdr.kvBytes +
+                          uint64_t(hdr.logitsCount) * 4 + uint64_t(hdr.hiddenCount) * 4;
   if (std::filesystem::file_size(path, ec) != expectedSize || ec)
     return false;
 
@@ -787,9 +1039,16 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
     if (!in)
       return false;
   }
+  std::vector<float> lastHidden(hdr.hiddenCount);
+  if (hdr.hiddenCount) {
+    in.read(reinterpret_cast<char *>(lastHidden.data()), std::streamsize(hdr.hiddenCount * sizeof(float)));
+    if (!in)
+      return false;
+  }
   sn.pos = hdr.pos;
   sn.hasKv = true;
   sn.logits = std::move(logits);
+  sn.lastHidden = std::move(lastHidden);
   sn.valid = true;
   return true;
 }
@@ -803,13 +1062,9 @@ std::vector<float> Model::step(uint32_t token, int stopAfter) {
   const auto &c = ck_.config();
   if (pos_ >= opt_.capacity)
     throw sq::Error("context capacity exhausted");
-  if (token >= c.vocab)
-    throw sq::Error("token id out of range");
   const uint32_t H = c.hidden;
   std::vector<float> x(H);
-  const int8_t *row = reinterpret_cast<const int8_t *>(embed_) + uint64_t(token) * H;
-  for (uint32_t k = 0; k < H; ++k)
-    x[k] = float(row[k]) * embedScaleOut_[token] * embedScaleIn_[k];
+  embed_token(token, x.data());
   std::memcpy(io_.map, x.data(), H * 4);
 
   const uint64_t S = scratch_.address;
@@ -818,8 +1073,10 @@ std::vector<float> Model::step(uint32_t token, int stopAfter) {
   stamp("start");
   gpu_.copy(io_, 0, scratch_, off_["x"], H * 4);
   gpu_.barrier();
+  if (mtpEnabled_ && pos_ > 0 && stopAfter < 0)
+    record_mtp_kv_single(S + off_["x"], S + off_["mtp_last_h"], pos_ - 1);
   uint32_t last = stopAfter >= 0 ? uint32_t(stopAfter) : c.layers - 1;
-  const uint64_t traceOff = H * 4 + 256 + uint64_t(c.vocab) * 4;
+  const uint64_t traceOff = ioLogitsOff_ + uint64_t(mtpEnabled_ ? MaxVerify : 1u) * c.vocab * 4;
   for (uint32_t i = 0; i <= last; ++i) {
     uint64_t nextW = (i < last) ? addr(ck_.param_tensor(L(i + 1) + "input_norm")) : 0;
     record_layer(i, i > 0, nextW);
@@ -831,6 +1088,8 @@ std::vector<float> Model::step(uint32_t token, int stopAfter) {
     gpu_.copy(scratch_, off_["x"], io_, 0, H * 4);
   } else {
     record_head();
+    if (mtpEnabled_)
+      gpu_.copy(scratch_, off_["xn"], scratch_, off_["mtp_last_h"], H * 4);
     stamp("head");
   }
   gpu_.host_barrier();

@@ -1,0 +1,162 @@
+#version 460
+// Small-batch decode attention for BT tokens at positions [pos0 .. pos0+BT-1]:
+// GQA-shared, reading each K and V row ONCE from memory across all BT*G
+// query heads with causal mask (pos <= pos0 + t).
+// Low-VGPR design: scores/m/l live in LDS so occupancy stays high (zero spills).
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint BT = 4;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t q, kcache, vcache, part;
+  uint nh, nkv, pos0, capacity, chunks;
+} p;
+
+struct H8 { f16vec4 a, b; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer F16V8 { H8 v[]; };
+
+const uint G = 8;
+const uint CHUNK = 128;
+const float LOG2E = 1.4426950408889634;
+const float LN2   = 0.6931471805599453;
+
+shared float pr[BT][G][CHUNK];
+shared float mS[BT][G];
+shared float lS[BT][G];
+shared float red[G][8];
+shared float os[G][256];
+
+void main() {
+  uint kvh = gl_WorkGroupID.x, chunk = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  uint nMax = p.pos0 + BT;
+  uint chunkBase = chunk * CHUNK;
+  if (chunkBase >= nMax) return;
+
+  F16V8 K = F16V8(p.kcache + uint64_t(kvh) * p.capacity * 512);
+  uint pos0 = chunkBase + sg * 16u;
+  const float scale2 = (1.0 / 16.0) * LOG2E;
+
+  // Pass 1: stream K ONCE, compute Q.K into pr[t][h][j] directly (zero mySc VGPRs).
+  for (uint p0 = 0; p0 < 16u; p0 += 4u) {
+    H8 k[4];
+    [[unroll]] for (uint u = 0; u < 4u; ++u) {
+      uint pos = pos0 + p0 + u;
+      if (pos < nMax) k[u] = K.v[pos * 32u + lane];
+    }
+    for (uint t = 0; t < BT; ++t) {
+      uint nTok = p.pos0 + t + 1u;
+      uint64_t qTokBase = p.q + uint64_t(t) * p.nh * 256u * 4u;
+      [[unroll]] for (uint h = 0; h < G; ++h) {
+        F4 Q4 = F4(qTokBase + uint64_t((kvh * G + h) * 256u + lane * 8u) * 4u);
+        vec4 qa = Q4.v[0], qb = Q4.v[1];
+        [[unroll]] for (uint u = 0; u < 4u; ++u) {
+          uint pos = pos0 + p0 + u;
+          float sc = -1e30;
+          if (pos < nTok) {
+            f16vec4 ka = k[u].a, kb = k[u].b;
+            float s = fma(qa.x, float(ka.x), 0.0);
+            s = fma(qa.y, float(ka.y), s);
+            s = fma(qa.z, float(ka.z), s);
+            s = fma(qa.w, float(ka.w), s);
+            s = fma(qb.x, float(kb.x), s);
+            s = fma(qb.y, float(kb.y), s);
+            s = fma(qb.z, float(kb.z), s);
+            s = fma(qb.w, float(kb.w), s);
+            sc = subgroupAdd(s) * scale2;
+          }
+          if (lane == 0u) pr[t][h][sg * 16u + p0 + u] = sc;
+        }
+      }
+    }
+  }
+  barrier();
+
+  // Pass 2: softmax per token t in LDS.
+  uint j = sg * 16u + lane;
+  uint pos = chunkBase + j;
+  for (uint t = 0; t < BT; ++t) {
+    uint nTok = p.pos0 + t + 1u;
+    [[unroll]] for (uint h = 0; h < G; ++h) {
+      float sc = (lane < 16u) ? pr[t][h][j] : -1e30;
+      float v = subgroupMax(sc);
+      if (subgroupElect()) red[h][sg] = v;
+    }
+    barrier();
+    [[unroll]] for (uint h = 0; h < G; ++h) {
+      float mh = red[h][0];
+      [[unroll]] for (uint i = 1; i < 8; ++i) mh = max(mh, red[h][i]);
+      if (tid == 0u) mS[t][h] = mh;
+      float sc = (lane < 16u) ? pr[t][h][j] : -1e30;
+      float e = (lane < 16u && pos < nTok) ? exp2(sc - mh) : 0.0;
+      if (lane < 16u) pr[t][h][j] = e;
+      float s = subgroupAdd(e);
+      if (subgroupElect()) red[h][sg] = s;
+    }
+    barrier();
+    if (tid < G) {
+      float l = 0.0;
+      [[unroll]] for (uint k = 0; k < 8; ++k) l += red[tid][k];
+      lS[t][tid] = l;
+    }
+    barrier();
+  }
+
+  // Pass 3: stream V ONCE across all BT*G heads.
+  uint count = min(CHUNK, nMax - chunkBase);
+  F16V2 V = F16V2(p.vcache + (uint64_t(kvh) * p.capacity + chunkBase) * 512);
+  uint dp = tid & 127u, hf = tid >> 7;
+  uint i0 = hf * (CHUNK / 2u), i1 = min(count, i0 + CHUNK / 2u);
+  vec2 o[BT][G];
+  [[unroll]] for (uint t = 0; t < BT; ++t)
+    [[unroll]] for (uint h = 0; h < G; ++h) o[t][h] = vec2(0.0);
+
+  uint i = i0;
+  for (; i + 4u <= i1; i += 4u) {
+    f16vec2 v[4];
+    [[unroll]] for (uint k = 0; k < 4u; ++k) v[k] = V.v[(i + k) * 128u + dp];
+    [[unroll]] for (uint t = 0; t < BT; ++t) {
+      [[unroll]] for (uint h = 0; h < G; ++h) {
+        vec2 oh = o[t][h];
+        [[unroll]] for (uint k = 0; k < 4u; ++k) {
+          float w = pr[t][h][i + k];
+          oh.x = fma(w, float(v[k].x), oh.x);
+          oh.y = fma(w, float(v[k].y), oh.y);
+        }
+        o[t][h] = oh;
+      }
+    }
+  }
+  for (; i < i1; ++i) {
+    f16vec2 v = V.v[i * 128u + dp];
+    [[unroll]] for (uint t = 0; t < BT; ++t)
+      [[unroll]] for (uint h = 0; h < G; ++h) {
+        float w = pr[t][h][i];
+        o[t][h].x = fma(w, float(v.x), o[t][h].x);
+        o[t][h].y = fma(w, float(v.y), o[t][h].y);
+      }
+  }
+
+  for (uint t = 0; t < BT; ++t) {
+    if (hf == 1u) {
+      [[unroll]] for (uint h = 0; h < G; ++h) {
+        os[h][2u * dp] = o[t][h].x;
+        os[h][2u * dp + 1u] = o[t][h].y;
+      }
+    }
+    barrier();
+    if (hf == 0u) {
+      [[unroll]] for (uint h = 0; h < G; ++h) {
+        F32 part = F32(p.part + ((uint64_t(t) * p.nh + kvh * G + h) * p.chunks + chunk) * 258u * 4u);
+        if (tid == 0u) {
+          part.v[0] = mS[t][h] * LN2;
+          part.v[1] = lS[t][h];
+        }
+        part.v[2u + 2u * dp]      = o[t][h].x + os[h][2u * dp];
+        part.v[2u + 2u * dp + 1u] = o[t][h].y + os[h][2u * dp + 1u];
+      }
+    }
+    barrier();
+  }
+}

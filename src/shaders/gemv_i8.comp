@@ -8,7 +8,7 @@
 layout(local_size_x = 128) in;
 
 layout(push_constant, scalar) uniform P {
-  uint64_t w, a8, scaleOut, out_;
+  uint64_t w, a8, scaleOut, out_, sel;
   uint K, rows, a8Stride, outStride;
 } p;
 
@@ -16,9 +16,12 @@ void main() {
   uint lane = gl_SubgroupInvocationID;
   uint row = gl_WorkGroupID.x * 4 + gl_SubgroupID;
   if (row >= p.rows) return;
-  uint64_t a8 = p.a8 + uint64_t(gl_WorkGroupID.y) * p.a8Stride;
+  uint slot = gl_WorkGroupID.y;
+  uint expert = p.sel != 0 ? U32(p.sel).v[slot] : 0u;
+  uint64_t g = uint64_t(expert) * p.rows + row;
+  uint64_t a8 = p.a8 + uint64_t(slot) * p.a8Stride;
   uint words = p.K / 16; // uvec4 per row
-  V4 W = V4(p.w + uint64_t(row) * p.K);
+  V4 W = V4(p.w + g * p.K);
   V4 X = V4(a8 + A8_CODES);
   int acc = 0;
   for (uint i = lane; i < words; i += 32) {
@@ -31,12 +34,12 @@ void main() {
   float sparse = 0;
   if (lane < n) {
     uint c = U32(a8).v[2 + lane];
-    sparse = float(I8(p.w + uint64_t(row) * p.K).v[c]) * F32(a8).v[34 + lane];
+    sparse = float(I8(p.w + g * p.K).v[c]) * F32(a8).v[34 + lane];
   }
   sparse = subgroupAdd(sparse);
   if (lane == 0) {
     float s = F32(a8).v[0];
-    F32(p.out_ + uint64_t(gl_WorkGroupID.y) * p.outStride * 4).v[row] =
-        (float(acc) * s + sparse) * bf16_at(p.scaleOut, row);
+    F32(p.out_ + uint64_t(slot) * p.outStride * 4).v[row] =
+        (float(acc) * s + sparse) * bf16_at(p.scaleOut, uint(g));
   }
 }

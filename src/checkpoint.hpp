@@ -65,6 +65,8 @@ public:
   Checkpoint &operator=(const Checkpoint &) = delete;
 
   const Config &config() const { return config_; }
+  bool has_mtp() const { return hasMtp_; }
+  const std::vector<uint32_t> &mtp_proposal() const { return mtpProposal_; }
   Bytes tensor(const std::string &name) const; // by model-map storage name
   bool has_tensor(const std::string &name) const { return storage_.count(name) != 0; }
   const Weight &weight(const std::string &name) const;
@@ -96,6 +98,8 @@ private:
   std::map<std::string, std::vector<Part>> params_;
   std::map<std::string, std::string> paramTensor_;
   Config config_;
+  bool hasMtp_ = false;
+  std::vector<uint32_t> mtpProposal_;
 };
 
 } // namespace sq

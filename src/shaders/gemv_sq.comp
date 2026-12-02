@@ -14,6 +14,7 @@
 layout(local_size_x = 128) in;
 layout(constant_id = 0) const uint BITS = 4;
 layout(constant_id = 1) const uint LANES = 32;
+layout(constant_id = 2) const uint INDEXED = 0;
 
 layout(push_constant, scalar) uniform P {
   uint64_t w, a8, scaleOut, out_, sel;
@@ -86,8 +87,13 @@ void main() {
   uint r = (gl_WorkGroupID.x * 4 + gl_SubgroupID) * (32 / LANES) + sub;
   if (r >= p.rowsPerExpert) return;
   uint slot = gl_WorkGroupID.y;
-  uint expert = p.sel != 0 ? U32(p.sel).v[slot] : slot;
-  uint64_t g = uint64_t(expert) * p.rowsPerExpert + r;
+  uint64_t g;
+  if (INDEXED != 0u) {
+    g = uint64_t(U32(p.sel).v[r]);
+  } else {
+    uint expert = p.sel != 0 ? U32(p.sel).v[slot] : slot;
+    g = uint64_t(expert) * p.rowsPerExpert + r;
+  }
   uint blocks = p.K / 32;
   uint64_t rowBase = g * blocks * BB;
   uint64_t a8 = p.a8 + uint64_t(slot) * p.a8Stride;

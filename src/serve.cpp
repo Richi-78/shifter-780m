@@ -1,25 +1,27 @@
 // Stdio worker for serve.py: one JSON request per input line, JSON replies.
-//   {"op":"info"}                         -> {"vocab":..,"capacity":..,"pos":..}
+//   {"op":"info"}                         -> {"vocab":..,"capacity":..,"pos":..,"spec_k":..}
 //   {"op":"reset"}
 //   {"op":"snapshot","slot":0,"kv":false} / {"op":"restore","slot":0} -> {"ok":bool,"pos":..}
 //   {"op":"save_snapshot","slot":0,"path":"..."} / {"op":"load_snapshot","slot":0,"path":"..."} -> {"ok":bool}
 //   {"op":"feed","ids":[...]}             -> {"pos":..}  (consumes the tokens)
 //   {"op":"begin","stop":[ids],"temperature":..,"top_k":..,"top_p":..,
 //    "min_p":..,"presence_penalty":..,"seed":..}  -> sampling for a request
-//   {"op":"next"} -> {"tok":id,"consumed":bool,"pos":..}: samples from the
-//        current logits and consumes the token unless it is a stop token
-//        (or the context is full).
+//   {"op":"next"} -> {"tok":id,"consumed":bool,"pos":..}
+//   {"op":"next_spec","max":N} -> {"toks":[...],"consumed":[...],"pos":..,"drafted":..,"accepted":..}
 #include "serve.hpp"
 
 #include "sampler.hpp"
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <unordered_set>
+#include <vector>
 
 namespace eng {
 
@@ -37,7 +39,9 @@ int serve_stdio(Model &m) {
   std::mt19937_64 rng(0x5eed);
   SampleParams sp;
   std::unordered_set<uint32_t> stop, seen;
-  reply({{"ready", true}, {"vocab", m.config().vocab}, {"capacity", m.capacity()}});
+  std::optional<uint32_t> pendingTok;
+  reply({{"ready", true}, {"vocab", m.config().vocab}, {"capacity", m.capacity()},
+         {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()}});
   while (std::getline(std::cin, line)) {
     if (line.empty())
       continue;
@@ -45,9 +49,11 @@ int serve_stdio(Model &m) {
       json r = json::parse(line);
       std::string op = r.value("op", "");
       if (op == "info") {
-        reply({{"vocab", m.config().vocab}, {"capacity", m.capacity()}, {"pos", m.position()}});
+        reply({{"vocab", m.config().vocab}, {"capacity", m.capacity()},
+               {"pos", m.position()}, {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()}});
       } else if (op == "reset") {
         m.reset();
+        pendingTok.reset();
         reply({{"pos", m.position()}});
       } else if (op == "snapshot") {
         bool kv = r.value("kv", false);
@@ -55,6 +61,7 @@ int serve_stdio(Model &m) {
         reply({{"ok", true}, {"pos", m.position()}, {"kv", kv}});
       } else if (op == "restore") {
         bool ok = m.restore(r.value("slot", 0u));
+        pendingTok.reset();
         reply({{"ok", ok}, {"pos", m.position()}});
       } else if (op == "save_snapshot") {
         bool ok = m.save_snapshot(r.value("slot", 0u), r.at("path").get<std::string>());
@@ -66,6 +73,7 @@ int serve_stdio(Model &m) {
         auto ids = r["ids"].get<std::vector<uint32_t>>();
         if (m.position() + ids.size() > m.capacity())
           throw std::runtime_error("context capacity exceeded");
+        pendingTok.reset();
         auto t0 = std::chrono::steady_clock::now();
         m.prefill(ids);
         double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -84,12 +92,19 @@ int serve_stdio(Model &m) {
           for (auto &t : r["stop"])
             stop.insert(t.get<uint32_t>());
         seen.clear();
+        pendingTok.reset();
         reply({{"ok", true}});
       } else if (op == "next") {
         const auto &logits = m.current_logits();
         if (logits.empty())
           throw std::runtime_error("next before any feed");
-        uint32_t tok = sample(logits, sp, rng, seen);
+        uint32_t tok;
+        if (pendingTok) {
+          tok = *pendingTok;
+          pendingTok.reset();
+        } else {
+          tok = sample(logits, sp, rng, seen);
+        }
         seen.insert(tok);
         bool consumed = false;
         if (!stop.count(tok) && m.position() < m.capacity()) {
@@ -97,6 +112,111 @@ int serve_stdio(Model &m) {
           consumed = true;
         }
         reply({{"tok", tok}, {"consumed", consumed}, {"pos", m.position()}});
+      } else if (op == "next_spec") {
+        const auto &logits = m.current_logits();
+        if (logits.empty())
+          throw std::runtime_error("next_spec before any feed");
+        uint32_t maxNew = r.value("max", 16u);
+        if (maxNew == 0) {
+          reply({{"toks", json::array()}, {"consumed", json::array()},
+                 {"pos", m.position()}, {"drafted", 0}, {"accepted", 0}});
+          continue;
+        }
+        uint32_t tok0;
+        if (pendingTok) {
+          tok0 = *pendingTok;
+          pendingTok.reset();
+        } else {
+          tok0 = sample(logits, sp, rng, seen);
+        }
+        seen.insert(tok0);
+        if (stop.count(tok0) || m.position() >= m.capacity()) {
+          reply({{"toks", {tok0}}, {"consumed", {false}},
+                 {"pos", m.position()}, {"drafted", 0}, {"accepted", 0}});
+          continue;
+        }
+        uint32_t remCap = m.capacity() - m.position();
+        uint32_t K = 0;
+        if (m.spec_k() > 0 && m.position() > 0 && maxNew > 1 && remCap > 1)
+          K = std::min({m.spec_k(), Model::MaxVerify - 1, maxNew - 1, remCap - 1});
+        if (K == 0) {
+          m.step(tok0);
+          reply({{"toks", {tok0}}, {"consumed", {true}},
+                 {"pos", m.position()}, {"drafted", 0}, {"accepted", 0}});
+          continue;
+        }
+
+        // Draft K tokens with MTP.
+        std::vector<uint32_t> batch{tok0};
+        batch.reserve(1 + K);
+        std::vector<SparseDist> draftDists;
+        draftDists.reserve(K);
+        auto draftSeen = seen;
+        uint32_t cur = tok0;
+        const auto &sl = m.mtp_shortlist();
+        const bool useShort = !sl.empty();
+        std::span<const uint32_t> idMap = useShort ? std::span<const uint32_t>(sl)
+                                                   : std::span<const uint32_t>{};
+        for (uint32_t d = 0; d < K; ++d) {
+          auto dl = m.mtp_draft(cur, m.position() - 1 + d, d > 0, useShort);
+          auto q = sample_dist(dl, idMap, sp, draftSeen);
+          uint32_t dtok = draw_dist(q, rng);
+          draftDists.push_back(std::move(q));
+          batch.push_back(dtok);
+          draftSeen.insert(dtok);
+          cur = dtok;
+          if (stop.count(dtok))
+            break;
+        }
+        const uint32_t drafted = uint32_t(batch.size() - 1);
+
+        // Verify all tokens in one GPU submission.
+        std::vector<std::vector<float>> tlogits;
+        m.verify_forward(batch, tlogits);
+
+        std::vector<uint32_t> outToks{tok0};
+        std::vector<bool> outConsumed{true};
+        uint32_t keep = 1, accepted = 0;
+        bool done = false;
+
+        for (uint32_t d = 0; d < drafted; ++d) {
+          auto p = sample_dist(tlogits[d], {}, sp, seen);
+          uint32_t corr = 0;
+          bool ok = verify_sample(batch[d + 1], draftDists[d], p, rng, corr);
+          uint32_t emit = ok ? batch[d + 1] : corr;
+          seen.insert(emit);
+          if (stop.count(emit)) {
+            m.verify_commit(batch, keep, tlogits[keep - 1], true);
+            outToks.push_back(emit);
+            outConsumed.push_back(false);
+            done = true;
+            break;
+          }
+          if (ok) {
+            ++accepted;
+            ++keep;
+            outToks.push_back(emit);
+            outConsumed.push_back(true);
+          } else {
+            m.verify_commit(batch, keep, tlogits[keep - 1], true);
+            pendingTok = emit;
+            done = true;
+            break;
+          }
+        }
+        if (!done) {
+          m.verify_commit(batch, keep, tlogits[keep - 1], true);
+          uint32_t bonus = sample(tlogits[keep - 1], sp, rng, seen);
+          seen.insert(bonus);
+          if (stop.count(bonus) && outToks.size() < maxNew) {
+            outToks.push_back(bonus);
+            outConsumed.push_back(false);
+          } else {
+            pendingTok = bonus;
+          }
+        }
+        reply({{"toks", outToks}, {"consumed", outConsumed},
+               {"pos", m.position()}, {"drafted", drafted}, {"accepted", accepted}});
       } else {
         reply({{"error", "unknown op " + op}});
       }

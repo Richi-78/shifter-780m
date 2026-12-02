@@ -247,6 +247,37 @@ void Checkpoint::parse_map(const std::string &text) {
       params_[name] = std::move(parts);
     }
   }
+  hasMtp_ = weights_.count("mtp.input_projection") != 0 &&
+            weights_.count("mtp.layers.0.attention.query") != 0 &&
+            weights_.count("mtp.layers.0.moe.experts.0.gate") != 0;
+  if (m.contains("mtp_proposal") && m["mtp_proposal"].contains("token_ids")) {
+    const std::string b64 = m["mtp_proposal"]["token_ids"].get<std::string>();
+    static const int8_t dec[128] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+        52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1};
+    std::vector<uint8_t> raw;
+    raw.reserve(b64.size() * 3 / 4);
+    uint32_t acc = 0;
+    int bits = 0;
+    for (unsigned char ch : b64) {
+      if (ch == '=') break;
+      if (ch >= 128 || dec[ch] < 0) continue;
+      acc = (acc << 6) | uint32_t(dec[ch]);
+      bits += 6;
+      if (bits >= 8) {
+        bits -= 8;
+        raw.push_back(uint8_t((acc >> bits) & 0xFFu));
+      }
+    }
+    mtpProposal_.resize(raw.size() / 4);
+    std::memcpy(mtpProposal_.data(), raw.data(), mtpProposal_.size() * 4);
+  }
 }
 
 Bytes Checkpoint::tensor(const std::string &name) const {

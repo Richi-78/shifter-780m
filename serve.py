@@ -58,13 +58,16 @@ def prefix_key(model_fp, tokens):
 class Engine:
     """The C++ worker process and the token sequence its state holds."""
 
-    def __init__(self, model, capacity, engine, cache_dir=None):
-        self.p = subprocess.Popen([engine, "--model", model, "--serve", "--capacity", str(capacity)],
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+    def __init__(self, model, capacity, engine, cache_dir=None, spec_k=3, mtp_vocab=65536):
+        cmd = [engine, "--model", model, "--serve", "--capacity", str(capacity)]
+        if spec_k > 0:
+            cmd += ["--spec-k", str(spec_k), "--mtp-vocab", str(mtp_vocab)]
+        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
         hello = self.read()
         if not hello.get("ready"):
             raise RuntimeError(f"engine failed to start: {hello}")
         self.capacity = hello["capacity"]
+        self.spec_k = int(hello.get("spec_k", 0))
         self.model_fp = model_fingerprint(model)
         self.cache_dir = cache_dir or ""
         self.tokens = []      # sequence the engine state has consumed
@@ -72,6 +75,7 @@ class Engine:
         self.pinned = {}      # slot -> {"tokens": [...], "key": str, "last_used": float} (GPU KV+state)
         self.disk_pins = {}   # key -> {"tokens": [...], "kv_path": str, "meta_path": str, "updated": float}
         self.last_cache = "miss"
+        self.last_spec = (0, 0, 0)  # (rounds, accepted, drafted)
         self.lock = threading.Lock()
         if self.cache_dir:
             self._load_disk_cache()
@@ -316,7 +320,7 @@ class Engine:
         self.tokens = list(prompt)
         return fed
 
-    def run_ephemeral(self, prompt, max_tokens, sampling):
+    def run_ephemeral(self, prompt, max_tokens, sampling, allow_spec=True):
         """Run a one-shot utility request (e.g. session title) without caching it
         or clobbering the active conversation or pinned system prompts."""
         if len(prompt) >= self.capacity:
@@ -324,6 +328,7 @@ class Engine:
         saved_live = False
         saved_tokens = self.tokens
         saved_active = self.active
+        self.last_spec = (0, 0, 0)
         if 0 < len(self.tokens) <= PIN_MAX_TOKENS:
             self.call(op="snapshot", slot=EPHEMERAL_SAVE_SLOT, kv=True)
             saved_live = True
@@ -332,11 +337,26 @@ class Engine:
             self.last_cache = "ephemeral"
             self.call(op="feed", ids=prompt)
             self.call(op="begin", stop=list(EOS), **sampling)
-            for _ in range(max_tokens):
-                msg = self.call(op="next")
-                yield msg["tok"]
-                if not msg["consumed"]:
-                    break
+            if self.spec_k > 0 and allow_spec:
+                emitted = rounds = accepted = drafted = 0
+                while emitted < max_tokens:
+                    msg = self.call(op="next_spec", max=max_tokens - emitted)
+                    toks, cons = msg["toks"], msg["consumed"]
+                    rounds += 1
+                    accepted += msg.get("accepted", 0)
+                    drafted += msg.get("drafted", 0)
+                    self.last_spec = (rounds, accepted, drafted)
+                    for tok, c in zip(toks, cons):
+                        emitted += 1
+                        yield tok
+                        if not c:
+                            return
+            else:
+                for _ in range(max_tokens):
+                    msg = self.call(op="next")
+                    yield msg["tok"]
+                    if not msg["consumed"]:
+                        break
         finally:
             if saved_live:
                 self.call(op="restore", slot=EPHEMERAL_SAVE_SLOT)
@@ -345,17 +365,37 @@ class Engine:
             else:
                 self.tokens = []
                 self.active = {}
-    def generate(self, max_tokens, sampling):
+
+    def generate(self, max_tokens, sampling, allow_spec=True):
         """Yield generated token ids. A stop token is yielded last, not consumed;
         the caller may stop iterating at any point."""
+        self.last_spec = (0, 0, 0)
         self.call(op="begin", stop=list(EOS), **sampling)
-        for _ in range(max_tokens):
-            msg = self.call(op="next")
-            if msg["consumed"]:
-                self.tokens.append(msg["tok"])
-            yield msg["tok"]
-            if not msg["consumed"]:
-                return
+        if self.spec_k > 0 and allow_spec:
+            emitted = rounds = accepted = drafted = 0
+            while emitted < max_tokens:
+                msg = self.call(op="next_spec", max=max_tokens - emitted)
+                toks, cons = msg["toks"], msg["consumed"]
+                for tok, c in zip(toks, cons):
+                    if c:
+                        self.tokens.append(tok)
+                rounds += 1
+                accepted += msg.get("accepted", 0)
+                drafted += msg.get("drafted", 0)
+                self.last_spec = (rounds, accepted, drafted)
+                for tok, c in zip(toks, cons):
+                    emitted += 1
+                    yield tok
+                    if not c:
+                        return
+        else:
+            for _ in range(max_tokens):
+                msg = self.call(op="next")
+                if msg["consumed"]:
+                    self.tokens.append(msg["tok"])
+                yield msg["tok"]
+                if not msg["consumed"]:
+                    return
 
 
 TOOL_RE = re.compile(r"<tool_call>\s*<function=([^>\n]+)>(.*?)</function>\s*</tool_call>", re.S)
@@ -457,7 +497,8 @@ class Model:
         self.template = env.from_string(bytes(g.raw("resources.text.chat_template.jinja")).decode())
         self.name = args.name
         self.preserve_thinking = not args.no_preserve_thinking
-        self.engine = Engine(args.model, args.capacity, args.engine, cache_dir=args.cache_dir)
+        self.engine = Engine(args.model, args.capacity, args.engine, cache_dir=args.cache_dir,
+                             spec_k=args.spec_k, mtp_vocab=args.mtp_vocab)
         del g
 
     def template_kwargs(self, body, ephemeral=False):
@@ -550,12 +591,12 @@ class Model:
             limit = min(max_tokens, e.capacity - len(prompt_ids) - 1)
             if ephemeral:
                 fed = len(prompt_ids)
-                gen = e.run_ephemeral(prompt_ids, limit, self.sampling(body))
+                gen = e.run_ephemeral(prompt_ids, limit, self.sampling(body), allow_spec=not stops)
                 t1 = None
             else:
                 fed = e.prepare(prompt_ids, split=split, sys_split=sys_split, query_split=query_split)
                 t1 = time.time()
-                gen = e.generate(limit, self.sampling(body))
+                gen = e.generate(limit, self.sampling(body), allow_spec=not stops)
             out, text, finish = [], "", "length"
             # Incremental detokenization over a short window (prefix/read offsets).
             pre, rd = 0, 0
@@ -585,10 +626,15 @@ class Model:
                 gen.close()
             if t1 is None:
                 t1 = time.time()
+            decode_s = max(1e-6, time.time() - t1)
+            rounds, acc, dr = e.last_spec
+            spec_str = f", spec {len(out)/rounds:.2f}/rnd ({acc}/{dr})" if rounds and dr else ""
             self.stats = {"prompt_tokens": len(prompt_ids), "prefilled": fed,
                           "cache": e.last_cache,
                           "completion_tokens": len(out), "prefill_s": t1 - t0,
-                          "decode_s": time.time() - t1}
+                          "decode_s": decode_s,
+                          "tok_s": len(out) / decode_s if len(out) else 0.0,
+                          "spec_str": spec_str}
             yield "", finish
 
 
@@ -704,7 +750,7 @@ class Handler(BaseHTTPRequestHandler):
         usage = {"prompt_tokens": m.stats["prompt_tokens"], "completion_tokens": m.stats["completion_tokens"],
                  "total_tokens": m.stats["prompt_tokens"] + m.stats["completion_tokens"]}
         sys.stderr.write("chat: %(prompt_tokens)d prompt (%(prefilled)d prefilled, %(prefill_s).2f s, %(cache)s), "
-                         "%(completion_tokens)d out (%(decode_s).2f s)\n" % m.stats)
+                         "%(completion_tokens)d out (%(decode_s).2f s, %(tok_s).1f tok/s%(spec_str)s)\n" % m.stats)
         if stream:
             if held and not in_think and not calls:
                 self.sse(dict(base, choices=[{"index": 0, "delta": {"content": held}, "finish_reason": None}]))
@@ -752,6 +798,10 @@ def main():
                     help="Directory for persisted system-prompt KV caches (empty to disable)")
     ap.add_argument("--no-preserve-thinking", action="store_true",
                     help="Strip <think> blocks from earlier turns (default keeps them for KV cache reuse)")
+    ap.add_argument("--spec-k", type=int, default=3,
+                    help="MTP speculative draft tokens per step (0 to disable, max 4)")
+    ap.add_argument("--mtp-vocab", type=int, default=65536,
+                    help="MTP draft shortlist vocabulary size (0 for full vocab)")
     args = ap.parse_args()
     Handler.model = Model(args)
     srv = ThreadingHTTPServer((args.host, args.port), Handler)

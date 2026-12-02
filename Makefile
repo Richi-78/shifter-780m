@@ -2,7 +2,7 @@ CXX ?= c++
 CXXFLAGS ?= -O2 -g -std=c++20 -Wall -Wextra -Wshadow -Wno-missing-field-initializers
 BUILD := build
 SRC := src
-OBJS := $(BUILD)/vk.o $(BUILD)/checkpoint.o $(BUILD)/model.o $(BUILD)/prefill.o $(BUILD)/sampler.o $(BUILD)/serve.o $(BUILD)/main.o $(BUILD)/hsa_rt.o
+OBJS := $(BUILD)/vk.o $(BUILD)/checkpoint.o $(BUILD)/model.o $(BUILD)/prefill.o $(BUILD)/spec.o $(BUILD)/sampler.o $(BUILD)/serve.o $(BUILD)/main.o $(BUILD)/hsa_rt.o
 SHADERS := $(wildcard $(SRC)/shaders/*.comp) $(SRC)/shaders/common.glsl
 
 all: $(BUILD)/engine $(BUILD)/spv/.stamp $(BUILD)/bench_attn $(BUILD)/bench_fa $(BUILD)/bench_gemm_vk $(BUILD)/bench_moe_vk

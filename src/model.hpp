@@ -22,6 +22,9 @@ struct Options {
   std::filesystem::path hipDir; // a4.hsaco, gemm.hsaco (default: spv/../hip)
   uint32_t chunk = 4096; // prefill tokens per batch
   uint32_t layersPerSubmit = 4; // prefill layers per GPU submission
+  bool mtp = false;             // load MTP layer weights and maintain MTP KV cache
+  uint32_t specK = 0;           // speculative draft tokens per step (0 = off; >0 enables mtp)
+  uint32_t mtpVocab = 32768;    // MTP draft shortlist size (0 = full vocab)
 };
 
 class Model {
@@ -46,6 +49,27 @@ public:
                                       const std::vector<uint32_t> &targets);
   bool restore(uint32_t slot);
   const std::vector<float> &current_logits() const { return lastLogits_; }
+  bool mtp_enabled() const { return mtpEnabled_; }
+  uint32_t spec_k() const { return mtpEnabled_ ? opt_.specK : 0u; }
+  const std::vector<uint32_t> &mtp_shortlist() const { return mtpVocabIds_; }
+  // Run one MTP draft step at MTP position `mtpPos` given `token` and hidden
+  // state (either `useChainHidden == false` -> main model's last hidden state,
+  // or `true` -> previous MTP step's output hidden state). Writes draft logits
+  // (full vocab if `!useShortlist`, or `mtpShortlist_` entries) and updates
+  // `mtp_chain_h` with the post-final_norm hidden state for chaining.
+  std::vector<float> mtp_draft(uint32_t token, uint32_t mtpPos, bool useChainHidden,
+                               bool useShortlist);
+  // Small-batch speculative verification (2 <= tokens.size() <= MaxVerify):
+  // snapshots GDN state, runs all tokens in one GPU submission, returns all T
+  // full-vocab logit vectors without advancing pos_. Follow with verify_commit.
+  static constexpr uint32_t MaxVerify = 5;
+  void verify_forward(const std::vector<uint32_t> &tokens,
+                      std::vector<std::vector<float>> &outLogits);
+  // Commit the first `keep` tokens (1 <= keep <= tokens.size()) from the last
+  // verify_forward: rolls back GDN state if keep < tokens.size(), refreshes
+  // MTP KV for accepted tokens, updates mtp_last_h, advances pos_ += keep.
+  void verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
+                     const std::vector<float> &finalLogits, bool mtpHasFirst = true);
   // Debug: run one layer at position() on residual x (state as it stands).
   std::vector<float> layer_once(uint32_t layer, const std::vector<float> &x,
                                 std::vector<uint32_t> *experts = nullptr);
@@ -77,6 +101,10 @@ private:
                    bool offset, uint64_t gate = 0);
   void stamp(const char *what);
   void record_head();
+  void record_mtp_kv_single(uint64_t embAddr, uint64_t hidAddr, uint32_t mtpPos);
+  void record_mtp_kv_batch(uint64_t embAddr, uint64_t hidAddr, uint32_t Tn, uint32_t mtpPos0);
+  void embed_token(uint32_t token, float *dst) const;
+  uint32_t kv_slice_count() const;
   void collect_timing();
   // ---- A4 prefill on native INT4 WMMA (HSA), see prefill.cpp
   void init_a4();
@@ -104,6 +132,10 @@ private:
                   uint32_t ldy, uint32_t split = 0, const char *y2 = nullptr, uint32_t ldy2 = 0);
   void batch_linear(const std::string &weight, uint64_t in, uint32_t tokens, uint64_t y,
                     uint32_t ldy, uint32_t split = 0, uint64_t y2 = 0, uint32_t ldy2 = 0);
+  void verify_linear(const std::string &weight, uint64_t in, uint32_t tokens, uint64_t y,
+                     uint32_t ldy, uint32_t split = 0, uint64_t y2 = 0, uint32_t ldy2 = 0,
+                     bool swiglu = false, uint32_t xStride = 0);
+  void verify_layer(uint32_t layer, uint32_t tokens, uint32_t pos0, uint32_t gdnIdx, uint32_t attnIdx);
   void U32Set(uint32_t expert);
   const vk::Pipeline &sq_pipe(const sq::Weight &w);
   const vk::Pipeline &quant_pipe(uint32_t K, bool swiglu = false);
@@ -127,6 +159,12 @@ private:
   std::map<std::string, void *> scaleMapHsa_;
   std::map<std::string, vk::Buffer> scaleMaps_; // expert -> input-scale row
   vk::Buffer scratch_, state_, kv_, io_, batch_;
+  vk::Buffer mtpShortlist_;
+  vk::Buffer specState_, specGdnQkv_, specGdnAb_, specHiddens_;
+  std::vector<uint32_t> mtpVocabIds_;
+  bool mtpEnabled_ = false;
+  uint32_t mtpKvLayer_ = 0;
+  uint32_t gdnLayers_ = 0;
   std::map<std::string, uint64_t> boff_; // prefill scratch regions
   uint64_t ioLogitsOff_ = 0, ioEmbedOff_ = 0;
   std::map<std::string, uint64_t> off_; // scratch regions (byte offsets)
@@ -143,6 +181,7 @@ private:
     uint32_t pos = 0;
     bool hasKv = false;
     std::vector<float> logits;
+    std::vector<float> lastHidden;
     bool valid = false;
   };
   std::vector<Snapshot> snapshots_;

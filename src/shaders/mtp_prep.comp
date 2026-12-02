@@ -1,0 +1,54 @@
+#version 460
+// Fused MTP input prep for T tokens (gl_WorkGroupID.x = t):
+//   out[t][0..H)     = rmsnorm(emb[t], embW, offset=1, eps)
+//   out[t][H..2*H)   = rmsnorm(hid[t], hidW, offset=1, eps)
+// (or swapped halves if swapOrder != 0).
+// One 256-thread workgroup per token; coalesced 128-bit F4 loads/stores.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t emb, hid, embW, hidW, out_;
+  uint H, swapOrder;
+  float eps;
+} p;
+
+shared float redE[8], redH[8];
+
+vec4 bf16x4(uvec2 s) {
+  return vec4(uintBitsToFloat(s.x << 16), uintBitsToFloat(s.x & 0xFFFF0000u),
+              uintBitsToFloat(s.y << 16), uintBitsToFloat(s.y & 0xFFFF0000u));
+}
+
+void main() {
+  uint t = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+  uint n4 = p.H >> 2;
+  F4 E4 = F4(p.emb + uint64_t(t) * p.H * 4u);
+  F4 H4 = F4(p.hid + uint64_t(t) * p.H * 4u);
+  float se = 0.0, sh = 0.0;
+  for (uint i = tid; i < n4; i += 256u) {
+    vec4 ev = E4.v[i], hv = H4.v[i];
+    se += dot(ev, ev);
+    sh += dot(hv, hv);
+  }
+  se = subgroupAdd(se);
+  sh = subgroupAdd(sh);
+  if (subgroupElect()) {
+    redE[gl_SubgroupID] = se;
+    redH[gl_SubgroupID] = sh;
+  }
+  barrier();
+  float te = redE[0] + redE[1] + redE[2] + redE[3] + redE[4] + redE[5] + redE[6] + redE[7];
+  float th = redH[0] + redH[1] + redH[2] + redH[3] + redH[4] + redH[5] + redH[6] + redH[7];
+  float invE = inversesqrt(te / float(p.H) + p.eps);
+  float invH = inversesqrt(th / float(p.H) + p.eps);
+
+  uint64_t dstBase = p.out_ + uint64_t(t) * (2u * p.H) * 4u;
+  uint64_t dstE = p.swapOrder != 0u ? (dstBase + uint64_t(p.H) * 4u) : dstBase;
+  uint64_t dstH = p.swapOrder != 0u ? dstBase : (dstBase + uint64_t(p.H) * 4u);
+  V2U EW = V2U(p.embW), HW = V2U(p.hidW);
+  F4 OE = F4(dstE), OH = F4(dstH);
+  for (uint i = tid; i < n4; i += 256u) {
+    OE.v[i] = E4.v[i] * invE * (bf16x4(EW.v[i]) + 1.0);
+    OH.v[i] = H4.v[i] * invH * (bf16x4(HW.v[i]) + 1.0);
+  }
+}

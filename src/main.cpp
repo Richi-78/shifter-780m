@@ -25,7 +25,7 @@ static std::vector<uint32_t> parse_ids(const std::string &s) {
 }
 
 int main(int argc, char **argv) try {
-  bool checkDecode = false;
+  bool checkDecode = false, checkMtp = false, checkVerify = false;
   std::string model, spv, logitsFile, hiddenFile, traceFile, probeW, probeIn, probeOut;
   uint32_t probeE = 0;
   bool serve = false, prefillMode = false;
@@ -65,6 +65,11 @@ int main(int argc, char **argv) try {
     else if (a == "--layers-per-submit") o.layersPerSubmit = uint32_t(std::stoul(next()));
     else if (a == "--prefill") prefillMode = true;
     else if (a == "--check-decode") checkDecode = true;
+    else if (a == "--mtp") o.mtp = true;
+    else if (a == "--spec-k") { o.specK = uint32_t(std::stoul(next())); if (o.specK) o.mtp = true; }
+    else if (a == "--mtp-vocab") o.mtpVocab = uint32_t(std::stoul(next()));
+    else if (a == "--check-mtp") { checkMtp = true; o.mtp = true; }
+    else if (a == "--check-verify") { checkVerify = true; o.mtp = true; }
     else throw std::runtime_error("unknown argument " + a);
   }
   if (!layersIn.empty()) {
@@ -208,6 +213,134 @@ int main(int argc, char **argv) try {
     std::printf("check-decode n=%zu KL(prefill||decode)=%.3e argmax %zu %zu\n", ids.size(), kl, ta, tb);
     return 0;
   }
+  if (checkMtp) {
+    // Measure MTP step-1, step-2, step-3 greedy acceptance against main model.
+    if (!m.mtp_enabled())
+      throw std::runtime_error("model has no MTP weights");
+    auto s0 = std::chrono::steady_clock::now();
+    m.prefill(ids);
+    double psec = std::chrono::duration<double>(std::chrono::steady_clock::now() - s0).count();
+    std::fprintf(stderr, "prefill %zu tokens %.3f s (%.1f tok/s)\n", ids.size(), psec, ids.size() / psec);
+    int ngen = gen > 0 ? gen : 32;
+    auto argmax = [](const std::vector<float> &v) -> uint32_t {
+      return uint32_t(std::max_element(v.begin(), v.end()) - v.begin());
+    };
+    const auto &sl = m.mtp_shortlist();
+    auto draft_tok = [&](uint32_t token, uint32_t mtpPos, bool chain, bool useShort, double &msOut) -> uint32_t {
+      auto dt0 = std::chrono::steady_clock::now();
+      auto dl = m.mtp_draft(token, mtpPos, chain, useShort);
+      msOut = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dt0).count();
+      uint32_t idx = argmax(dl);
+      return (useShort && !sl.empty()) ? sl[idx] : idx;
+    };
+    uint32_t cur = argmax(m.current_logits());
+    std::vector<uint32_t> mainToks{cur};
+    std::vector<uint32_t> d1Full, d1Short, d2Short, d3Short;
+    double msFull = 0, msShort = 0;
+    for (int g = 0; g < ngen; ++g) {
+      uint32_t mp = m.position() - 1;
+      double mf = 0, ms1 = 0, ms2 = 0, ms3 = 0;
+      uint32_t p1f = draft_tok(cur, mp, false, false, mf);
+      uint32_t p1s = draft_tok(cur, mp, false, true, ms1);
+      uint32_t p2s = draft_tok(p1s, mp + 1, true, true, ms2);
+      uint32_t p3s = draft_tok(p2s, mp + 2, true, true, ms3);
+      msFull += mf;
+      msShort += ms1;
+      d1Full.push_back(p1f);
+      d1Short.push_back(p1s);
+      d2Short.push_back(p2s);
+      d3Short.push_back(p3s);
+      auto lg = m.step(cur);
+      cur = argmax(lg);
+      mainToks.push_back(cur);
+    }
+    int hit1f = 0, hit1s = 0, hit2s = 0, hit3s = 0;
+    double expAcc3 = 0;
+    for (int g = 0; g < ngen; ++g) {
+      bool h1f = (d1Full[g] == mainToks[g + 1]);
+      bool h1s = (d1Short[g] == mainToks[g + 1]);
+      bool h2s = h1s && (g + 2 < int(mainToks.size())) && (d2Short[g] == mainToks[g + 2]);
+      bool h3s = h2s && (g + 3 < int(mainToks.size())) && (d3Short[g] == mainToks[g + 3]);
+      hit1f += h1f;
+      hit1s += h1s;
+      if (g + 2 < int(mainToks.size())) hit2s += h2s;
+      if (g + 3 < int(mainToks.size())) hit3s += h3s;
+      expAcc3 += 1.0 + (h1s ? 1.0 : 0.0) + (h2s ? 1.0 : 0.0) + (h3s ? 1.0 : 0.0);
+    }
+    std::printf("check-mtp n=%d shortlist=%zu: step1_full=%d/%d (%.1f%%, %.2f ms) "
+                "step1_short=%d/%d (%.1f%%, %.2f ms) chain2=%d/%d (%.1f%%) chain3=%d/%d (%.1f%%) "
+                "avg_toks(K=3)=%.2f\n",
+                ngen, sl.size(), hit1f, ngen, 100.0 * hit1f / ngen, msFull / ngen,
+                hit1s, ngen, 100.0 * hit1s / ngen, msShort / ngen,
+                hit2s, std::max(1, ngen - 1), 100.0 * hit2s / std::max(1, ngen - 1),
+                hit3s, std::max(1, ngen - 2), 100.0 * hit3s / std::max(1, ngen - 2),
+                expAcc3 / ngen);
+    return 0;
+  }
+  if (checkVerify) {
+    // Check verify_forward(T=2..5) + GDN rollback against sequential step().
+    if (ids.size() < 10)
+      throw std::runtime_error("check-verify needs at least 10 ids");
+    std::vector<uint32_t> prefix(ids.begin(), ids.end() - 6);
+    std::vector<uint32_t> tail(ids.end() - 6, ids.end()); // 5 verify + 1 post-rollback
+    m.prefill(prefix);
+    m.snapshot(0, true);
+    auto lsm = [](const std::vector<float> &x) {
+      double mx = *std::max_element(x.begin(), x.end()), s = 0;
+      for (float v : x) s += std::exp(v - mx);
+      std::vector<double> r(x.size());
+      for (size_t i = 0; i < x.size(); ++i) r[i] = x[i] - mx - std::log(s);
+      return r;
+    };
+    auto kl_div = [&](const std::vector<float> &a, const std::vector<float> &b) {
+      auto la = lsm(a), lb = lsm(b);
+      double kl = 0;
+      for (size_t i = 0; i < la.size(); ++i) kl += std::exp(lb[i]) * (lb[i] - la[i]);
+      return kl;
+    };
+    auto argmax = [](const std::vector<float> &x) {
+      return size_t(std::max_element(x.begin(), x.end()) - x.begin());
+    };
+    // Reference: 6 sequential step() calls.
+    std::vector<std::vector<float>> ref(6);
+    for (int i = 0; i < 6; ++i)
+      ref[i] = m.step(tail[i]);
+    for (uint32_t T = 2; T <= eng::Model::MaxVerify; ++T) {
+      m.restore(0);
+      std::vector<uint32_t> batch(tail.begin(), tail.begin() + T);
+      std::vector<std::vector<float>> vlg;
+      auto vt0 = std::chrono::steady_clock::now();
+      m.verify_forward(batch, vlg);
+      double vms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - vt0).count();
+      double maxKl = 0;
+      bool allArgmax = true;
+      std::fprintf(stderr, "  T=%u per-tok KL:", T);
+      for (uint32_t i = 0; i < T; ++i) {
+        double k = kl_div(vlg[i], ref[i]);
+        std::fprintf(stderr, " [%u]=%.2e(%zu/%zu)", i, k, argmax(vlg[i]), argmax(ref[i]));
+        maxKl = std::max(maxKl, k);
+        if (argmax(vlg[i]) != argmax(ref[i])) allArgmax = false;
+      }
+      std::fprintf(stderr, "\n");
+      if (o.timing && T == 4) {
+        for (auto &[k, v] : m.last_timing())
+          std::fprintf(stderr, "   %-12s %8.3f ms\n", k.c_str(), v);
+      }
+      // Test partial rollback: keep = T / 2 (strictly < T), then step(tail[keep]).
+      uint32_t keep = std::max(1u, T / 2);
+      auto ct0 = std::chrono::steady_clock::now();
+      m.verify_commit(batch, keep, vlg[keep - 1], false);
+      double cms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ct0).count();
+      auto after = m.step(tail[keep]);
+      double rbKl = kl_div(after, ref[keep]);
+      bool rbMatch = (argmax(after) == argmax(ref[keep]));
+      std::printf("check-verify T=%u (pos=%zu): verify=%.2f ms maxKL=%.2e argmax=%s | "
+                  "rollback(keep=%u)=%.2f ms nextKL=%.2e argmax=%s\n",
+                  T, prefix.size(), vms, maxKl, allArgmax ? "OK" : "DIFF",
+                  keep, cms, rbKl, rbMatch ? "OK" : "DIFF");
+    }
+    return 0;
+  }
   if (prefillMode) {
     // Batched prompt, then greedy continuation from its last logits.
     auto s = std::chrono::steady_clock::now();
@@ -225,9 +358,81 @@ int main(int argc, char **argv) try {
   }
   if (hiddenLayer >= 0) return 0;
   std::vector<uint32_t> out{tok};
-  for (int g = 1; g < gen; ++g) {
-    run(tok, true);
-    out.push_back(tok);
+  if (o.specK > 0 && m.mtp_enabled() && gen > 1) {
+    auto argmax = [](const std::vector<float> &v) -> uint32_t {
+      return uint32_t(std::max_element(v.begin(), v.end()) - v.begin());
+    };
+    const auto &sl = m.mtp_shortlist();
+    const bool useShort = !sl.empty();
+    uint32_t totalDrafted = 0, totalAccepted = 0, rounds = 0;
+    auto gt0 = std::chrono::steady_clock::now();
+    uint32_t nextTok = tok;
+    while (int(out.size()) < gen && m.position() < m.capacity()) {
+      uint32_t rem = uint32_t(gen - int(out.size()));
+      uint32_t remCap = m.capacity() - m.position();
+      uint32_t K = (m.position() > 0 && rem > 1 && remCap > 1)
+                       ? std::min({m.spec_k(), eng::Model::MaxVerify - 1, rem, remCap - 1})
+                       : 0u;
+      if (K == 0) {
+        auto lg = m.step(nextTok);
+        nextTok = argmax(lg);
+        out.push_back(nextTok);
+        ++rounds;
+        continue;
+      }
+      std::vector<uint32_t> batch{nextTok};
+      uint32_t cur = nextTok;
+      for (uint32_t d = 0; d < K; ++d) {
+        auto dl = m.mtp_draft(cur, m.position() - 1 + d, d > 0, useShort);
+        uint32_t idx = argmax(dl);
+        uint32_t dtok = useShort ? sl[idx] : idx;
+        batch.push_back(dtok);
+        cur = dtok;
+      }
+      std::vector<std::vector<float>> tlogits;
+      m.verify_forward(batch, tlogits);
+      uint32_t keep = 1, acc = 0;
+      uint32_t corr = 0;
+      bool rejected = false;
+      for (uint32_t d = 0; d < K; ++d) {
+        uint32_t pred = argmax(tlogits[d]);
+        if (pred == batch[d + 1]) {
+          ++acc;
+          ++keep;
+          out.push_back(pred);
+          if (int(out.size()) >= gen) break;
+        } else {
+          corr = pred;
+          rejected = true;
+          break;
+        }
+      }
+      m.verify_commit(batch, keep, tlogits[keep - 1], true);
+      totalDrafted += K;
+      totalAccepted += acc;
+      ++rounds;
+      if (int(out.size()) >= gen) break;
+      nextTok = rejected ? corr : argmax(tlogits[keep - 1]);
+      out.push_back(nextTok);
+    }
+    double gsec = std::chrono::duration<double>(std::chrono::steady_clock::now() - gt0).count();
+    std::fprintf(stderr, "spec decode (K=%u, vocab=%zu): %zu tokens in %.3f s (%.1f tok/s), "
+                 "rounds=%u avg=%.2f tok/round accept=%u/%u (%.1f%%)\n",
+                 m.spec_k(), sl.size(), out.size() - 1, gsec, (out.size() - 1) / gsec,
+                 rounds, double(out.size() - 1) / std::max(1u, rounds),
+                 totalAccepted, totalDrafted,
+                 totalDrafted ? 100.0 * totalAccepted / totalDrafted : 0.0);
+  } else {
+    auto gt0 = std::chrono::steady_clock::now();
+    for (int g = 1; g < gen; ++g) {
+      run(tok, true);
+      out.push_back(tok);
+    }
+    if (gen > 1) {
+      double gsec = std::chrono::duration<double>(std::chrono::steady_clock::now() - gt0).count();
+      std::fprintf(stderr, "decode: %d tokens in %.3f s (%.1f tok/s)\n",
+                   gen - 1, gsec, (gen - 1) / gsec);
+    }
   }
   for (std::size_t i = 0; i < out.size(); ++i)
     std::printf("%s%u", i ? "," : "", out[i]);
