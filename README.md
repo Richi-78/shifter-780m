@@ -1,9 +1,10 @@
 # shifter-780m
 
 A fast, self-contained pure-Vulkan inference engine and OpenAI-compatible server
-for **Qwen3.6-35B-A3B** in Shifter's SQ4 format
-(`hif1000/Qwen3.6-35B-A3B-SQ4-GGUF`) on the **AMD Radeon 780M (gfx1103)**
-integrated GPU — zero ROCm or CUDA build dependencies.
+for **Qwen3.6-35B-A3B** in [Shifter](https://github.com/yufenghuang/shifter)'s
+SQ4 format ([`hif1000/Qwen3.6-35B-A3B-SQ4-GGUF`](https://huggingface.co/hif1000/Qwen3.6-35B-A3B-SQ4-GGUF))
+on the **AMD Radeon 780M (gfx1103)** integrated GPU — zero ROCm or CUDA build
+dependencies.
 
 ## Headline Performance (Radeon 780M, Ryzen 7 8745HS, DDR5-5600, RADV)
 
@@ -31,11 +32,12 @@ gates in [`PERFORMANCE.md`](PERFORMANCE.md).
 
 Requirements: a C++20 compiler, `glslc`, `libvulkan` (Mesa RADV on Linux), and Python 3 for `serve.py`.
 
+Download [`Qwen3.6-35B-A3B-SQ4.gguf`](https://huggingface.co/hif1000/Qwen3.6-35B-A3B-SQ4-GGUF)
+into `models/`, then build and serve:
+
 ```sh
 make                                   # pure Vulkan: build/engine + build/spv/*.spv
 uv venv .venv && uv pip install --python .venv/bin/python numpy tokenizers jinja2
-
-# Place Qwen3.6-35B-A3B-SQ4.gguf (from hif1000/Qwen3.6-35B-A3B-SQ4-GGUF) in models/
 .venv/bin/python serve.py --port 8000 --capacity 131072  # OpenAI-compatible API
 
 curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' \
@@ -118,6 +120,18 @@ tooling documented in [`INT4.md`](INT4.md):
 - `tools/sqref.py` — numpy float64 reference (oracle), `--mode a8` emulates
   Shifter's arithmetic. `"The capital of France is"` -> `" Paris, a city renowned for"` (greedy).
 - `tools/gguf_dump.py` — header and tensor table dump.
+
+## Acknowledgments
+
+Huge thanks to **Yufeng Huang** ([`@yufenghuang`](https://github.com/yufenghuang) /
+[`hif1000`](https://huggingface.co/hif1000)) for creating
+[Shifter](https://github.com/yufenghuang/shifter), designing the SQ4/SHI
+native-integer quantization format ([*Shifter Quantization: Compact Representations for Native Integer Computation*](https://arxiv.org/abs/2611.33080)),
+and releasing the [`hif1000/Qwen3.6-35B-A3B-SQ4-GGUF`](https://huggingface.co/hif1000/Qwen3.6-35B-A3B-SQ4-GGUF)
+checkpoint. Shifter's protected-A8 and SQ4/5/6 representation is what makes
+these integer WMMA prefill speeds possible on RDNA3.
+
+Thanks also to the Qwen team for [`Qwen/Qwen3.6-35B-A3B`](https://huggingface.co/Qwen/Qwen3.6-35B-A3B).
 
 ## License
 
