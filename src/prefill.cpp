@@ -229,6 +229,8 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
     } else {
       FaPush fa{R("qh"), kc, vc, R("big") + uint64_t(c.heads * 256 + c.kvHeads * 256) * 4, R("attn_o"),
                 c.heads, c.kvHeads, pos0, opt_.capacity, Tn, QW};
+      if (c.heads / c.kvHeads != 8)
+        throw sq::Error("attn_fa assumes 8 query heads per KV head");
       gpu_.dispatch(pipe_["attn_fa"], fa, (Tn + 15) / 16, c.kvHeads);
       gpu_.barrier();
     }

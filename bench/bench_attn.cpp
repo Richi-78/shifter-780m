@@ -91,7 +91,7 @@ int main(int argc, char **argv) {
         num += (a - b) * (a - b);
         den += a * a;
       }
-      worst = std::max(worst, std::sqrt(num / den));
+      { double e = std::sqrt(num / den); worst = std::isfinite(e) ? std::max(worst, e) : INFINITY; }
     }
     std::printf("n %5u  %8.1f us  %6.1f GB/s  rel err %.2e\n", n, us, gbs, worst);
   }

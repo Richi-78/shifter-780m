@@ -5,7 +5,7 @@ SRC := src
 OBJS := $(BUILD)/vk.o $(BUILD)/checkpoint.o $(BUILD)/model.o $(BUILD)/prefill.o $(BUILD)/sampler.o $(BUILD)/serve.o $(BUILD)/main.o $(BUILD)/hsa_rt.o
 SHADERS := $(wildcard $(SRC)/shaders/*.comp) $(SRC)/shaders/common.glsl
 
-all: $(BUILD)/engine $(BUILD)/spv/.stamp $(BUILD)/bench_attn
+all: $(BUILD)/engine $(BUILD)/spv/.stamp $(BUILD)/bench_attn $(BUILD)/bench_fa
 
 $(BUILD)/%.o: $(SRC)/%.cpp $(wildcard $(SRC)/*.hpp)
 	@mkdir -p $(BUILD)
@@ -15,6 +15,9 @@ $(BUILD)/engine: $(OBJS) $(BUILD)/hip/a4.hsaco $(BUILD)/hip/gemm.hsaco
 	$(CXX) $(CXXFLAGS) $(OBJS) -o $@ -lvulkan $(HSA_LINK)
 
 $(BUILD)/bench_attn: bench/bench_attn.cpp $(BUILD)/vk.o
+	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
+
+$(BUILD)/bench_fa: bench/bench_fa.cpp $(BUILD)/vk.o
 	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
 
 $(BUILD)/spv/.stamp: $(SHADERS)
