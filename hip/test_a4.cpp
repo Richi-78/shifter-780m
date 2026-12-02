@@ -75,8 +75,9 @@ int main(int argc, char **argv) {
     }
     float sc = peak ? float(peak) / 7.f : 1.f;
     qsBad += sc != wsc[n];
+    auto dre = [](int num, int den) { int q = num / den, r = num - q * den; if (r < 0) { q -= 1; r += den; } if (2 * r > den || (2 * r == den && (q & 1))) q += 1; return q; };
     for (uint32_t g = 0; g < K / 8; ++g)
-      qsBad += std::clamp(int(std::nearbyint(float(sums[g]) / sc)), -7, 7) != nib(qs.data(), size_t(n) * K / 8 + g);
+      qsBad += (peak ? std::clamp(dre(7 * sums[g], peak), -7, 7) : 0) != nib(qs.data(), size_t(n) * K / 8 + g);
   }
   std::printf("prep_qs: %d mismatches\n", qsBad);
 

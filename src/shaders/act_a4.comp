@@ -1,0 +1,137 @@
+#version 460
+// Shifter A4 three-product activation fit (Vulkan port of hip/a4.hip act_a4):
+// row id -> src = tok ? tok[id] : id; z = rotate(x[src]) * scaleIn[row],
+// row = sel ? map[sel[id]] : rowBase. Clip c in {0.5,..,1} by least squared
+// error, s = c*max|z|/119; per group u in [-8,7] minimizing
+// sum (z/s - 16a - u)^2, a = clip(round_even((z/s-u)/16), -7, 7), ties lowest
+// u; zs = round_half_even(7*sum/peak) of the group sums of 16a + u, exact in
+// integers (gs = s*peak/7 in z units).
+// Records: a [K/2], u [K/16], zs [K/16] packed nibbles; s, gs floats.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t x, tok, sel, map, signs, scaleIn, a, u, zs, s, gs;
+  uint K, inStride, rowBase;
+} p;
+// round-half-even(n / d) for d > 0, exact in integers (float division in
+// shaders is not correctly rounded, and these ratios hit .5 often).
+int div_round_even(int n, int d) {
+  int q = n / d, r = n - q * d;
+  if (r < 0) { q -= 1; r += d; }
+  if (2 * r > d || (2 * r == d && (q & 1) != 0)) q += 1;
+  return q;
+}
+shared float z[4096];
+shared float red[8];
+shared int gsum[512];
+shared int uval[512];
+
+float block_max(float v) {
+  v = subgroupMax(v);
+  if (subgroupElect()) red[gl_SubgroupID] = v;
+  barrier();
+  float m = red[0];
+  for (uint i = 1; i < gl_NumSubgroups; ++i) m = max(m, red[i]);
+  barrier();
+  return m;
+}
+float block_sum(float v) {
+  v = subgroupAdd(v);
+  if (subgroupElect()) red[gl_SubgroupID] = v;
+  barrier();
+  float m = 0;
+  for (uint i = 0; i < gl_NumSubgroups; ++i) m += red[i];
+  barrier();
+  return m;
+}
+
+float fit_group(uint g, float s, out uint codes, out int ub) {
+  float bestE = 1.0 / 0.0;
+  codes = 0u;
+  ub = 0;
+  for (int u = -8; u <= 7; ++u) {
+    float e = 0;
+    uint c = 0;
+    for (uint j = 0; j < 8; ++j) {
+      float t = z[g * 8 + j] / s;
+      int a = int(clamp(roundEven((t - float(u)) * 0.0625), -7.0, 7.0));
+      float d = t - float(16 * a + u);
+      e += d * d;
+      c |= (uint(a) & 15u) << (4 * j);
+    }
+    if (e < bestE) { bestE = e; codes = c; ub = u; }
+  }
+  return bestE * s * s;
+}
+
+void main() {
+  uint id = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x, K = p.K, G = K / 8;
+  uint src = p.tok != 0 ? U32(p.tok).v[id] : id;
+  F32 X = F32(p.x + uint64_t(src) * p.inStride * 4);
+  for (uint k = tid; k < K; k += 256) z[k] = p.signs != 0 ? X.v[k] * bf16_at(p.signs, k) : X.v[k];
+  barrier();
+  if (p.signs != 0) {
+    for (uint h = 1; h < 512; h <<= 1) {
+      for (uint j = tid; j < K / 2; j += 256) {
+        uint i = (j / h) * 2 * h + (j % h);
+        float a = z[i], b = z[i + h];
+        z[i] = a + b;
+        z[i + h] = a - b;
+      }
+      barrier();
+    }
+  }
+  uint row = p.sel != 0 ? (p.map != 0 ? U32(p.map).v[U32(p.sel).v[id]] : U32(p.sel).v[id]) : p.rowBase;
+  float norm = p.signs != 0 ? 0.044194173824159216 : 1.0;
+  float peak = 0;
+  for (uint k = tid; k < K; k += 256) {
+    float v = z[k] * norm * bf16_at(p.scaleIn, row * K + k);
+    z[k] = v;
+    peak = max(peak, abs(v));
+  }
+  peak = block_max(peak);
+  const float clips[5] = float[5](0.5, 0.625, 0.75, 0.875, 1.0);
+  uint bc = 0;
+  float bestErr = 1.0 / 0.0;
+  for (uint ci = 0; ci < 5; ++ci) {
+    float s = max(clips[ci] * peak / 119.0, 1e-30);
+    float e = 0;
+    for (uint g = tid; g < G; g += 256) {
+      uint c;
+      int ub;
+      e += fit_group(g, s, c, ub);
+    }
+    e = block_sum(e);
+    if (e < bestErr) { bestErr = e; bc = ci; }
+  }
+  float s = max(clips[bc] * peak / 119.0, 1e-30);
+  float gpeak = 0;
+  for (uint g = tid; g < G; g += 256) {
+    uint c;
+    int ub;
+    fit_group(g, s, c, ub);
+    U32(p.a + (uint64_t(id) * (K / 2) + g * 4)).v[0] = c;
+    int sum = 0;
+    for (uint j = 0; j < 8; ++j) {
+      int a = int((c >> (4 * j)) & 15u);
+      sum += 16 * (a >= 8 ? a - 16 : a) + ub;
+    }
+    gsum[g] = sum;
+    uval[g] = ub;
+    gpeak = max(gpeak, abs(float(sum)));
+  }
+  gpeak = block_max(gpeak);
+  int ip = int(gpeak);
+  float gsu = ip > 0 ? float(ip) / 7.0 : 1.0;
+  for (uint g2 = tid; g2 < G / 2; g2 += 256) {
+    int u0 = uval[2 * g2], u1 = uval[2 * g2 + 1];
+    U8(p.u + uint64_t(id) * (K / 16) + g2).v[0] = uint8_t((u0 & 15) | ((u1 & 15) << 4));
+    int a = ip > 0 ? clamp(div_round_even(7 * gsum[2 * g2], ip), -7, 7) : 0;
+    int b = ip > 0 ? clamp(div_round_even(7 * gsum[2 * g2 + 1], ip), -7, 7) : 0;
+    U8(p.zs + uint64_t(id) * (K / 16) + g2).v[0] = uint8_t((a & 15) | ((b & 15) << 4));
+  }
+  if (tid == 0) {
+    F32(p.s).v[id] = s;
+    F32(p.gs).v[id] = gsu * s;
+  }
+}

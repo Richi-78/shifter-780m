@@ -17,7 +17,8 @@ struct Options {
   bool verbose = false;
   bool timing = false; // per-stage GPU timestamps
   bool trace = false;  // keep the residual after every layer (last_trace)
-  bool a4 = false;     // prefill SHI4 projections with native INT4 WMMA (HSA)
+  bool a4 = false;     // prefill SHI4 projections with A4 activations (3-product profile)
+  bool a4hsa = false;  // ... on native INT4 WMMA through HSA (experimental, see README)
   std::filesystem::path hipDir; // a4.hsaco, gemm.hsaco (default: spv/../hip)
   uint32_t chunk = 1024; // prefill tokens per batch
   uint32_t layersPerSubmit = 1; // prefill layers per GPU submission
@@ -83,6 +84,15 @@ private:
   void a4_experts(const sq::Weight &w, const char *in, uint32_t inStride, bool gather,
                   uint32_t tokens, const char *y);
   double hipSeconds(const char *stage, double s);
+  void vk_a4_linear(const std::string &weight, const char *in, uint32_t tokens, const char *y, uint32_t ldy,
+                    uint32_t split, const char *y2, uint32_t ldy2);
+  void vk_a4_experts(const sq::Weight &w, const char *in, uint32_t inStride, bool gather, uint32_t tokens,
+                     const char *y);
+  void prep_qs_vk();
+ public:
+  // Debug: A4 projection (Vulkan path) of a dense SHI4 weight on Tn input rows.
+  std::vector<float> probe_a4(const std::string &name, const std::vector<float> &x, uint32_t tokens);
+ private:
   void alloc_batch();
   void batch_layer(uint32_t layer, uint32_t tokens, uint32_t pos0);
   void batch_proj(const std::string &weight, const char *in, uint32_t tokens, const char *y,

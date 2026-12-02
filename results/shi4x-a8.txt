@@ -1,0 +1,5 @@
+# shi4x-a8: models/Qwen3.6-35B-A3B-SHI4-experts.gguf   (2026-12-02T00:15:20+00:00)
+PPL 6.4849 over 20480 tokens (80 chunks of 512)
+prefill 1000 tokens 2.697 s (370.8 tok/s)
+prefill 4000 tokens 11.685 s (342.3 tok/s)
+decode after 1500-token prompt: 42.3 ms/token (23.6 tok/s)

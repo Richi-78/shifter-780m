@@ -85,7 +85,7 @@ void Model::alloc_batch() {
     region("a4s", R * 4);
     region("a4g", R * 4);
   }
-  batch_ = opt_.a4 ? gpu_.alloc_exportable(at, "prefill scratch") : gpu_.alloc(at, "prefill scratch");
+  batch_ = opt_.a4hsa ? gpu_.alloc_exportable(at, "prefill scratch") : gpu_.alloc(at, "prefill scratch");
 }
 
 // Dense INT8 projection of rows [0, n) over `in` ([T][K] FP32): one A8 record
@@ -146,9 +146,13 @@ void Model::batch_linear(const std::string &name, uint64_t in, uint32_t Tn, uint
 void Model::batch_proj(const std::string &name, const char *in, uint32_t Tn, const char *y, uint32_t ldy,
                        uint32_t split, const char *y2, uint32_t ldy2) {
   if (opt_.a4 && ck_.weight(name).codec == sq::Codec::SHI4P) {
-    a4_flush();
-    a4_linear(name, in, Tn, y, ldy, split, y2, ldy2);
-    a4_resume();
+    if (opt_.a4hsa) {
+      a4_flush();
+      a4_linear(name, in, Tn, y, ldy, split, y2, ldy2);
+      a4_resume();
+    } else {
+      vk_a4_linear(name, in, Tn, y, ldy, split, y2, ldy2);
+    }
     return;
   }
   const uint64_t BA = batch_.address;
@@ -260,7 +264,9 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
     return "gemm" + std::to_string(w.codec == sq::Codec::SHI4P ? 14 : sq::codec_bits(w.codec)) + "_32";
   };
   auto corrOf = [&](const sq::Weight &w) { return w.codec == sq::Codec::SHI4P ? addr(w.corrections) : 0; };
-  if (a4g) {
+  if (a4g && !opt_.a4hsa) {
+    vk_a4_experts(gw, "xn", H, true, Tn, "gu");
+  } else if (a4g) {
     a4_flush();
     a4_experts(gw, "xn", H, true, Tn, "gu");
     a4_resume();
@@ -282,7 +288,9 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
   SwigluPush sws{R("gus"), R("acts"), F};
   gpu_.dispatch(pipe_["swiglu"], sws, (F + 255) / 256, Tn);
   gpu_.barrier();
-  if (a4d) {
+  if (a4d && !opt_.a4hsa) {
+    vk_a4_experts(dw, "act", F, false, Tn, "yd");
+  } else if (a4d) {
     a4_flush();
     a4_experts(dw, "act", F, false, Tn, "yd");
     a4_resume();
@@ -544,6 +552,113 @@ void Model::a4_experts(const sq::Weight &w, const char *in, uint32_t inStride, b
            reinterpret_cast<const uint32_t *>(bh("cnt")), reinterpret_cast<const uint32_t *>(bh("off")), 0, 0};
   hipSeconds("gemm", hsa_->dispatch(hsa_->kernel("gemm_a4_3p"), &g, sizeof g, rows / 128, (Tn + 63) / 64,
                                     c.experts, 256));
+}
+
+} // namespace eng
+
+// ---------------------------------------------------------------------------
+// A4 prefill on Vulkan: the same three-product arithmetic with the 4-bit
+// operands widened to INT8 for the cooperative-matrix GEMM (no INT4 speed-up;
+// Vulkan exposes no INT4 matrix type). Stable on this machine.
+namespace {
+struct ActPush { uint64_t x, tok, sel, map, signs, scaleIn, a, u, zs, s, gs; uint32_t K, inStride, rowBase; };
+struct QsPush { uint64_t codes, qs, wsc; uint32_t K, rowOffset; };
+struct GemmA4Push { uint64_t wq, wr, wqs, wsc, so, aa, au, az, s, gs, y, cnt, off; uint32_t K, rows, rowBase, T, ldy, yCol; };
+} // namespace
+
+namespace eng {
+
+void Model::prep_qs_vk() {
+  for (const sq::Weight *w : shi4Weights_)
+    for (uint64_t r0 = 0; r0 < w->n; r0 += 16384) {
+      uint32_t rows = uint32_t(std::min<uint64_t>(16384, w->n - r0));
+      gpu_.begin();
+      QsPush q{addr(w->core), addr(w->core + ".qs"), addr(w->core + ".wsc"), uint32_t(w->k), uint32_t(r0)};
+      gpu_.dispatch(pipe_["prep_qs"], q, rows);
+      gpu_.submit_wait();
+    }
+}
+
+void Model::vk_a4_linear(const std::string &name, const char *in, uint32_t Tn, const char *y, uint32_t ldy,
+                         uint32_t split, const char *y2, uint32_t ldy2) {
+  const sq::Weight &w = ck_.weight(name);
+  const uint32_t K = uint32_t(w.k);
+  const uint64_t BA = batch_.address;
+  auto R = [&](const char *n) { return BA + boff_.at(n); };
+  for (const auto &seg : w.segments) {
+    ActPush ap{R(in), 0, 0, 0, w.rotated ? addr(w.signs) : 0, addr(w.inputScale), R("a4a"), R("a4u"), R("a4z"),
+               R("a4s"), R("a4g"), K, K, seg.scaleIndex};
+    gpu_.dispatch(pipe_["act_a4"], ap, Tn);
+    gpu_.barrier();
+    auto run = [&](uint64_t a, uint64_t b, const char *dst, uint32_t ld, uint64_t origin) {
+      if (a >= b)
+        return;
+      GemmA4Push g{addr(w.core), addr(w.corrections), addr(w.core + ".qs"), addr(w.core + ".wsc"),
+                   addr(w.outputScale), R("a4a"), R("a4u"), R("a4z"), R("a4s"), R("a4g"), R(dst), 0, 0,
+                   K, uint32_t(b - a), uint32_t(a), Tn, ld, uint32_t(a - origin)};
+      gpu_.dispatch(pipe_["gemm_a4"], g, uint32_t((b - a + 127) / 128), (Tn + 63) / 64, 1);
+    };
+    if (split == 0) {
+      run(seg.begin, seg.end, y, ldy, 0);
+    } else {
+      run(seg.begin, std::min<uint64_t>(seg.end, split), y, ldy, 0);
+      run(std::max<uint64_t>(seg.begin, split), seg.end, y2, ldy2, split);
+    }
+    gpu_.barrier();
+  }
+}
+
+std::vector<float> Model::probe_a4(const std::string &name, const std::vector<float> &x, uint32_t Tn) {
+  const sq::Weight &w = ck_.weight(name);
+  if (w.codec != sq::Codec::SHI4P || !opt_.a4 || opt_.a4hsa)
+    throw sq::Error("probe_a4 needs a SHI4 weight and --a4");
+  gpu_.upload(batch_, boff_.at("xn"), x.data(), x.size() * 4);
+  gpu_.begin();
+  vk_a4_linear(name, "xn", Tn, "big", uint32_t(w.n), 0, nullptr, 0);
+  gpu_.host_barrier();
+  gpu_.submit_wait();
+  std::vector<float> y(uint64_t(Tn) * w.n);
+  gpu_.download(batch_, boff_.at("big"), y.data(), y.size() * 4);
+  if (const char *dump = std::getenv("ENGINE_A4_DUMP")) { // records of the last segment
+    const uint64_t K = w.k;
+    std::vector<uint8_t> a(Tn * K / 2), u(Tn * K / 16), z(Tn * K / 16);
+    std::vector<float> sv(Tn), gv(Tn);
+    gpu_.download(batch_, boff_.at("a4a"), a.data(), a.size());
+    gpu_.download(batch_, boff_.at("a4u"), u.data(), u.size());
+    gpu_.download(batch_, boff_.at("a4z"), z.data(), z.size());
+    gpu_.download(batch_, boff_.at("a4s"), sv.data(), Tn * 4);
+    gpu_.download(batch_, boff_.at("a4g"), gv.data(), Tn * 4);
+    FILE *f = std::fopen(dump, "wb");
+    std::fwrite(a.data(), 1, a.size(), f);
+    std::fwrite(u.data(), 1, u.size(), f);
+    std::fwrite(z.data(), 1, z.size(), f);
+    std::fwrite(sv.data(), 4, Tn, f);
+    std::fwrite(gv.data(), 4, Tn, f);
+    const Placed &pq = weights_.at(w.core + ".qs"), &pw = weights_.at(w.core + ".wsc");
+    std::vector<uint8_t> qs(pq.size), ws(pw.size);
+    gpu_.download(arenas_[pq.arena], pq.off, qs.data(), qs.size());
+    gpu_.download(arenas_[pw.arena], pw.off, ws.data(), ws.size());
+    std::fwrite(qs.data(), 1, qs.size(), f);
+    std::fwrite(ws.data(), 1, ws.size(), f);
+    std::fclose(f);
+  }
+  return y;
+}
+
+void Model::vk_a4_experts(const sq::Weight &w, const char *in, uint32_t inStride, bool gather, uint32_t Tn,
+                          const char *y) {
+  const auto &c = ck_.config();
+  const uint32_t K = uint32_t(w.k), rows = uint32_t(w.n / c.experts);
+  const uint64_t BA = batch_.address;
+  auto R = [&](const char *n) { return BA + boff_.at(n); };
+  ActPush ap{R(in), gather ? R("rtok") : 0, R("rexp"), scale_map(w), addr(w.signs), addr(w.inputScale),
+             R("a4a"), R("a4u"), R("a4z"), R("a4s"), R("a4g"), K, inStride, 0};
+  gpu_.dispatch(pipe_["act_a4"], ap, Tn * c.topK);
+  gpu_.barrier();
+  GemmA4Push g{addr(w.core), addr(w.corrections), addr(w.core + ".qs"), addr(w.core + ".wsc"), addr(w.outputScale),
+               R("a4a"), R("a4u"), R("a4z"), R("a4s"), R("a4g"), R(y), R("cnt"), R("off"),
+               K, rows, 0, Tn, rows, 0};
+  gpu_.dispatch(pipe_["gemm_a4"], g, rows / 128, (Tn + 63) / 64, c.experts);
 }
 
 } // namespace eng

@@ -31,7 +31,7 @@ int main(int argc, char **argv) try {
   std::string pplFile;
   uint32_t pplCtx = 512;
   int pplChunks = 0;
-  std::string layersIn, layersOut;
+  std::string layersIn, layersOut, probeA4;
   std::vector<uint32_t> ids;
   int gen = 0, hiddenLayer = -1;
   eng::Options o;
@@ -55,6 +55,8 @@ int main(int argc, char **argv) try {
     else if (a == "--ppl-ctx") pplCtx = uint32_t(std::stoul(next()));
     else if (a == "--ppl-chunks") pplChunks = std::stoi(next());
     else if (a == "--a4") o.a4 = true;
+    else if (a == "--probe-a4") { probeA4 = next(); probeIn = next(); probeOut = next(); }
+    else if (a == "--a4-hsa") o.a4 = o.a4hsa = true;
     else if (a == "--timing") o.timing = true;
     else if (a == "--trace") { o.trace = true; traceFile = next(); }
     else if (a == "--capacity") o.capacity = uint32_t(std::stoul(next()));
@@ -110,6 +112,20 @@ int main(int argc, char **argv) try {
                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
     std::printf("PPL %.4f over %zu tokens (%zu chunks of %u)\n", std::exp(nll / double(count)), count, chunks, pplCtx);
+    return 0;
+  }
+  if (!probeA4.empty()) {
+    if (spv.empty()) spv = (std::filesystem::path(argv[0]).parent_path() / "spv").string();
+    o.a4 = true;
+    eng::Model pm(model, spv, o);
+    const auto &w = pm.checkpoint().weight(probeA4);
+    std::ifstream in(probeIn, std::ios::binary | std::ios::ate);
+    uint32_t Tn = uint32_t(size_t(in.tellg()) / 4 / w.k);
+    std::vector<float> x(size_t(Tn) * w.k);
+    in.seekg(0);
+    in.read(reinterpret_cast<char *>(x.data()), std::streamsize(x.size() * 4));
+    auto y = pm.probe_a4(probeA4, x, Tn);
+    std::ofstream(probeOut, std::ios::binary).write(reinterpret_cast<const char *>(y.data()), std::streamsize(y.size() * 4));
     return 0;
   }
   if (!probeW.empty()) {

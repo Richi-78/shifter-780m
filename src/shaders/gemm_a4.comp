@@ -1,0 +1,123 @@
+#version 460
+// SHI4 x A4 three-product prefill GEMM evaluated with INT8 WMMA (Shifter's
+// "widening" implementation of the A4 profile: same operands, same sums):
+//   y[t,n] = so[n] * ( 256*s_t*dot(q, a) + 16*s_t*wsc[n]*dot(qs, u)
+//                      + gs_t*dot(r, zs) )
+// q, a widened from 4 to 8 bits for 16x16x16 INT8 cooperative matrices; the
+// two K/8-long group products run in the epilogue with packed dot products.
+// Tile 128 rows x 64 tokens (4 subgroups x 32 rows), K stages of 64.
+// Dense: tokens [0,T) (records = tokens), weight rows rowBase + n written at
+// column yCol + n. Experts (cnt != 0): workgroup z = expert, records
+// off[e].. off[e]+cnt[e]-1, weight rows e*rows + n, output row = record.
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+layout(local_size_x = 128) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t wq, wr, wqs, wsc, so, aa, au, az, s, gs, y, cnt, off;
+  uint K, rows, rowBase, T, ldy, yCol;
+} p;
+
+const uint TN = 128, TM = 64, KS = 64, KW = KS / 4;
+shared uint Ws[TN * KW];
+shared uint As[TM * KW];
+shared int Cst[4][256];
+shared uint tokRec[TM];
+
+uint spread(uint two) {
+  uint x = (two & 0xFFu) | ((two & 0xFF00u) << 8);
+  return (x | (x << 4)) & 0x0F0F0F0Fu;
+}
+uint sext(uint u) { return u | ((u & 0x08080808u) * 30u); }
+// 4 packed nibbles (16 bits) -> 4 signed bytes.
+uint wide(uint two) { return sext(spread(two)); }
+
+void main() {
+  uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  uint n0 = gl_WorkGroupID.x * TN, t0 = gl_WorkGroupID.y * TM, e = gl_WorkGroupID.z;
+  uint count = p.T, base = 0;
+  uint64_t rowOrigin = p.rowBase;
+  if (p.cnt != 0) {
+    count = U32(p.cnt).v[e];
+    base = U32(p.off).v[e];
+    rowOrigin = uint64_t(e) * p.rows;
+  }
+  if (t0 >= count) return;
+  uint nt = min(TM, count - t0);
+  if (tid < TM) tokRec[tid] = base + t0 + min(tid, nt - 1);
+  barrier();
+
+  coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[2][4];
+  for (uint j = 0; j < 2; ++j)
+    for (uint i = 0; i < 4; ++i)
+      acc[j][i] = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+
+  uint64_t wrow = rowOrigin + n0 + tid;
+  bool rowOk = n0 + tid < p.rows;
+  uint at = tid >> 1, ah = tid & 1;
+  uint64_t arec = p.aa + uint64_t(tokRec[at]) * (p.K / 2);
+  bool tokOk = at < nt;
+  for (uint k0 = 0; k0 < p.K; k0 += KS) {
+    barrier();
+    // Weights: row tid, 64 codes (32 bytes) -> 16 words of INT8.
+    for (uint q = 0; q < 2; ++q) {
+      uvec4 v = rowOk ? V4(p.wq + wrow * (p.K / 2) + k0 / 2 + q * 16).v[0] : uvec4(0);
+      for (uint j = 0; j < 4; ++j) {
+        Ws[tid * KW + q * 8 + j * 2] = wide(v[j] & 0xFFFFu);
+        Ws[tid * KW + q * 8 + j * 2 + 1] = wide(v[j] >> 16);
+      }
+    }
+    // Activations: token at, half ah: 32 codes (16 bytes) -> 8 words.
+    {
+      uvec4 v = tokOk ? V4(arec + k0 / 2 + ah * 16).v[0] : uvec4(0);
+      for (uint j = 0; j < 4; ++j) {
+        As[at * KW + ah * 8 + j * 2] = wide(v[j] & 0xFFFFu);
+        As[at * KW + ah * 8 + j * 2 + 1] = wide(v[j] >> 16);
+      }
+    }
+    barrier();
+    for (uint kk = 0; kk < KS; kk += 16) {
+      coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
+      coopMatLoad(b0, Ws, (sg * 32) * KW + kk / 4, KW, gl_CooperativeMatrixLayoutColumnMajor);
+      coopMatLoad(b1, Ws, (sg * 32 + 16) * KW + kk / 4, KW, gl_CooperativeMatrixLayoutColumnMajor);
+      for (uint i = 0; i < 4; ++i) {
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+        coopMatLoad(a, As, (i * 16) * KW + kk / 4, KW, gl_CooperativeMatrixLayoutRowMajor);
+        acc[0][i] = coopMatMulAdd(a, b0, acc[0][i]);
+        acc[1][i] = coopMatMulAdd(a, b1, acc[1][i]);
+      }
+    }
+  }
+  barrier();
+  const uint G16 = p.K / 16; // bytes per row of a group plane
+  for (uint j = 0; j < 2; ++j)
+    for (uint i = 0; i < 4; ++i) {
+      coopMatStore(acc[j][i], Cst[sg], 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+      subgroupMemoryBarrierShared();
+      subgroupBarrier();
+      for (uint el = lane; el < 256; el += 32) {
+        uint t = i * 16 + el / 16, n = sg * 32 + j * 16 + el % 16;
+        if (t < nt && n0 + n < p.rows) {
+          uint rec = tokRec[t];
+          uint64_t wr = rowOrigin + n0 + n;
+          U32 QS = U32(p.wqs + wr * G16), RR = U32(p.wr + wr * G16);
+          U32 UU = U32(p.au + uint64_t(rec) * G16), ZZ = U32(p.az + uint64_t(rec) * G16);
+          int d2 = 0, d3 = 0;
+          for (uint w = 0; w < G16 / 4; ++w) { // 8 groups per word
+            uint qs = QS.v[w], uu = UU.v[w], rr = RR.v[w], zz = ZZ.v[w];
+            d2 += dotPacked4x8EXT(int(wide(qs & 0xFFFFu)), int(wide(uu & 0xFFFFu))) +
+                  dotPacked4x8EXT(int(wide(qs >> 16)), int(wide(uu >> 16)));
+            d3 += dotPacked4x8EXT(int(wide(rr & 0xFFFFu)), int(wide(zz & 0xFFFFu))) +
+                  dotPacked4x8EXT(int(wide(rr >> 16)), int(wide(zz >> 16)));
+          }
+          float st = F32(p.s).v[rec];
+          float v = 256.0 * st * float(Cst[sg][el]) + 16.0 * st * F32(p.wsc).v[uint(wr)] * float(d2) +
+                    F32(p.gs).v[rec] * float(d3);
+          uint outRow = p.cnt != 0 ? rec : t0 + t;
+          F32(p.y + (uint64_t(outRow) * p.ldy + p.yCol + n0 + n) * 4).v[0] = bf16_at(p.so, uint(wr)) * v;
+        }
+      }
+      subgroupBarrier();
+    }
+}

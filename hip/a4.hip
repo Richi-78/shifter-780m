@@ -17,6 +17,13 @@ DEV float wave_sum(float v) {
   return v;
 }
 DEV float round_even(float x) { return __builtin_rintf(x); } // default rounding: nearest even
+// round-half-even(n / d) for d > 0, exact in integers (matches the shaders).
+DEV int div_round_even(int n, int d) {
+  int q = n / d, r = n - q * d;
+  if (r < 0) { q -= 1; r += d; }
+  if (2 * r > d || (2 * r == d && (q & 1) != 0)) q += 1;
+  return q;
+}
 DEV int clamp7(float v) { return int(v < -7.f ? -7.f : v > 7.f ? 7.f : v); }
 
 // ---------------------------------------------------------------- prep_qs
@@ -46,9 +53,11 @@ void prep_qs(QsArgs p) {
   sync_threads();
   peak = red[0];
   for (u32 i = 1; i < 8; ++i) peak = __builtin_fmaxf(peak, red[i]);
-  float sc = peak > 0 ? peak / 7.0f : 1.0f;
+  int ip = int(peak);
+  float sc = ip > 0 ? float(ip) / 7.0f : 1.0f;
+  auto q7 = [&](int v) { int t = ip > 0 ? div_round_even(7 * v, ip) : 0; return t < -7 ? -7 : t > 7 ? 7 : t; };
   for (u32 g2 = tid; g2 < G / 2; g2 += 256) {
-    int a = clamp7(round_even(float(sums[2 * g2]) / sc)), b = clamp7(round_even(float(sums[2 * g2 + 1]) / sc));
+    int a = q7(sums[2 * g2]), b = q7(sums[2 * g2 + 1]);
     p.qs[u64(row) * (p.K / 16) + g2] = u8((a & 15) | ((b & 15) << 4));
   }
   if (tid == 0) p.wsc[row] = sc;
@@ -145,7 +154,7 @@ void act_a4(ActArgs p) {
   const float s = __builtin_fmaxf(clips[bc] * peak / 119.0f, 1e-30f);
   // Final codes and group sums (in units of s).
   float gpeak = 0;
-  __shared__ float gsum[512];
+  __shared__ int gsum[512];
   for (u32 g = tid; g < G; g += 256) {
     u32 c;
     int ub;
@@ -156,7 +165,7 @@ void act_a4(ActArgs p) {
       int a = int((c >> (4 * j)) & 15u);
       sum += 16 * (a >= 8 ? a - 16 : a) + ub;
     }
-    gsum[g] = float(sum);
+    gsum[g] = sum;
     gpeak = __builtin_fmaxf(gpeak, __builtin_fabsf(float(sum)));
     // u nibbles: pack two groups per byte (written below after a barrier).
     z[g] = float(ub);
@@ -166,11 +175,13 @@ void act_a4(ActArgs p) {
   sync_threads();
   gpeak = red[0];
   for (u32 i = 1; i < 8; ++i) gpeak = __builtin_fmaxf(gpeak, red[i]);
-  float gsu = gpeak > 0 ? gpeak / 7.0f : 1.0f; // in units of s
+  int gp = int(gpeak);
+  float gsu = gp > 0 ? float(gp) / 7.0f : 1.0f; // in units of s
+  auto z7 = [&](int v) { int t = gp > 0 ? div_round_even(7 * v, gp) : 0; return t < -7 ? -7 : t > 7 ? 7 : t; };
   for (u32 g2 = tid; g2 < G / 2; g2 += 256) {
     int u0 = int(z[2 * g2]), u1 = int(z[2 * g2 + 1]);
     p.u[u64(id) * (K / 16) + g2] = u8((u0 & 15) | ((u1 & 15) << 4));
-    int a = clamp7(round_even(gsum[2 * g2] / gsu)), b = clamp7(round_even(gsum[2 * g2 + 1] / gsu));
+    int a = z7(gsum[2 * g2]), b = z7(gsum[2 * g2 + 1]);
     p.zs[u64(id) * (K / 16) + g2] = u8((a & 15) | ((b & 15) << 4));
   }
   if (tid == 0) {

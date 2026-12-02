@@ -1,0 +1,46 @@
+#version 460
+// SHI4 weight group sums for the A4 second product (port of hip/a4.hip):
+// codes [N][K/2] -> qs [N][K/16] (4-bit, [-7,7]) and wsc[N], qsum ~ wsc*qs:
+// peak = max|qsum| per row, qs = round_half_even(7*qsum/peak) exactly,
+// wsc = peak/7.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P { uint64_t codes, qs, wsc; uint K, rowOffset; } p;
+// round-half-even(n / d) for d > 0, exact in integers (float division in
+// shaders is not correctly rounded, and these ratios hit .5 often).
+int div_round_even(int n, int d) {
+  int q = n / d, r = n - q * d;
+  if (r < 0) { q -= 1; r += d; }
+  if (2 * r > d || (2 * r == d && (q & 1) != 0)) q += 1;
+  return q;
+}
+shared int sums[512];
+shared float red[8];
+void main() {
+  uint row = gl_WorkGroupID.x + p.rowOffset, tid = gl_LocalInvocationID.x, G = p.K / 8;
+  U32 C = U32(p.codes + uint64_t(row) * (p.K / 2));
+  float peak = 0;
+  for (uint g = tid; g < G; g += 256) {
+    uint w = C.v[g];
+    int s = 0;
+    for (uint e = 0; e < 8; ++e) {
+      int q = int((w >> (4 * e)) & 15u);
+      s += q >= 8 ? q - 16 : q;
+    }
+    sums[g] = s;
+    peak = max(peak, abs(float(s)));
+  }
+  peak = subgroupMax(peak);
+  if (subgroupElect()) red[gl_SubgroupID] = peak;
+  barrier();
+  peak = red[0];
+  for (uint i = 1; i < gl_NumSubgroups; ++i) peak = max(peak, red[i]);
+  int ip = int(peak);
+  float sc = ip > 0 ? float(ip) / 7.0 : 1.0;
+  for (uint g2 = tid; g2 < G / 2; g2 += 256) {
+    int a = ip > 0 ? clamp(div_round_even(7 * sums[2 * g2], ip), -7, 7) : 0;
+    int b = ip > 0 ? clamp(div_round_even(7 * sums[2 * g2 + 1], ip), -7, 7) : 0;
+    U8(p.qs + uint64_t(row) * (p.K / 16) + g2).v[0] = uint8_t((a & 15) | ((b & 15) << 4));
+  }
+  if (tid == 0) F32(p.wsc).v[row] = sc;
+}

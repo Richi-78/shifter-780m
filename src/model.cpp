@@ -1,5 +1,6 @@
 #include "model.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -74,6 +75,9 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   pipe_["attn_fa"] = mk("attn_fa", 64);
   pipe_["gemm_bf16"] = mk("gemm_bf16", 40);
   pipe_["logprob"] = mk("logprob", 32);
+  pipe_["act_a4"] = mk("act_a4", 104); // 100-byte block, C++ struct padded to 104
+  pipe_["prep_qs"] = mk("prep_qs", 32);
+  pipe_["gemm_a4"] = mk("gemm_a4", 128);
 
   if (c.linKeyDim != 128 || c.linValueDim != 128 || c.headDim != 256 || c.experts != 256 ||
       c.hidden % 512 || c.topK + 1 > A8Slots)
@@ -122,10 +126,12 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   ioEmbedOff_ = (ioLogitsOff_ + uint64_t(c.vocab) * 4 + uint64_t(c.layers) * H * 4 + 4095) & ~uint64_t(4095);
   io_ = gpu_.alloc_host(ioEmbedOff_ + uint64_t(opt_.chunk) * H * 4, "io");
   alloc_batch();
-  if (opt_.a4) {
+  if (opt_.a4 && opt_.a4hsa) {
     if (opt_.hipDir.empty())
       opt_.hipDir = spv.parent_path() / "hip";
     init_a4();
+  } else if (opt_.a4) {
+    prep_qs_vk();
   }
 
   auto emb = ck_.weight("text.token_embedding");
@@ -199,20 +205,28 @@ void Model::upload_weights() {
       gpu_.upload(b, 0, map.data(), map.size() * 4);
       scaleMaps_[w.name] = b;
     }
-  // Place tensors in arenas of up to 1 GiB (exportable for HSA when A4 is on).
+  // Place tensors in arenas of up to 1 GiB (exportable for HSA when A4 is on),
+  // first-fit decreasing so little of each arena is left unused.
   const uint64_t cap = 1ull << 30;
-  uint64_t used = cap;
-  for (auto &n : names) {
+  std::vector<std::string> order = names;
+  std::stable_sort(order.begin(), order.end(),
+                   [&](const std::string &a, const std::string &b) { return sizes[a] > sizes[b]; });
+  std::vector<uint64_t> used;
+  std::vector<uint64_t> capOf;
+  for (auto &n : order) {
     uint64_t sz = (sizes[n] + 64 + 255) & ~uint64_t(255);
-    if (used + sz > cap) {
-      uint64_t bytes = std::max(cap, sz);
-      arenas_.push_back(opt_.a4 ? gpu_.alloc_exportable(bytes, "weight arena")
-                                : gpu_.alloc(bytes, "weight arena"));
-      used = 0;
+    uint32_t a = 0;
+    while (a < used.size() && used[a] + sz > capOf[a]) ++a;
+    if (a == used.size()) {
+      used.push_back(0);
+      capOf.push_back(std::max(cap, sz));
     }
-    weights_[n] = {uint32_t(arenas_.size() - 1), used, sizes[n]};
-    used += sz;
+    weights_[n] = {a, used[a], sizes[n]};
+    used[a] += sz;
   }
+  for (std::size_t a = 0; a < used.size(); ++a)
+    arenas_.push_back(opt_.a4 ? gpu_.alloc_exportable(used[a], "weight arena")
+                              : gpu_.alloc(used[a], "weight arena"));
   for (auto &n : names) {
     if (!ck_.has_tensor(n))
       continue; // derived A4 plane, filled on the GPU

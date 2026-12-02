@@ -1,0 +1,5 @@
+# sq4: models/Qwen3.6-35B-A3B-SQ4.gguf   (2026-12-01T23:41:58+00:00)
+PPL 6.4812 over 20480 tokens (80 chunks of 512)
+prefill 1000 tokens 2.565 s (389.8 tok/s)
+prefill 4000 tokens 10.842 s (368.9 tok/s)
+decode after 1500-token prompt: 39.9 ms/token (25.1 tok/s)
