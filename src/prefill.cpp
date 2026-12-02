@@ -56,9 +56,9 @@ void Model::alloc_batch() {
   region("x", B * H * 4);
   region("xn", B * H * 4);
   region("xrot", B * H * 4);
-  region("recd", 4 * B * Rec);      // dense projections, up to 4 segments
-  region("ucols", 4 * (4096 + 1));  // INT8 outlier union (one segment at a time)
-  region("wu", WuBytes);            // INT8 weight columns at the union
+  region("recd", 4 * B * Rec);          // dense projections, up to 4 segments
+  region("ucols", 2 * 4 * (4096 + 1));  // INT8 outlier union (up to 2 overlapped segments)
+  region("wu", WuBytes);                // INT8 weight columns at the union
   region("rece", E * B * Rec);      // routed experts
   region("big", B * 12288 * 4);
   region("z", B * 4096 * 4);
@@ -153,7 +153,7 @@ void Model::batch_linear(const std::string &name, uint64_t in, uint32_t Tn, uint
       gpu_.barrier();
       struct { uint64_t w, ucols, wu; uint32_t K, row0, rows; } ga{addr(w.core), ucols, wu, uint32_t(w.k),
                                                                     uint32_t(r0), uint32_t(r1 - r0)};
-      gpu_.dispatch(pipe_["outlier_gather"], ga, uint32_t((r1 - r0 + 255) / 256), uint32_t(w.k / 32));
+      gpu_.dispatch(pipe_["outlier_gather"], ga, uint32_t((r1 - r0 + 31) / 32), uint32_t(w.k / 32));
       gpu_.barrier();
     }
     const bool use128 = !shi4 && Tn >= 128;
@@ -291,8 +291,11 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
   const sq::Weight &sgw = ck_.weight(p + "moe.shared.gate");
   const sq::Weight &sdw = ck_.weight(p + "moe.shared.down");
   const bool a4g = opt_.a4 && gw.codec == sq::Codec::SHI4P, a4d = opt_.a4 && dw.codec == sq::Codec::SHI4P;
-  const bool sgFast = !opt_.a4 && sgw.codec == sq::Codec::I8 && sgw.segments.size() == 1;
+  const bool sgFast = !opt_.a4 && sgw.codec == sq::Codec::I8 && sgw.segments.size() <= 2 &&
+                      uint64_t(sgw.n) * sgw.k <= WuBytes;
   const bool sdFast = !opt_.a4 && sdw.codec == sq::Codec::I8 && sdw.segments.size() == 1;
+  const uint64_t ucolsStride = 4u * (4096u + 1u);
+  const uint64_t wuHalf = WuBytes / 2;
   Bf16BPush rt{addr(p + "moe.router"), R("xn"), R("rlog"), H, c.experts + 1, Tn};
   gpu_.dispatch(pipe_["gemm_bf16"], rt, (c.experts + 1 + 63) / 64, (Tn + 63) / 64);
   if (!a4g && gw.rotated) {
@@ -300,17 +303,23 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
     gpu_.dispatch(pipe_["h512_rot_h"], hr, Tn);
   }
   if (sgFast) {
-    QuantPush sq{R("xn"), sgw.rotated ? addr(sgw.signs) : 0, addr(sgw.inputScale), 0, 0, 0,
-                 R("recd"), uint32_t(sgw.k), uint32_t(sgw.k), sgw.segments[0].scaleIndex, 0, Rec};
-    gpu_.dispatch(quant_pipe(uint32_t(sgw.k)), sq, Tn);
+    for (uint32_t s = 0; s < uint32_t(sgw.segments.size()); ++s) {
+      QuantPush sq{R("xn"), sgw.rotated ? addr(sgw.signs) : 0, addr(sgw.inputScale), 0, 0, 0,
+                   R("recd") + uint64_t(s) * Tn * Rec, uint32_t(sgw.k), uint32_t(sgw.k),
+                   sgw.segments[s].scaleIndex, 0, Rec};
+      gpu_.dispatch(quant_pipe(uint32_t(sgw.k)), sq, Tn);
+    }
   }
   gpu_.barrier();
   stamp("router.gemm");
   TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E};
   gpu_.dispatch(pipe_["topk"], tk, Tn);
   if (sgFast) {
-    struct { uint64_t a8, ucols; uint32_t T, K; } un{R("recd"), R("ucols"), Tn, uint32_t(sgw.k)};
-    gpu_.dispatch(pipe_["outlier_union"], un, 1);
+    for (uint32_t s = 0; s < uint32_t(sgw.segments.size()); ++s) {
+      struct { uint64_t a8, ucols; uint32_t T, K; } un{
+          R("recd") + uint64_t(s) * Tn * Rec, R("ucols") + uint64_t(s) * ucolsStride, Tn, uint32_t(sgw.k)};
+      gpu_.dispatch(pipe_["outlier_union"], un, 1);
+    }
   }
   gpu_.barrier();
   const uint32_t moeTm = Tn >= 1536 ? 128u : 64u;
@@ -318,10 +327,13 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
                Tn, E, c.experts, (2 * F + 127) / 128, (H + 127) / 128, moeTm};
   gpu_.dispatch(pipe_["group"], gr, 1);
   if (sgFast) {
-    uint64_t r0 = sgw.segments[0].begin, r1 = sgw.segments[0].end;
-    struct { uint64_t w, ucols, wu; uint32_t K, row0, rows; } ga{
-        addr(sgw.core), R("ucols"), R("wu"), uint32_t(sgw.k), uint32_t(r0), uint32_t(r1 - r0)};
-    gpu_.dispatch(pipe_["outlier_gather"], ga, uint32_t((r1 - r0 + 255) / 256), uint32_t(sgw.k / 32));
+    for (uint32_t s = 0; s < uint32_t(sgw.segments.size()); ++s) {
+      uint64_t r0 = sgw.segments[s].begin, r1 = sgw.segments[s].end;
+      struct { uint64_t w, ucols, wu; uint32_t K, row0, rows; } ga{
+          addr(sgw.core), R("ucols") + uint64_t(s) * ucolsStride, R("wu") + uint64_t(s) * wuHalf,
+          uint32_t(sgw.k), uint32_t(r0), uint32_t(r1 - r0)};
+      gpu_.dispatch(pipe_["outlier_gather"], ga, uint32_t((r1 - r0 + 31) / 32), uint32_t(sgw.k / 32));
+    }
   }
   gpu_.barrier();
   stamp("router");
@@ -335,16 +347,18 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
   };
   auto corrOf = [&](const sq::Weight &w) { return w.codec == sq::Codec::SHI4P ? addr(w.corrections) : 0; };
   auto dispatchSharedI8 = [&](const sq::Weight &w, uint64_t dst, uint32_t ldy, bool outFp16 = false) {
-    uint64_t r0 = w.segments[0].begin, r1 = w.segments[0].end;
-    GemmPush g{addr(w.core), R("recd"), addr(w.outputScale), dst, 0, 0, R("wu"), 0,
-               uint32_t(w.k), uint32_t(r1 - r0), 0, uint32_t(r0), Tn, ldy, uint32_t(r0),
-               uint32_t(r1 - r0), uint32_t(r0)};
-    if (Tn >= 128)
-      gpu_.dispatch(pipe_[outFp16 ? "gemm_i8_128_h" : "gemm_i8_128"], g, uint32_t((r1 - r0 + 127) / 128),
-                    (Tn + 127) / 128, 1);
-    else
-      gpu_.dispatch(pipe_[outFp16 ? "gemm8_32_h" : "gemm8_32"], g, uint32_t((r1 - r0 + 127) / 128),
-                    (Tn + 63) / 64, 1);
+    for (uint32_t s = 0; s < uint32_t(w.segments.size()); ++s) {
+      uint64_t r0 = w.segments[s].begin, r1 = w.segments[s].end;
+      GemmPush g{addr(w.core), R("recd") + uint64_t(s) * Tn * Rec, addr(w.outputScale), dst, 0, 0,
+                 R("wu") + uint64_t(s) * wuHalf, 0, uint32_t(w.k), uint32_t(r1 - r0), 0, uint32_t(r0),
+                 Tn, ldy, uint32_t(r0), uint32_t(r1 - r0), uint32_t(r0)};
+      if (Tn >= 128)
+        gpu_.dispatch(pipe_[outFp16 ? "gemm_i8_128_h" : "gemm_i8_128"], g, uint32_t((r1 - r0 + 127) / 128),
+                      (Tn + 127) / 128, 1);
+      else
+        gpu_.dispatch(pipe_[outFp16 ? "gemm8_32_h" : "gemm8_32"], g, uint32_t((r1 - r0 + 127) / 128),
+                      (Tn + 63) / 64, 1);
+    }
   };
   if (a4g && !opt_.a4hsa) {
     vk_a4_experts(gw, "xn", H, true, Tn, "gu");
@@ -383,7 +397,7 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
     uint64_t r0 = sdw.segments[0].begin, r1 = sdw.segments[0].end;
     struct { uint64_t w, ucols, wu; uint32_t K, row0, rows; } ga{
         addr(sdw.core), R("ucols"), R("wu"), uint32_t(sdw.k), uint32_t(r0), uint32_t(r1 - r0)};
-    gpu_.dispatch(pipe_["outlier_gather"], ga, uint32_t((r1 - r0 + 255) / 256), uint32_t(sdw.k / 32));
+    gpu_.dispatch(pipe_["outlier_gather"], ga, uint32_t((r1 - r0 + 31) / 32), uint32_t(sdw.k / 32));
     gpu_.barrier();
     stamp("moe.quant2");
     GemmPush dn{addr(dw.core), R("rece"), addr(dw.outputScale), R("yd"), R("cnt"), R("off"), corrOf(dw), R("tiles"),

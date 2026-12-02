@@ -12,6 +12,8 @@
 #include "common.glsl"
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint CODEC = 4;
@@ -313,44 +315,67 @@ void main() {
 
   if (sgM * 64u >= nt) return;
   uint col = lane & 15u;
-  for (uint j = 0; j < 2; ++j) {
-    uint n = sgN * 32 + j * 16 + col;
-    bool nOk = n0 + n < p.rows;
-    float so = nOk ? bf16_at(p.scaleOut, uint(rowOrigin + n0 + n)) : 0.0;
-    for (uint i = 0; i < 4; ++i) {
-      uint tBase = sgM * 64u + i * 16u;
-      if (tBase >= nt) break;
-      coopMatStore(acc[j][i], Wp, sg * 128u, 8u, gl_CooperativeMatrixLayoutRowMajor);
-      subgroupMemoryBarrierShared();
-      subgroupBarrier();
-      for (uint e = lane; e < 256; e += 32) {
-        uint t = tBase + (e >> 4);
-        float v = 0.0;
-        uint outRow = 0u;
-        if (t < nt && nOk) {
-          uint rec = tokRec[t];
-          uint no = tokNo[t];
-          float sparse = 0.0;
-          if (no != 0u) {
-            uint64_t a8 = p.a8 + uint64_t(rec) * 4608;
-            for (uint q = 0; q < no; ++q)
-              sparse += float(weight_at(rowOrigin + n0 + n, U32(a8).v[2 + q])) * F32(a8).v[34 + q];
+  uint halfBase = lane & 16u;
+  uint nA = sgN * 32u + col;
+  uint nB = nA + 16u;
+  bool okA = n0 + nA < p.rows;
+  bool okB = n0 + nB < p.rows;
+  float soA = okA ? bf16_at(p.scaleOut, uint(rowOrigin + n0 + nA)) : 0.0;
+  float soB = okB ? bf16_at(p.scaleOut, uint(rowOrigin + n0 + nB)) : 0.0;
+  uint64_t rA = rowOrigin + n0 + nA;
+  uint64_t rB = rowOrigin + n0 + nB;
+
+  for (uint i = 0; i < 4; ++i) {
+    uint tBase = sgM * 64u + i * 16u;
+    if (tBase >= nt) break;
+    coopMatStore(acc[0][i], Wp, sg * 128u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(acc[1][i], Ap, sg * 128u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    for (uint e = lane; e < 256u; e += 32u) {
+      uint t = tBase + (e >> 4);
+      bool tOk = t < nt;
+      uint rec = tOk ? tokRec[t] : 0u;
+      uint no = tOk ? tokNo[t] : 0u;
+      uint maxNo = subgroupMax(no);
+      float spA = 0.0, spB = 0.0;
+      if (maxNo != 0u) {
+        uint64_t a8 = p.a8 + uint64_t(rec) * 4608u;
+        for (uint q0 = 0; q0 < maxNo; q0 += 16u) {
+          bool qIn = tOk && (q0 + col < no);
+          uint myCol = qIn ? U32(a8 + (2u + q0 + col) * 4u).v[0] : 0u;
+          float myVl = qIn ? F32(a8 + (34u + q0 + col) * 4u).v[0] : 0.0;
+          uint qEnd = min(16u, maxNo - q0);
+          for (uint q = 0; q < qEnd; ++q) {
+            if (tOk && q0 + q < no) {
+              uint c = subgroupShuffle(myCol, halfBase + q);
+              float vl = subgroupShuffle(myVl, halfBase + q);
+              if (okA) spA = fma(float(weight_at(rA, c)), vl, spA);
+              if (okB) spB = fma(float(weight_at(rB, c)), vl, spB);
+            }
           }
-          uvec2 pair = Wp[sg * 128u + (e >> 1)];
-          int cval = int((e & 1u) == 0u ? pair.x : pair.y);
-          v = (float(cval) * tokScale[t] + sparse) * so;
-          outRow = p.cnt != 0 ? rec : t0 + t;
-          if (OUT_FP16 == 0u)
-            F32(p.y + (uint64_t(outRow) * p.ldy + p.yCol + n0 + n) * 4).v[0] = v;
-        }
-        if (OUT_FP16 != 0u) {
-          float vc = clamp(v, -65504.0, 65504.0);
-          float v1 = subgroupShuffleXor(vc, 1u);
-          if ((lane & 1u) == 0u && t < nt && nOk)
-            U32(p.y + (uint64_t(outRow) * p.ldy + p.yCol + n0 + n) * 2).v[0] = packHalf2x16(vec2(vc, v1));
         }
       }
-      subgroupBarrier();
+      float sc = tOk ? tokScale[t] : 0.0;
+      uvec2 pairA = Wp[sg * 128u + (e >> 1)];
+      uvec2 pairB = Ap[sg * 128u + (e >> 1)];
+      int cA = int((e & 1u) == 0u ? pairA.x : pairA.y);
+      int cB = int((e & 1u) == 0u ? pairB.x : pairB.y);
+      float vA = (tOk && okA) ? (float(cA) * sc + spA) * soA : 0.0;
+      float vB = (tOk && okB) ? (float(cB) * sc + spB) * soB : 0.0;
+      uint outRow = p.cnt != 0 ? rec : t0 + t;
+      if (OUT_FP16 == 0u) {
+        if (tOk && okA) F32(p.y + (uint64_t(outRow) * p.ldy + p.yCol + n0 + nA) * 4u).v[0] = vA;
+        if (tOk && okB) F32(p.y + (uint64_t(outRow) * p.ldy + p.yCol + n0 + nB) * 4u).v[0] = vB;
+      } else {
+        float c0 = clamp(vA, -65504.0, 65504.0), c1 = subgroupShuffleXor(c0, 1u);
+        float d0 = clamp(vB, -65504.0, 65504.0), d1 = subgroupShuffleXor(d0, 1u);
+        if ((lane & 1u) == 0u && tOk) {
+          if (okA) U32(p.y + (uint64_t(outRow) * p.ldy + p.yCol + n0 + nA) * 2u).v[0] = packHalf2x16(vec2(c0, c1));
+          if (okB) U32(p.y + (uint64_t(outRow) * p.ldy + p.yCol + n0 + nB) * 2u).v[0] = packHalf2x16(vec2(d0, d1));
+        }
+      }
     }
+    subgroupBarrier();
   }
 }

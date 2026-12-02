@@ -59,12 +59,11 @@ void main() {
     Ap[r * KP2 + h * 4 + 3] = aOk ? uvec2(packHalf2x16(nx3.xy), packHalf2x16(nx3.zw)) : uvec2(0);
     barrier();
 
-    if (k0 + KS < p.K) {
-      uint kw = (k0 + KS) / 8 + h * 2;  // uvec4 index (8 BF16s per uvec4)
-      uint kx = (k0 + KS) / 4 + h * 4;  // vec4 index (4 FP32s per vec4)
-      nw0 = W4.v[kw + 0]; nw1 = W4.v[kw + 1];
-      nx0 = X4.v[kx + 0]; nx1 = X4.v[kx + 1]; nx2 = X4.v[kx + 2]; nx3 = X4.v[kx + 3];
-    }
+    uint kn = min(k0 + KS, p.K - KS);
+    uint kw = kn / 8 + h * 2;  // uvec4 index (8 BF16s per uvec4)
+    uint kx = kn / 4 + h * 4;  // vec4 index (4 FP32s per vec4)
+    nw0 = W4.v[kw + 0]; nw1 = W4.v[kw + 1];
+    nx0 = X4.v[kx + 0]; nx1 = X4.v[kx + 1]; nx2 = X4.v[kx + 2]; nx3 = X4.v[kx + 3];
 
     [[unroll]] for (uint kk = 0; kk < 2; ++kk) {
       coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;

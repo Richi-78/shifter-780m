@@ -1,22 +1,47 @@
 #version 460
 // Gather an INT8 projection's weight columns at the outlier union (ucols, from
-// outlier_union): wu[u][n] = W[row0 + n][c_u] for n < rows. Workgroup
-// (256 rows, 32 union columns): x over rows, y over column chunks.
+// outlier_union): wu[u][n] = W[row0 + n][c_u] for n < rows.
+// Workgroup = (32 rows, 32 union columns), local_size_x = 256 (8 waves):
+// - Phase 1: each wave reads cols[0..cnt-1] of 4 rows (row is wave-uniform, so
+//   sorted outlier columns coalesce into shared 64B cache lines with 4x MLP).
+// - Phase 2: transpose through 1 KB LDS and write coalesced 32-byte row strips
+//   into wu[u0 + j][rBase .. rBase + 31].
 #include "common.glsl"
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P { uint64_t w, ucols, wu; uint K, row0, rows; } p;
+
 shared uint cols[32];
+shared uint8_t tile[32][33];
+
 void main() {
-  uint n = gl_GlobalInvocationID.x, u0 = gl_WorkGroupID.y * 32, tid = gl_LocalInvocationID.x;
+  uint rBase = gl_WorkGroupID.x * 32u;
+  uint u0 = gl_WorkGroupID.y * 32u;
+  uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
   uint U = U32(p.ucols).v[0];
   if (u0 >= U) return;
   uint cnt = min(32u, U - u0);
-  if (tid < cnt) cols[tid] = U32(p.ucols).v[1 + u0 + tid];
+  if (tid < cnt) cols[tid] = U32(p.ucols).v[1u + u0 + tid];
   barrier();
-  if (n >= p.rows) return;
-  I8 row = I8(p.w + uint64_t(p.row0 + n) * p.K);
-  int8_t v[32];
-  [[unroll]] for (uint j = 0; j < 32; ++j) v[j] = j < cnt ? row.v[cols[j]] : int8_t(0);
-  for (uint j = 0; j < cnt; ++j) I8(p.wu + uint64_t(u0 + j) * p.rows).v[n] = v[j];
+
+  uint colIdx = lane < cnt ? cols[lane] : 0u;
+  uint8_t v[4];
+  [[unroll]] for (uint s = 0; s < 4u; ++s) {
+    uint r = rBase + sg * 4u + s;
+    v[s] = (r < p.rows && lane < cnt)
+               ? uint8_t(I8(p.w + uint64_t(p.row0 + r) * p.K).v[colIdx])
+               : uint8_t(0);
+  }
+  [[unroll]] for (uint s = 0; s < 4u; ++s)
+    tile[sg * 4u + s][lane] = v[s];
+  barrier();
+
+  uint r = rBase + lane;
+  if (r < p.rows) {
+    [[unroll]] for (uint s = 0; s < 4u; ++s) {
+      uint j = sg * 4u + s;
+      if (j < cnt)
+        I8(p.wu + uint64_t(u0 + j) * p.rows).v[r] = int8_t(tile[lane][j]);
+    }
+  }
 }

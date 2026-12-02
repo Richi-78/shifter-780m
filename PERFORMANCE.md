@@ -8,9 +8,9 @@ Measured 2026-12-02 (decode numbers vary by ~3% with desktop load).
 
 | | llama.cpp Q4_K_M | shifter-780m SQ4 | vs. llama.cpp |
 |---|---:|---:|---:|
-| prefill 1,000 tokens | 435 tok/s | **875 tok/s** (`1.14 s`) | **2.01×** |
-| prefill 4,000 tokens | 427 tok/s | **1,065 tok/s** (`3.76 s`) | **2.49×** |
-| prefill 8,000 tokens | 342 tok/s | **1,011 tok/s** (`7.92 s`) | **2.96×** |
+| prefill 1,000 tokens | 435 tok/s | **1,002 tok/s** (`1.00 s`) | **2.30×** |
+| prefill 4,000 tokens | 427 tok/s | **1,205 tok/s** (`3.32 s`) | **2.82×** |
+| prefill 8,000 tokens | 342 tok/s | **1,168 tok/s** (`6.85 s`) | **3.42×** |
 | decode, short context (1-tok) | 24.6 tok/s | **27.4 tok/s** (`36.4 ms`) | **1.11×** |
 | decode, 8,000-token context (1-tok) | 20.1 tok/s | **25.8 tok/s** (`38.8 ms`) | **1.28×** |
 | decode + MTP (`K=3`, 65K shortlist), coding / 1K | 24.6 tok/s | **49.7 – 54.9 tok/s** | **2.02 – 2.23×** |
@@ -28,7 +28,7 @@ at `temperature = 0` and exact lossless Leviathan rejection sampling at
 - **1K technical markdown (`ids1000.txt`, greedy):** **49.7 tok/s** (`3.32 tok/rnd`, 81.5% accept) vs `27.3 tok/s` baseline (**1.82×**).
 - **10K OpenCode sessions (`opencode run`, `pinned@9984` / `live@10249`):** **35.5 – 47.1 tok/s** (`2.79–3.67 tok/rnd`) vs `~25 tok/s` baseline (**1.42–1.88×**).
 - **8K high-entropy prose (`ids8000.txt`, greedy):** **31.6 – 33.3 tok/s** at `K=3, 65K` (`34.2 tok/s` at `K=2, 32K`) vs `25.8 tok/s` baseline (**1.22–1.33×**).
-- **Prefill overhead:** **~1%** (`8.00 s` / `1,000 tok/s` with `--spec-k 3 --timing` vs `7.92 s` / `1,011 tok/s` clean at 8K — prefill only runs MTP input projection + attention QKV + RoPE, skipping MTP attention core and MoE).
+- **Prefill overhead:** **~3%** (`7.06 s` / `1,134 tok/s` with `--spec-k 3 --timing` vs `6.85 s` / `1,168 tok/s` clean at 8K — prefill only runs MTP input projection + attention QKV + RoPE, skipping MTP attention core and MoE).
 - **Small-batch verification (`T=4` @ 8K):** **63.2 ms** total (`gdn.in` 10.2 ms, `moe.gateup` 14.3 ms, `moe.down` 9.5 ms, `attn.core` 6.6 ms, `head` 5.2 ms for all 4 full-vocab logit vectors). Zero-copy `state_`/`specState_` swap on full accept (`0 ms`); exact zero-spill FP32 GDN replay rollback on partial accept (`~3.3–3.7 ms`).
 - **MTP draft latency:** `1.81 ms` (`32K` shortlist), `2.59 ms` (`65K`), `4.04 ms` (`131K`), `6.10 ms` (full `248K` vocab).
 - **Memory & cache persistence:** **21.91 GiB** resident at startup for `131072` virtual context (`22.18 GiB` at `262144` virtual context!) via Vulkan sparse virtual paged KV (`VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT`, committing `22 MiB` physical slabs per 1,024 tokens on demand vs `2.75 GiB` eager). Disk-persisted pinned system-prompt KV snapshots (`~278 MiB` at 10K, including MTP KV and `lastHidden`) save in `0.15 s` and reload at server startup in `0.04 s`.
@@ -39,11 +39,11 @@ shared expert, SQ4/5/6 routed experts and head, GDN state RMW, FP16 KV) at
 70–80 GB/s on the major kernels. Steady-state 8K decode is ~39.0 ms/tok
 (clean tokens down to 38.7 ms); short-context decode is ~36.4 ms/tok.
 
-Prefill at 8,000 tokens (`7.92 s` / `1,011 tok/s` clean wall; `8.00 s` wall / `7.97 s` GPU time with `--spec-k 3 --timing`):
-`gdn.in` 1.96 s, `moe.gateup` 1.40 s, `moe.down` 0.97 s, `attn.core` 0.76 s,
-`gdn.out` 0.70 s, `attn.in` 0.51 s, `gdn.rec` 0.43 s, `combine_moe` 0.25 s,
-`attn.out` 0.22 s, `moe.quant1` 0.22 s, `router.gemm` 0.13 s, `norm` 0.12 s,
-`moe.quant2` 0.11 s, `gdn.conv` 0.11 s, `mtp.kv` 0.06 s, `router` 0.01 s.
+Prefill at 8,000 tokens (`6.85 s` / `1,168 tok/s` clean wall; `7.06 s` wall / `7.02 s` GPU time with `--spec-k 3 --timing`):
+`gdn.in` 1.47 s, `moe.gateup` 1.27 s, `moe.down` 0.90 s, `attn.core` 0.78 s,
+`gdn.out` 0.50 s, `gdn.rec` 0.44 s, `attn.in` 0.40 s, `combine_moe` 0.25 s,
+`moe.quant1` 0.22 s, `router.gemm` 0.21 s, `attn.out` 0.16 s, `norm` 0.12 s,
+`moe.quant2` 0.11 s, `gdn.conv` 0.11 s, `mtp.kv` 0.06 s, `router` 0.02 s.
 Kernel microbenchmarks (`build/bench_*`, exact-reference checked):
 - Dense INT8 GEMM (`gemm_i8.comp`, `128×128`, `SW=2`): **6.57 TOPS** (`gdn.in`), **5.62 TOPS** (`attn.in`) vs 15.4 TOPS peak.
 - SQ4 expert GEMMs (`bench_moe_vk`, T=1024): **4.04 / 2.53 TOPS** (gate/up / down); `gemm_sq128.comp` (`128×128`) used for `Tn >= 1536`, `gemm.comp` (`128×64`) for smaller chunks, both with coalesced 32-bit `packHalf2x16` FP16 stores.
@@ -51,7 +51,7 @@ Kernel microbenchmarks (`build/bench_*`, exact-reference checked):
 - Decode attention (`attn_dec.comp`, coalesced 32-lane `H8` K loads + `V_FMA_MIX_F32`): **~400–416 µs/layer at 8K**, rel err `≤ 7.65e-7`.
 
 Key RDNA3 (gfx1103) optimizations landed on 2026-12-02:
-- **Dense & MoE WMMA GEMMs:** 256-thread `128×128` conflict-free 72-byte LDS (`ds_load_b64`) INT8 (`gemm_i8.comp`, `SW=2`) and SQ4/5/6 (`gemm_sq128.comp`, `gemm.comp`) tiles with branchless global prefetch (`min(k0+KS, K-KS)` avoiding ACO PHI `vmcnt(0)` stalls), `Wp`-reused epilogue staging (`19.9 KB` / `14.6 KB` LDS), coalesced `packHalf2x16` FP16 outputs, wave-uniform `mt=1..4` partial-tile WMMA specialization, coalesced 64B A8 and 2× coalesced SQ weight loads, compacted 1D MoE tile lists (`group.comp` + `vkCmdDispatchIndirect` eliminating empty expert workgroups), biased full-rate SWAR SQ4/5/6 decoding, `chunk=4096` / `layersPerSubmit=4`, and overlapped `moe.shared` prep/GEMMs.
+- **Dense & MoE WMMA GEMMs & outlier pipeline:** 256-thread `128×128` conflict-free 72-byte LDS (`ds_load_b64`) INT8 (`gemm_i8.comp`, `SW=2`) and SQ4/5/6 (`gemm_sq128.comp`, `gemm.comp`) tiles with branchless global prefetch (`min(k0+KS, K-KS)` avoiding ACO PHI `vmcnt(0)` stalls), merged `j=0,1` epilogues with 16-lane coalesced outlier preloading + 4-way MLP (`subgroupShuffle` eliminating serial `vmcnt(0)` pointer-chase stalls, cutting dense projections by `~790 ms` at 8K), row-local 32×32 transposed `outlier_gather.comp` (`155 ms` -> coalesced cache-line reads), coalesced `packHalf2x16` FP16 outputs, wave-uniform `mt=1..4` partial-tile WMMA specialization, coalesced 64B A8 and 2× coalesced SQ weight loads, compacted 1D MoE tile lists (`group.comp` + `vkCmdDispatchIndirect`), biased full-rate SWAR SQ4/5/6 decoding, `chunk=4096` / `layersPerSubmit=4`, and fully overlapped 2-segment `moe.shared.gate` prep & GEMMs (eliminating 5 barriers/layer and saving `~165 ms` on `moe.gateup`).
 - **FP16 prefill intermediates:** End-to-end FP16 activation/output handoffs across `xrot` (`h512_rot.comp` -> `moe.quant1`), GDN `big`/`z`/`conv`/`gated` (`gemm_i8.comp` -> `gdn_conv_b.comp` -> `gdn_rec_b.comp` -> `gdn.out`), `attn_o` (`attn_fa.comp` -> `attn.out`), `tmp` (`combine_norm.comp`), and MoE `gu`/`gus`/`yd`/`ys` (`combine_moe_norm.comp`), keeping residual `x`, conv `ring`, and GDN state `S` in exact FP32.
 - **Warp-resident H512 quantization & fusions:** Barrier-free wave32 H512 (`quant.comp` via DPP / `V_PERMLANEX16_B32`), shared pre-rotation (`h512_rot.comp`), fused SwiGLU+quant (`SWIGLU=1`), fused residual combine + RMSNorm (`combine_norm.comp`, `combine_moe_norm.comp`), and FP16 WMMA `gemm_bf16.comp` / vectorized `gemv_bf16.comp`.
 - **GDN linear attention:** Chunkwise `B=32` parallel FP16 WMMA recurrence (`gdn_rec_b.comp`: 16 waves, 0 spills, VGPR-resident FP32 state, exact FP32 forward substitution in `Sh` preserving LDS-resident `K` with zero global reload, fused RMSNorm+SiLU), barrier-free `F4`/`V2U` parallel `gdn_conv_b.comp` / `gdn_conv.comp`, and zero-spill fused decode/verify `gdn_rec.comp` / `gdn_rec_s.comp` (pre-offset state pointers cutting VGPRs from `136–142` with spills down to `80–82` with `0 B` scratch).
@@ -60,7 +60,7 @@ Key RDNA3 (gfx1103) optimizations landed on 2026-12-02:
 
 Accuracy gates (all current):
 - Greedy `"The capital of France is"` continues `" Paris, a city renowned for its rich"` (exact float64 oracle match, bit-identical with `--spec-k 3`).
-- Decode vs. batched prefill (`--check-decode`, with `--mtp`, sparse KV @ 128K): `KL(prefill||decode) = 5.56e-5` at 1K (`argmax 328 == 328`), `1.50e-4`–`2.77e-4` at 8K (`argmax 8049 == 8049`).
+- Decode vs. batched prefill (`--check-decode`, with `--mtp`, sparse KV @ 128K): `KL(prefill||decode) = 7.56e-5` at 1K (`argmax 328 == 328`), `1.67e-5` at 8K (`argmax 8049 == 8049`).
 - Small-batch speculative verification & GDN rollback (`--check-verify`, `T=2..5` @ 8K, sparse KV @ 128K): `maxKL <= 1.87e-4`, 100% `argmax` match across all `T=2..5` and post-rollback steps.
 - Microbenchmarks: `bench_gemm_vk` exact, `bench_moe_vk` exact, `bench_fa` rel err `3.98e-4`, `bench_attn` rel err `≤ 7.65e-7`.
 - WikiText-2 perplexity (ctx 512, 80 chunks, measured before the final prefill speedups): SQ4 `6.4827`.
