@@ -23,7 +23,7 @@ struct Options {
   bool a4hsa = false;  // ... on native INT4 WMMA through HSA (experimental, see README)
   std::filesystem::path hipDir; // a4.hsaco, gemm.hsaco (default: spv/../hip)
   uint32_t chunk = 4096; // prefill tokens per batch
-  uint32_t layersPerSubmit = 4; // prefill layers per GPU submission
+  uint32_t layersPerSubmit = 2; // prefill layers per GPU submission
   bool mtp = false;             // load MTP layer weights and maintain MTP KV cache
   uint32_t specK = 0;           // speculative draft tokens per step (0 = off; >0 enables mtp)
   uint32_t mtpVocab = 32768;    // MTP draft shortlist size (0 = full vocab)

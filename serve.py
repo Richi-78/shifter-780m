@@ -815,6 +815,10 @@ def main():
     ap.add_argument("--mtp-vocab", type=int, default=65536,
                     help="MTP draft shortlist vocabulary size (0 for full vocab)")
     args = ap.parse_args()
+    try:
+        os.nice(10)
+    except OSError:
+        pass
     Handler.model = Model(args)
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     sys.stderr.write(f"serving {args.name} on http://{args.host}:{args.port}/v1\n")

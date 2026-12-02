@@ -84,6 +84,13 @@ Gpu::Gpu(bool verbose) {
     want.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
     hasExecProps_ = true;
   }
+  const char *prioExt = nullptr;
+  if (has_ext(exts, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME))
+    prioExt = VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME;
+  else if (has_ext(exts, VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME))
+    prioExt = VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME;
+  if (prioExt)
+    want.push_back(prioExt);
 
   vkGetPhysicalDeviceMemoryProperties(phys_, &mem_);
   VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{
@@ -98,23 +105,42 @@ Gpu::Gpu(bool verbose) {
   }
 
   uint32_t nq = 0;
-  vkGetPhysicalDeviceQueueFamilyProperties(phys_, &nq, nullptr);
-  std::vector<VkQueueFamilyProperties> qf(nq);
-  vkGetPhysicalDeviceQueueFamilyProperties(phys_, &nq, qf.data());
-  family_ = UINT32_MAX;
+  vkGetPhysicalDeviceQueueFamilyProperties2(phys_, &nq, nullptr);
+  std::vector<VkQueueFamilyGlobalPriorityPropertiesKHR> qgp(
+      nq, VkQueueFamilyGlobalPriorityPropertiesKHR{
+              VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR});
+  std::vector<VkQueueFamilyProperties2> qf2(nq);
   for (uint32_t i = 0; i < nq; ++i)
-    if (qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT) {
-      family_ = i;
-      if (qf[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)
-        break; // the universal queue has timestamps everywhere
-    }
+    qf2[i] = {VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2, prioExt ? &qgp[i] : nullptr};
+  vkGetPhysicalDeviceQueueFamilyProperties2(phys_, &nq, qf2.data());
+
+  const char *queueEnv = std::getenv("ENGINE_GPU_QUEUE");
+  const bool preferGfx = queueEnv && std::strcmp(queueEnv, "gfx") == 0;
+  uint32_t asyncFam = UINT32_MAX, gfxFam = UINT32_MAX, anyFam = UINT32_MAX;
+  for (uint32_t i = 0; i < nq; ++i) {
+    const auto &p = qf2[i].queueFamilyProperties;
+    if (!(p.queueFlags & VK_QUEUE_COMPUTE_BIT))
+      continue;
+    if (anyFam == UINT32_MAX)
+      anyFam = i;
+    if ((p.queueFlags & VK_QUEUE_GRAPHICS_BIT) && gfxFam == UINT32_MAX)
+      gfxFam = i;
+    if (!(p.queueFlags & VK_QUEUE_GRAPHICS_BIT) && (p.queueFlags & VK_QUEUE_TRANSFER_BIT) &&
+        p.timestampValidBits > 0 && asyncFam == UINT32_MAX)
+      asyncFam = i;
+  }
+  family_ = preferGfx ? (gfxFam != UINT32_MAX ? gfxFam : anyFam)
+                      : (asyncFam != UINT32_MAX ? asyncFam
+                                                : (gfxFam != UINT32_MAX ? gfxFam : anyFam));
   if (family_ == UINT32_MAX)
     throw Error("no compute queue");
+  const auto &famProps = qf2[family_].queueFamilyProperties;
+  const bool isAsyncCompute = !(famProps.queueFlags & VK_QUEUE_GRAPHICS_BIT);
 
   VkPhysicalDeviceFeatures availFeats{};
   vkGetPhysicalDeviceFeatures(phys_, &availFeats);
   info_.sparseBuffer = availFeats.sparseBinding && availFeats.sparseResidencyBuffer &&
-                       (qf[family_].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT);
+                       (famProps.queueFlags & VK_QUEUE_SPARSE_BINDING_BIT);
 
   VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR execProps{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
@@ -156,8 +182,22 @@ Gpu::Gpu(bool verbose) {
     f2.features.sparseResidencyBuffer = VK_TRUE;
   }
 
-  float prio = 1.0f;
-  VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+  const char *prioEnv = std::getenv("ENGINE_GPU_PRIORITY");
+  const bool wantMedium =
+      prioEnv && (std::strcmp(prioEnv, "medium") == 0 || std::strcmp(prioEnv, "normal") == 0);
+  bool useLowPrio = false;
+  if (prioExt && !wantMedium) {
+    for (uint32_t j = 0; j < qgp[family_].priorityCount; ++j)
+      if (qgp[family_].priorities[j] == VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR)
+        useLowPrio = true;
+  }
+  VkDeviceQueueGlobalPriorityCreateInfoKHR gpci{
+      VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR};
+  gpci.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR;
+
+  float prio = useLowPrio ? 0.0f : 1.0f;
+  VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                              useLowPrio ? &gpci : nullptr};
   qci.queueFamilyIndex = family_;
   qci.queueCount = 1;
   qci.pQueuePriorities = &prio;
@@ -230,11 +270,13 @@ Gpu::Gpu(bool verbose) {
   if (verbose)
     std::fprintf(stderr,
                  "vk: %s, device-local %.2f GiB (budget %.2f), host %.2f GiB (budget %.2f), "
-                 "int8 dot accelerated %d, cooperative matrix %d, sparse %d, push %u\n",
+                 "int8 dot accelerated %d, cooperative matrix %d, sparse %d, push %u, "
+                 "queue %s (prio %s)\n",
                  info_.name.c_str(), info_.deviceLocalBytes / 1073741824.0,
                  info_.deviceLocalBudget / 1073741824.0, info_.hostBytes / 1073741824.0,
                  info_.hostBudget / 1073741824.0, info_.integerDot4x8Accelerated,
-                 info_.cooperativeMatrix, info_.sparseBuffer, info_.maxPush);
+                 info_.cooperativeMatrix, info_.sparseBuffer, info_.maxPush,
+                 isAsyncCompute ? "async-compute" : "gfx", useLowPrio ? "low" : "medium");
 }
 
 Gpu::~Gpu() {
