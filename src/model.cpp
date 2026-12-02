@@ -175,7 +175,23 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   uint64_t gdnBytes = uint64_t(c.linValueHeads) * 128 * 128 * 4 + 3 * 8192 * 4;
   uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2 * 2;
   state_ = gpu_.alloc(gdnLayers * gdnBytes, "gdn state");
-  kv_ = gpu_.alloc(totalKvLayers * kvBytes, "kv cache");
+  uint64_t kvTotalBytes = totalKvLayers * kvBytes;
+  uint64_t sliceStride = uint64_t(opt_.capacity) * 256 * 2;
+  if (gpu_.info().sparseBuffer && !std::getenv("ENGINE_EAGER_KV")) {
+    vk::Buffer sp = gpu_.alloc_sparse(kvTotalBytes, "kv cache");
+    if (sp.sparseAlign > 0 && (sliceStride % sp.sparseAlign) == 0 &&
+        (uint64_t(1024) * 512 % sp.sparseAlign) == 0) {
+      kv_ = std::move(sp);
+      kvCommitted_ = 0;
+    } else {
+      gpu_.free(sp);
+      kv_ = gpu_.alloc(kvTotalBytes, "kv cache");
+      kvCommitted_ = opt_.capacity;
+    }
+  } else {
+    kv_ = gpu_.alloc(kvTotalBytes, "kv cache");
+    kvCommitted_ = opt_.capacity;
+  }
   if (mtpEnabled_) {
     uint32_t C = 2 * c.linKeyHeads * 128 + c.linValueHeads * 128;
     specState_ = gpu_.alloc(state_.size, "spec gdn backup");
@@ -203,9 +219,9 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   reset();
   if (opt_.verbose)
     std::fprintf(stderr,
-                 "model: %u layers, weights %.2f GiB, state %.1f MiB, kv %.1f MiB (%u positions)\n",
+                 "model: %u layers, resident %.2f GiB, state %.1f MiB, kv %.1f MiB (%u positions%s)\n",
                  c.layers, gpu_.allocated() / 1073741824.0, state_.size / 1048576.0,
-                 kv_.size / 1048576.0, opt_.capacity);
+                 kv_.size / 1048576.0, opt_.capacity, kv_.sparse ? ", sparse paged" : "");
 }
 
 Model::~Model() {
@@ -387,11 +403,32 @@ uint64_t Model::scale_map(const sq::Weight &w) {
 }
 
 
+void Model::ensure_kv(uint32_t needPositions) {
+  if (!kv_.sparse || needPositions <= kvCommitted_)
+    return;
+  constexpr uint32_t SlabTokens = 1024;
+  uint32_t target = ((needPositions + SlabTokens - 1) / SlabTokens) * SlabTokens;
+  if (target > opt_.capacity)
+    target = opt_.capacity;
+  if (target <= kvCommitted_)
+    return;
+  uint64_t sliceStride = uint64_t(opt_.capacity) * 256 * 2;
+  gpu_.bind_sparse_slices(kv_, kv_slice_count(), sliceStride,
+                          uint64_t(kvCommitted_) * 512, uint64_t(target) * 512, "kv slab");
+  kvCommitted_ = target;
+}
+
 void Model::reset() {
   pos_ = 0;
   lastLogits_.clear();
   gpu_.fill_zero(state_);
-  gpu_.fill_zero(kv_);
+  if (kv_.sparse) {
+    if (kvCommitted_ > 0)
+      gpu_.fill_zero_slices(kv_, kv_slice_count(), uint64_t(opt_.capacity) * 512,
+                            uint64_t(kvCommitted_) * 512);
+  } else {
+    gpu_.fill_zero(kv_);
+  }
 }
 
 // Final norm of the residual in scratch x, A8 + rotation, SQ6 head into the
@@ -750,6 +787,7 @@ std::vector<float> Model::mtp_draft(uint32_t token, uint32_t mtpPos, bool useCha
 
   const bool doShort = useShortlist && !mtpVocabIds_.empty();
   const uint32_t outRows = doShort ? uint32_t(mtpVocabIds_.size()) : c.vocab;
+  ensure_kv(mtpPos + 1);
 
   gpu_.begin();
   gpu_.copy(io_, 0, scratch_, off_["mtp_emb"], H * 4);
@@ -891,6 +929,8 @@ bool Model::restore(uint32_t slot) {
   const uint64_t sliceStride = uint64_t(opt_.capacity) * 256 * 2;
   const uint64_t sliceBytes = uint64_t(sn.pos) * 256 * 2;
   const uint32_t H = ck_.config().hidden;
+  if (sn.hasKv && sn.pos > 0)
+    ensure_kv(sn.pos);
   if (mtpEnabled_ && sn.lastHidden.size() == H)
     std::memcpy(io_.map, sn.lastHidden.data(), H * 4);
   gpu_.begin();
@@ -1072,6 +1112,7 @@ std::vector<float> Model::step(uint32_t token, int stopAfter) {
   const auto &c = ck_.config();
   if (pos_ >= opt_.capacity)
     throw sq::Error("context capacity exhausted");
+  ensure_kv(pos_ + 1);
   const uint32_t H = c.hidden;
   std::vector<float> x(H);
   embed_token(token, x.data());

@@ -26,6 +26,11 @@ struct Buffer {
   VkDeviceAddress address = 0;
   std::size_t size = 0;
   void *map = nullptr; // host-visible buffers only
+  bool sparse = false;
+  uint32_t sparseMemType = 0;
+  VkDeviceSize sparseAlign = 0;
+  std::size_t sparseCommitted = 0;
+  std::vector<VkDeviceMemory> sparseSlabs;
 };
 
 struct Pipeline {
@@ -41,6 +46,7 @@ struct Info {
   uint64_t hostBytes = 0, hostBudget = 0;
   bool integerDot4x8Accelerated = false;
   bool cooperativeMatrix = false;
+  bool sparseBuffer = false;
   uint32_t maxPush = 0;
 };
 
@@ -63,6 +69,10 @@ public:
   bool can_export() const { return canExport_; }
   // Host-visible, host-coherent, persistently mapped (staging and readback).
   Buffer alloc_host(std::size_t bytes, const char *what);
+  // Sparse virtual device-local buffer (commits physical pages on demand).
+  Buffer alloc_sparse(std::size_t virtualBytes, const char *what);
+  void bind_sparse_slices(Buffer &b, uint32_t nSlices, uint64_t sliceStride,
+                          uint64_t oldOff, uint64_t newOff, const char *what);
   void free(Buffer &b);
   uint64_t allocated() const { return allocated_; }
 
@@ -70,6 +80,7 @@ public:
   void upload(const Buffer &dst, std::size_t offset, const void *src, std::size_t n);
   void download(const Buffer &src, std::size_t offset, void *dst, std::size_t n);
   void fill_zero(const Buffer &dst);
+  void fill_zero_slices(const Buffer &dst, uint32_t nSlices, uint64_t sliceStride, uint64_t sliceBytes);
 
   Pipeline pipeline(const std::filesystem::path &spv, uint32_t pushBytes,
                     std::vector<uint32_t> specialization = {});
@@ -106,6 +117,14 @@ private:
               bool exportable = false);
   bool canExport_ = false;
   PFN_vkGetMemoryFdKHR getMemoryFd_ = nullptr;
+  bool hasExecProps_ = false;
+  bool dumpStats_ = false;
+  std::string dumpIsaFilter_;
+  PFN_vkGetPipelineExecutablePropertiesKHR getExecProps_ = nullptr;
+  PFN_vkGetPipelineExecutableStatisticsKHR getExecStats_ = nullptr;
+  PFN_vkGetPipelineExecutableInternalRepresentationsKHR getExecIRs_ = nullptr;
+  void dump_pipeline_info(VkPipeline pipe, const std::string &name,
+                          const std::vector<uint32_t> &spec) const;
 
   VkInstance instance_ = VK_NULL_HANDLE;
   VkPhysicalDevice phys_ = VK_NULL_HANDLE;
@@ -124,6 +143,9 @@ private:
   bool recording_ = false;
   uint64_t allocated_ = 0;
   Info info_;
+  VkPipelineCache pipeCache_ = VK_NULL_HANDLE;
+  std::filesystem::path pipeCachePath_;
+  std::size_t pipeCacheInitSize_ = 0;
   std::vector<VkPipeline> pipelines_;
   std::vector<VkShaderModule> modules_;
 };

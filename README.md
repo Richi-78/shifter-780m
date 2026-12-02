@@ -14,19 +14,19 @@ gates in [`PERFORMANCE.md`](PERFORMANCE.md).
 
 | Workload | `llama.cpp` Vulkan (Q4_K_M) | `shifter-780m` Vulkan (SQ4) | Speedup |
 |---|---:|---:|---:|
-| **Prefill, 1,000 tokens** | 435 tok/s | **845 tok/s** (`1.18 s`) | **1.94×** |
-| **Prefill, 4,000 tokens** | 427 tok/s | **1,025 tok/s** (`3.90 s`) | **2.40×** |
-| **Prefill, 8,000 tokens** | 342 tok/s | **975 tok/s** (`8.20 s`) | **2.85×** |
+| **Prefill, 1,000 tokens** | 435 tok/s | **875 tok/s** (`1.14 s`) | **2.01×** |
+| **Prefill, 4,000 tokens** | 427 tok/s | **1,065 tok/s** (`3.76 s`) | **2.49×** |
+| **Prefill, 8,000 tokens** | 342 tok/s | **1,011 tok/s** (`7.92 s`) | **2.96×** |
 | **Decode, short context (1-tok)** | 24.6 tok/s | **27.4 tok/s** (`36.4 ms`) | **1.11×** |
-| **Decode, 8K context (1-tok)** | 20.1 tok/s | **25.6 tok/s** (`39.0 ms`) | **1.27×** |
-| **Decode + lossless MTP (`K=3`), coding / 1K** | 24.6 tok/s | **47.4 – 54.9 tok/s** | **1.93 – 2.23×** |
+| **Decode, 8K context (1-tok)** | 20.1 tok/s | **25.8 tok/s** (`38.8 ms`) | **1.28×** |
+| **Decode + lossless MTP (`K=3`), coding / 1K** | 24.6 tok/s | **49.7 – 54.9 tok/s** | **2.02 – 2.23×** |
 | **Decode + lossless MTP (`K=3`), 8K – 10K** | 20.1 tok/s | **33.3 – 47.1 tok/s** | **1.66 – 2.34×** |
 
 ### Why it's fast
-- **RDNA3 cooperative-matrix Vulkan shaders:** 256-thread `128×128` INT8 and SQ4/5/6 WMMA GEMMs with conflict-free 72-byte LDS, branchless global prefetch, compacted 1D MoE tile dispatch, and biased SWAR SQ4/5/6 decoding.
-- **Chunkwise FP16 WMMA GDN & Flash Attention:** `B=32` parallel GDN recurrence with VGPR-resident FP32 state, zero-spill `BC=32` Flash Attention (`6.6 TFLOPS`), and end-to-end FP16 prefill intermediates (keeping residual `x`, conv rings, and GDN state in exact FP32).
+- **RDNA3 cooperative-matrix Vulkan shaders:** 256-thread `128×128` INT8 and SQ4/5/6 WMMA GEMMs with conflict-free 72-byte LDS, branchless global prefetch, compacted 1D MoE tile dispatch, coalesced `packHalf2x16` FP16 stores, and biased SWAR SQ4/5/6 decoding.
+- **Transposed Flash Attention & Chunkwise WMMA GDN:** Zero-spill 8-wave transposed `BN=64` Flash Attention (`S^T = K @ Q^T`, `O^T = V^T @ P^T` with 100% in-register online softmax, zero manual `V` transpose, `7.3–7.8 TFLOPS`), `B=32` parallel GDN recurrence with VGPR-resident FP32 state, zero-spill decode GDN kernels, and end-to-end FP16 prefill intermediates (keeping residual `x`, conv rings, and GDN state in exact FP32).
 - **Lossless MTP speculative decoding:** Uses the checkpoint's built-in `mtp.layers.0` (`blk.40`) and frequency-ranked 65K shortlist with small-batch `T=2..5` verify kernels and zero-copy GDN rollback (`1.4–2.0×` over single-token decode, bit-exact at `temperature = 0` and lossless rejection sampling at `temperature > 0`).
-- **Four-tier KV + GDN prefix cache:** `live` > `active` GPU snapshots > GPU-pinned system+tools snapshots > disk-persisted caches (`~/.cache/shifter-780m/`, reloading a 10K system prompt in `~0.15 s`).
+- **Sparse paged KV & four-tier prefix cache:** Vulkan sparse virtual paged KV (`VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT`) commits 22 MiB physical slabs per 1,024 tokens on demand (~21.9 GiB resident at startup even at 128K–256K virtual context), paired with a four-tier prefix cache (`live` > `active` GPU snapshots > GPU-pinned system+tools snapshots > disk-persisted caches in `~/.cache/shifter-780m/`).
 
 ## Build and run
 
@@ -45,8 +45,9 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
        "chat_template_kwargs":{"enable_thinking":false},"max_tokens":48,"temperature":0}'
 ```
 
-The model loads in ~3 s (~21.0 GiB resident at 8K context, ~24.7 GiB at 128K
-context with MTP enabled and 4K prefill chunks). `serve.py` enables lossless
+The model loads in ~2.7 s (~20.8 GiB resident at startup without MTP, ~21.9 GiB
+with MTP at 128K virtual context using Vulkan sparse paged KV, committing 22 MiB
+per 1,024 tokens on demand; pass `ENGINE_EAGER_KV=1` to pre-commit eagerly). `serve.py` enables lossless
 MTP speculative decoding by default (`--spec-k 3 --mtp-vocab 65536`; pass
 `--spec-k 0` to disable) and maintains the four-tier prefix cache (configurable
 via `--cache-dir`). Multi-turn thinking traces are preserved by default
@@ -131,7 +132,7 @@ and releasing the [`hif1000/Qwen3.6-35B-A3B-SQ4-GGUF`](https://huggingface.co/hi
 checkpoint. Shifter's protected-A8 and SQ4/5/6 representation is what makes
 these integer WMMA prefill speeds possible on RDNA3.
 
-Thanks also to the Qwen team for [`Qwen/Qwen3.6-35B-A3B`](https://huggingface.co/Qwen/Qwen3.6-35B-A3B).
+Thanks also to the Qwen team for [`Qwen/Qwen3.6-35B-A3B`](https://huggingface.co/Qwen/Qwen3.6-35B-A3B), and to **Ashley Hart** ([`ashhart/TensorFold`](https://github.com/ashhart/TensorFold), `vulkan_tf`) for inspiring the RDNA3 transposed register-softmax FlashAttention layout, `VK_KHR_pipeline_executable_properties` spill inspection, and Vulkan sparse virtual paged KV approach.
 
 ## License
 

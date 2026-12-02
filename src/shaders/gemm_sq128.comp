@@ -325,6 +325,8 @@ void main() {
       subgroupBarrier();
       for (uint e = lane; e < 256; e += 32) {
         uint t = tBase + (e >> 4);
+        float v = 0.0;
+        uint outRow = 0u;
         if (t < nt && nOk) {
           uint rec = tokRec[t];
           uint no = tokNo[t];
@@ -336,13 +338,16 @@ void main() {
           }
           uvec2 pair = Wp[sg * 128u + (e >> 1)];
           int cval = int((e & 1u) == 0u ? pair.x : pair.y);
-          float v = (float(cval) * tokScale[t] + sparse) * so;
-          uint outRow = p.cnt != 0 ? rec : t0 + t;
-          if (OUT_FP16 != 0u)
-            F16(p.y + (uint64_t(outRow) * p.ldy + p.yCol + n0 + n) * 2).v[0] =
-                float16_t(clamp(v, -65504.0, 65504.0));
-          else
+          v = (float(cval) * tokScale[t] + sparse) * so;
+          outRow = p.cnt != 0 ? rec : t0 + t;
+          if (OUT_FP16 == 0u)
             F32(p.y + (uint64_t(outRow) * p.ldy + p.yCol + n0 + n) * 4).v[0] = v;
+        }
+        if (OUT_FP16 != 0u) {
+          float vc = clamp(v, -65504.0, 65504.0);
+          float v1 = subgroupShuffleXor(vc, 1u);
+          if ((lane & 1u) == 0u && t < nt && nOk)
+            U32(p.y + (uint64_t(outRow) * p.ldy + p.yCol + n0 + n) * 2).v[0] = packHalf2x16(vec2(vc, v1));
         }
       }
       subgroupBarrier();

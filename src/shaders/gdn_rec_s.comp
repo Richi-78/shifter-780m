@@ -24,17 +24,17 @@ void main() {
 
   float alog = exp(F32(p.alog).v[h]);
   float dtb = F32(p.dtb).v[h];
-  uint64_t hOff = uint64_t(h) * 128u * 128u * 4u;
+  uint64_t hOff = (uint64_t(h) * 16384u + uint64_t(i0) * 128u + uint64_t(j)) * 4u;
   F32 SIn = F32(p.stateIn + hOff);
   F32 SOut = F32(p.stateOut + hOff);
 
   float s[32];
   [[unroll]] for (uint m = 0; m < 8; ++m) {
     uint b0 = m * 4u;
-    s[b0 + 0u] = SIn.v[(i0 + b0 + 0u) * 128u + j];
-    s[b0 + 1u] = SIn.v[(i0 + b0 + 1u) * 128u + j];
-    s[b0 + 2u] = SIn.v[(i0 + b0 + 2u) * 128u + j];
-    s[b0 + 3u] = SIn.v[(i0 + b0 + 3u) * 128u + j];
+    s[b0 + 0u] = SIn.v[(b0 + 0u) * 128u];
+    s[b0 + 1u] = SIn.v[(b0 + 1u) * 128u];
+    s[b0 + 2u] = SIn.v[(b0 + 2u) * 128u];
+    s[b0 + 3u] = SIn.v[(b0 + 3u) * 128u];
   }
 
   for (uint t = 0; t < p.T; ++t) {
@@ -107,9 +107,9 @@ void main() {
 
   [[unroll]] for (uint m = 0; m < 8; ++m) {
     uint b0 = m * 4u;
-    SOut.v[(i0 + b0 + 0u) * 128u + j] = s[b0 + 0u];
-    SOut.v[(i0 + b0 + 1u) * 128u + j] = s[b0 + 1u];
-    SOut.v[(i0 + b0 + 2u) * 128u + j] = s[b0 + 2u];
-    SOut.v[(i0 + b0 + 3u) * 128u + j] = s[b0 + 3u];
+    SOut.v[(b0 + 0u) * 128u] = s[b0 + 0u];
+    SOut.v[(b0 + 1u) * 128u] = s[b0 + 1u];
+    SOut.v[(b0 + 2u) * 128u] = s[b0 + 2u];
+    SOut.v[(b0 + 3u) * 128u] = s[b0 + 3u];
   }
 }

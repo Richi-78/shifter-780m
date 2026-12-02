@@ -221,6 +221,7 @@ void Model::verify_forward(const std::vector<uint32_t> &tokens,
   const auto &c = ck_.config();
   if (pos_ + Tn > opt_.capacity)
     throw sq::Error("context capacity exhausted");
+  ensure_kv(pos_ + Tn);
   const uint32_t H = c.hidden;
 
   float *xHost = reinterpret_cast<float *>(static_cast<char *>(io_.map) + ioEmbedOff_);

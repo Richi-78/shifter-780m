@@ -1,6 +1,7 @@
 #include "vk.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 
@@ -74,6 +75,15 @@ Gpu::Gpu(bool verbose) {
     want.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
     canExport_ = true;
   }
+  if (const char *ds = std::getenv("SHIFTER_DUMP_STATS"); ds && ds[0] && ds[0] != '0')
+    dumpStats_ = true;
+  if (const char *di = std::getenv("SHIFTER_DUMP_ISA"); di && di[0])
+    dumpIsaFilter_ = di;
+  if ((dumpStats_ || !dumpIsaFilter_.empty()) &&
+      has_ext(exts, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME)) {
+    want.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
+    hasExecProps_ = true;
+  }
 
   vkGetPhysicalDeviceMemoryProperties(phys_, &mem_);
   VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{
@@ -101,11 +111,28 @@ Gpu::Gpu(bool verbose) {
   if (family_ == UINT32_MAX)
     throw Error("no compute queue");
 
+  VkPhysicalDeviceFeatures availFeats{};
+  vkGetPhysicalDeviceFeatures(phys_, &availFeats);
+  info_.sparseBuffer = availFeats.sparseBinding && availFeats.sparseResidencyBuffer &&
+                       (qf[family_].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT);
+
+  VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR execProps{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
+  execProps.pipelineExecutableInfo = VK_TRUE;
   VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
   coop.cooperativeMatrix = VK_TRUE;
+  void *tail = nullptr;
+  if (hasExecProps_) {
+    execProps.pNext = tail;
+    tail = &execProps;
+  }
+  if (info_.cooperativeMatrix) {
+    coop.pNext = tail;
+    tail = &coop;
+  }
   VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-  f13.pNext = info_.cooperativeMatrix ? &coop : nullptr;
+  f13.pNext = tail;
   f13.synchronization2 = VK_TRUE;
   f13.subgroupSizeControl = VK_TRUE;
   f13.computeFullSubgroups = VK_TRUE;
@@ -124,6 +151,10 @@ Gpu::Gpu(bool verbose) {
   f2.features.shaderInt64 = VK_TRUE;
   f2.features.shaderInt16 = VK_TRUE;
   f2.features.shaderFloat64 = VK_TRUE;
+  if (info_.sparseBuffer) {
+    f2.features.sparseBinding = VK_TRUE;
+    f2.features.sparseResidencyBuffer = VK_TRUE;
+  }
 
   float prio = 1.0f;
   VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -139,6 +170,14 @@ Gpu::Gpu(bool verbose) {
   vkGetDeviceQueue(device_, family_, 0, &queue_);
   if (canExport_)
     getMemoryFd_ = reinterpret_cast<PFN_vkGetMemoryFdKHR>(vkGetDeviceProcAddr(device_, "vkGetMemoryFdKHR"));
+  if (hasExecProps_) {
+    getExecProps_ = reinterpret_cast<PFN_vkGetPipelineExecutablePropertiesKHR>(
+        vkGetDeviceProcAddr(device_, "vkGetPipelineExecutablePropertiesKHR"));
+    getExecStats_ = reinterpret_cast<PFN_vkGetPipelineExecutableStatisticsKHR>(
+        vkGetDeviceProcAddr(device_, "vkGetPipelineExecutableStatisticsKHR"));
+    getExecIRs_ = reinterpret_cast<PFN_vkGetPipelineExecutableInternalRepresentationsKHR>(
+        vkGetDeviceProcAddr(device_, "vkGetPipelineExecutableInternalRepresentationsKHR"));
+  }
 
   VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
   pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -165,21 +204,64 @@ Gpu::Gpu(bool verbose) {
   qpi.queryCount = maxTimestamps;
   check(vkCreateQueryPool(device_, &qpi, nullptr, &timestamps_), "vkCreateQueryPool");
 
+  // Persistent disk pipeline cache (speeds up shader creation across runs).
+  {
+    const char *xdg = std::getenv("XDG_CACHE_HOME");
+    const char *home = std::getenv("HOME");
+    if (xdg && xdg[0])
+      pipeCachePath_ = std::filesystem::path(xdg) / "shifter-780m" / "pipeline.cache";
+    else if (home && home[0])
+      pipeCachePath_ = std::filesystem::path(home) / ".cache" / "shifter-780m" / "pipeline.cache";
+    std::vector<char> cacheBytes;
+    if (!pipeCachePath_.empty()) {
+      std::ifstream cin(pipeCachePath_, std::ios::binary);
+      if (cin)
+        cacheBytes.assign((std::istreambuf_iterator<char>(cin)), {});
+    }
+    pipeCacheInitSize_ = cacheBytes.size();
+    VkPipelineCacheCreateInfo pcci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    pcci.initialDataSize = cacheBytes.size();
+    pcci.pInitialData = cacheBytes.empty() ? nullptr : cacheBytes.data();
+    if (vkCreatePipelineCache(device_, &pcci, nullptr, &pipeCache_) != VK_SUCCESS)
+      pipeCache_ = VK_NULL_HANDLE;
+  }
+
   staging_ = alloc_host(stagingBytes, "staging");
   if (verbose)
     std::fprintf(stderr,
                  "vk: %s, device-local %.2f GiB (budget %.2f), host %.2f GiB (budget %.2f), "
-                 "int8 dot accelerated %d, cooperative matrix %d, push %u\n",
+                 "int8 dot accelerated %d, cooperative matrix %d, sparse %d, push %u\n",
                  info_.name.c_str(), info_.deviceLocalBytes / 1073741824.0,
                  info_.deviceLocalBudget / 1073741824.0, info_.hostBytes / 1073741824.0,
                  info_.hostBudget / 1073741824.0, info_.integerDot4x8Accelerated,
-                 info_.cooperativeMatrix, info_.maxPush);
+                 info_.cooperativeMatrix, info_.sparseBuffer, info_.maxPush);
 }
 
 Gpu::~Gpu() {
   if (!device_)
     return;
   vkDeviceWaitIdle(device_);
+  if (pipeCache_) {
+    if (!pipeCachePath_.empty()) {
+      std::size_t sz = 0;
+      if (vkGetPipelineCacheData(device_, pipeCache_, &sz, nullptr) == VK_SUCCESS &&
+          sz > 0 && sz != pipeCacheInitSize_) {
+        std::vector<char> data(sz);
+        if (vkGetPipelineCacheData(device_, pipeCache_, &sz, data.data()) == VK_SUCCESS) {
+          std::error_code ec;
+          std::filesystem::create_directories(pipeCachePath_.parent_path(), ec);
+          auto tmp = pipeCachePath_;
+          tmp += ".tmp";
+          std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+          if (out.write(data.data(), std::streamsize(sz))) {
+            out.close();
+            std::filesystem::rename(tmp, pipeCachePath_, ec);
+          }
+        }
+      }
+    }
+    vkDestroyPipelineCache(device_, pipeCache_, nullptr);
+  }
   free(staging_);
   for (auto p : pipelines_)
     vkDestroyPipeline(device_, p, nullptr);
@@ -295,14 +377,94 @@ Buffer Gpu::alloc_host(std::size_t bytes, const char *what) {
   return b;
 }
 
+Buffer Gpu::alloc_sparse(std::size_t virtualBytes, const char *what) {
+  Buffer b;
+  b.size = virtualBytes;
+  b.sparse = true;
+  VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+  bci.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;
+  bci.size = virtualBytes;
+  bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+              VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+  check(vkCreateBuffer(device_, &bci, nullptr, &b.buffer), what);
+  VkMemoryRequirements req;
+  vkGetBufferMemoryRequirements(device_, b.buffer, &req);
+  uint32_t t = find_memory(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+  if (t == UINT32_MAX)
+    t = find_memory(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+  if (t == UINT32_MAX) {
+    vkDestroyBuffer(device_, b.buffer, nullptr);
+    throw Error(std::string("no device-local sparse memory type for ") + what);
+  }
+  b.sparseMemType = t;
+  b.sparseAlign = req.alignment;
+  VkBufferDeviceAddressInfo ai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+  ai.buffer = b.buffer;
+  b.address = vkGetBufferDeviceAddress(device_, &ai);
+  return b;
+}
+
+void Gpu::bind_sparse_slices(Buffer &b, uint32_t nSlices, uint64_t sliceStride,
+                             uint64_t oldOff, uint64_t newOff, const char *what) {
+  if (!b.sparse || newOff <= oldOff)
+    return;
+  const uint64_t perSlice = newOff - oldOff;
+  if ((sliceStride % b.sparseAlign) != 0 || (oldOff % b.sparseAlign) != 0 ||
+      (perSlice % b.sparseAlign) != 0)
+    throw Error(std::string("unaligned sparse bind for ") + what);
+  const uint64_t slabBytes = uint64_t(nSlices) * perSlice;
+  VkMemoryAllocateFlagsInfo mafi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+  mafi.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+  VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &mafi};
+  mai.allocationSize = slabBytes;
+  mai.memoryTypeIndex = b.sparseMemType;
+  VkDeviceMemory slab = VK_NULL_HANDLE;
+  check(vkAllocateMemory(device_, &mai, nullptr, &slab), what);
+
+  std::vector<VkSparseMemoryBind> binds(nSlices);
+  for (uint32_t s = 0; s < nSlices; ++s) {
+    binds[s].resourceOffset = uint64_t(s) * sliceStride + oldOff;
+    binds[s].size = perSlice;
+    binds[s].memory = slab;
+    binds[s].memoryOffset = uint64_t(s) * perSlice;
+    binds[s].flags = 0;
+  }
+  VkSparseBufferMemoryBindInfo bbi{};
+  bbi.buffer = b.buffer;
+  bbi.bindCount = nSlices;
+  bbi.pBinds = binds.data();
+  VkBindSparseInfo bsi{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO};
+  bsi.bufferBindCount = 1;
+  bsi.pBufferBinds = &bbi;
+  check(vkResetFences(device_, 1, &fence_), "vkResetFences");
+  check(vkQueueBindSparse(queue_, 1, &bsi, fence_), "vkQueueBindSparse");
+  check(vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+  // Zero newly bound physical pages so uninitialized VRAM (e.g. NaNs) can never
+  // enter WMMA tiles or readback paths.
+  begin();
+  for (uint32_t s = 0; s < nSlices; ++s)
+    vkCmdFillBuffer(cmd_, b.buffer, uint64_t(s) * sliceStride + oldOff, perSlice, 0);
+  submit_wait();
+  b.sparseSlabs.push_back(slab);
+  b.sparseCommitted += slabBytes;
+  allocated_ += slabBytes;
+}
+
 void Gpu::free(Buffer &b) {
   if (!b.buffer)
     return;
   if (b.map)
     vkUnmapMemory(device_, b.memory);
   vkDestroyBuffer(device_, b.buffer, nullptr);
-  vkFreeMemory(device_, b.memory, nullptr);
-  allocated_ -= b.size;
+  if (b.sparse) {
+    for (auto m : b.sparseSlabs)
+      vkFreeMemory(device_, m, nullptr);
+    allocated_ -= b.sparseCommitted;
+  } else {
+    vkFreeMemory(device_, b.memory, nullptr);
+    allocated_ -= b.size;
+  }
   b = Buffer{};
 }
 
@@ -403,6 +565,16 @@ void Gpu::fill_zero(const Buffer &dst) {
   submit_wait();
 }
 
+void Gpu::fill_zero_slices(const Buffer &dst, uint32_t nSlices, uint64_t sliceStride,
+                           uint64_t sliceBytes) {
+  if (sliceBytes == 0)
+    return;
+  begin();
+  for (uint32_t s = 0; s < nSlices; ++s)
+    vkCmdFillBuffer(cmd_, dst.buffer, uint64_t(s) * sliceStride, sliceBytes, 0);
+  submit_wait();
+}
+
 Pipeline Gpu::pipeline(const std::filesystem::path &spv, uint32_t pushBytes,
                        std::vector<uint32_t> specialization) {
   std::ifstream in(spv, std::ios::binary);
@@ -432,6 +604,14 @@ Pipeline Gpu::pipeline(const std::filesystem::path &spv, uint32_t pushBytes,
       VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
   sub.requiredSubgroupSize = 32;
   VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+  bool wantIsa = hasExecProps_ && !dumpIsaFilter_.empty() &&
+                 (dumpIsaFilter_ == "*" ||
+                  spv.filename().string().find(dumpIsaFilter_) != std::string::npos);
+  if (hasExecProps_ && (dumpStats_ || wantIsa)) {
+    cpi.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
+    if (wantIsa)
+      cpi.flags |= VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
+  }
   cpi.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, &sub};
   cpi.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
   cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -440,13 +620,96 @@ Pipeline Gpu::pipeline(const std::filesystem::path &spv, uint32_t pushBytes,
   cpi.stage.pSpecializationInfo = entries.empty() ? nullptr : &spec;
   cpi.layout = layouts_[bucket];
   Pipeline p;
-  check(vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &cpi, nullptr, &p.pipeline),
+  VkPipelineCache cache = (hasExecProps_ && (dumpStats_ || wantIsa)) ? VK_NULL_HANDLE : pipeCache_;
+  check(vkCreateComputePipelines(device_, cache, 1, &cpi, nullptr, &p.pipeline),
         spv.c_str());
   pipelines_.push_back(p.pipeline);
   p.push = pushBytes;
   p.name = spv.filename().string();
   p.layout = layouts_[bucket];
+  if (hasExecProps_ && (dumpStats_ || wantIsa))
+    dump_pipeline_info(p.pipeline, p.name, specialization);
   return p;
+}
+
+void Gpu::dump_pipeline_info(VkPipeline pipe, const std::string &name,
+                             const std::vector<uint32_t> &spec) const {
+  if (!getExecProps_ || !getExecStats_)
+    return;
+  VkPipelineInfoKHR pi{VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR};
+  pi.pipeline = pipe;
+  uint32_t ne = 0;
+  if (getExecProps_(device_, &pi, &ne, nullptr) != VK_SUCCESS || ne == 0)
+    return;
+  std::vector<VkPipelineExecutablePropertiesKHR> props(
+      ne, VkPipelineExecutablePropertiesKHR{VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR});
+  if (getExecProps_(device_, &pi, &ne, props.data()) != VK_SUCCESS)
+    return;
+  std::string label = name;
+  if (!spec.empty()) {
+    label += "[";
+    for (size_t i = 0; i < spec.size(); ++i) {
+      if (i) label += ",";
+      label += std::to_string(spec[i]);
+    }
+    label += "]";
+  }
+  for (uint32_t ei = 0; ei < ne; ++ei) {
+    VkPipelineExecutableInfoKHR eiInfo{VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR};
+    eiInfo.pipeline = pipe;
+    eiInfo.executableIndex = ei;
+    uint32_t ns = 0;
+    if (getExecStats_(device_, &eiInfo, &ns, nullptr) == VK_SUCCESS && ns > 0) {
+      std::vector<VkPipelineExecutableStatisticKHR> st(
+          ns, VkPipelineExecutableStatisticKHR{VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR});
+      if (getExecStats_(device_, &eiInfo, &ns, st.data()) == VK_SUCCESS) {
+        std::fprintf(stderr, "pipe-stats %-34s sg=%2u", label.c_str(), props[ei].subgroupSize);
+        for (auto &s : st) {
+          switch (s.format) {
+          case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR:
+            std::fprintf(stderr, " | %s=%lld", s.name, static_cast<long long>(s.value.i64));
+            break;
+          case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR:
+            std::fprintf(stderr, " | %s=%llu", s.name, static_cast<unsigned long long>(s.value.u64));
+            break;
+          case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_FLOAT64_KHR:
+            std::fprintf(stderr, " | %s=%.2f", s.name, s.value.f64);
+            break;
+          case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR:
+            std::fprintf(stderr, " | %s=%u", s.name, s.value.b32);
+            break;
+          default:
+            break;
+          }
+        }
+        std::fprintf(stderr, "\n");
+      }
+    }
+    bool wantIsa = !dumpIsaFilter_.empty() &&
+                   (dumpIsaFilter_ == "*" || name.find(dumpIsaFilter_) != std::string::npos);
+    if (wantIsa && getExecIRs_) {
+      uint32_t nr = 0;
+      if (getExecIRs_(device_, &eiInfo, &nr, nullptr) == VK_SUCCESS && nr > 0) {
+        std::vector<VkPipelineExecutableInternalRepresentationKHR> irs(
+            nr, VkPipelineExecutableInternalRepresentationKHR{
+                    VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INTERNAL_REPRESENTATION_KHR});
+        if (getExecIRs_(device_, &eiInfo, &nr, irs.data()) == VK_SUCCESS) {
+          for (auto &r : irs) {
+            if (!r.isText || r.dataSize == 0) continue;
+            if (std::strstr(r.name, "Disassembly") == nullptr &&
+                std::strstr(r.name, "Assembly") == nullptr && std::strstr(r.name, "ISA") == nullptr)
+              continue;
+            std::string buf(r.dataSize, '\0');
+            r.pData = buf.data();
+            if (getExecIRs_(device_, &eiInfo, &nr, irs.data()) == VK_SUCCESS) {
+              std::fprintf(stderr, "=== ISA %s (%s) ===\n%s\n", label.c_str(), r.name, buf.c_str());
+            }
+            break;
+          }
+        }
+      }
+    }
+  }
 }
 
 void Gpu::dispatch(const Pipeline &p, const void *push, uint32_t gx, uint32_t gy, uint32_t gz) {

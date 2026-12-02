@@ -35,16 +35,16 @@ void main() {
   float a = F32(p.ab).v[h], b = F32(p.ab).v[p.vHeads + h];
   float g = exp(-exp(F32(p.alog).v[h]) * softplus(a + F32(p.dtb).v[h]));
   float beta = sigmoid(b);
-  F32 S = F32(p.state + uint64_t(h) * 128u * 128u * 4u);
+  F32 S = F32(p.state + (uint64_t(h) * 16384u + uint64_t(i0) * 128u + uint64_t(j)) * 4u);
 
   float s[32];
   float kv0 = 0.0, kv1 = 0.0, kv2 = 0.0, kv3 = 0.0;
   [[unroll]] for (uint m = 0; m < 8; ++m) {
     uint b0 = m * 4u;
-    s[b0 + 0u] = S.v[(i0 + b0 + 0u) * 128u + j] * g;
-    s[b0 + 1u] = S.v[(i0 + b0 + 1u) * 128u + j] * g;
-    s[b0 + 2u] = S.v[(i0 + b0 + 2u) * 128u + j] * g;
-    s[b0 + 3u] = S.v[(i0 + b0 + 3u) * 128u + j] * g;
+    s[b0 + 0u] = S.v[(b0 + 0u) * 128u] * g;
+    s[b0 + 1u] = S.v[(b0 + 1u) * 128u] * g;
+    s[b0 + 2u] = S.v[(b0 + 2u) * 128u] * g;
+    s[b0 + 3u] = S.v[(b0 + 3u) * 128u] * g;
     kv0 = fma(kq[128u + i0 + b0 + 0u], s[b0 + 0u], kv0);
     kv1 = fma(kq[128u + i0 + b0 + 1u], s[b0 + 1u], kv1);
     kv2 = fma(kq[128u + i0 + b0 + 2u], s[b0 + 2u], kv2);
@@ -67,10 +67,10 @@ void main() {
     o1 = fma(kq[i0 + b0 + 1u], s[b0 + 1u], o1);
     o2 = fma(kq[i0 + b0 + 2u], s[b0 + 2u], o2);
     o3 = fma(kq[i0 + b0 + 3u], s[b0 + 3u], o3);
-    S.v[(i0 + b0 + 0u) * 128u + j] = s[b0 + 0u];
-    S.v[(i0 + b0 + 1u) * 128u + j] = s[b0 + 1u];
-    S.v[(i0 + b0 + 2u) * 128u + j] = s[b0 + 2u];
-    S.v[(i0 + b0 + 3u) * 128u + j] = s[b0 + 3u];
+    S.v[(b0 + 0u) * 128u] = s[b0 + 0u];
+    S.v[(b0 + 1u) * 128u] = s[b0 + 1u];
+    S.v[(b0 + 2u) * 128u] = s[b0 + 2u];
+    S.v[(b0 + 3u) * 128u] = s[b0 + 3u];
   }
   float o = (o0 + o1) + (o2 + o3);
   o += subgroupShuffleXor(o, 8);

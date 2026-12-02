@@ -107,6 +107,7 @@ private:
   void record_mtp_kv_batch(uint64_t embAddr, uint64_t hidAddr, uint32_t Tn, uint32_t mtpPos0);
   void embed_token(uint32_t token, float *dst) const;
   uint32_t kv_slice_count() const;
+  void ensure_kv(uint32_t needPositions);
   void collect_timing();
   // ---- A4 prefill on native INT4 WMMA (HSA), see prefill.cpp
   void init_a4();
@@ -171,6 +172,7 @@ private:
   bool mtpEnabled_ = false;
   uint32_t mtpKvLayer_ = 0;
   uint32_t gdnLayers_ = 0;
+  uint32_t kvCommitted_ = 0;
   std::map<std::string, uint64_t> boff_; // prefill scratch regions
   uint64_t ioLogitsOff_ = 0, ioEmbedOff_ = 0;
   std::map<std::string, uint64_t> off_; // scratch regions (byte offsets)

@@ -470,6 +470,7 @@ void Model::prefill(const std::vector<uint32_t> &ids) {
   const uint32_t H = c.hidden;
   if (pos_ + ids.size() > opt_.capacity)
     throw sq::Error("context capacity exhausted");
+  ensure_kv(pos_ + uint32_t(ids.size()));
   if (ids.size() == 1 || std::getenv("ENGINE_SERIAL_PREFILL")) {
     for (std::size_t i = 0; i < ids.size(); ++i) {
       auto logits = step(ids[i]);
