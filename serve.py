@@ -496,17 +496,57 @@ class Model:
         env.filters["tojson"] = lambda v, indent=None: json.dumps(v, ensure_ascii=False, indent=indent)
         self.template = env.from_string(bytes(g.raw("resources.text.chat_template.jinja")).decode())
         self.name = args.name
+        self.default_thinking = False if args.no_thinking else None
         self.preserve_thinking = not args.no_preserve_thinking
         self.engine = Engine(args.model, args.capacity, args.engine, cache_dir=args.cache_dir,
                              spec_k=args.spec_k, mtp_vocab=args.mtp_vocab)
         del g
 
     def template_kwargs(self, body, ephemeral=False):
-        kwargs = dict(body.get("chat_template_kwargs") or {})
-        if self.preserve_thinking and "preserve_thinking" not in kwargs:
-            kwargs["preserve_thinking"] = True
-        if ephemeral and "enable_thinking" not in kwargs:
-            kwargs["enable_thinking"] = False
+        def as_bool(v, name):
+            if not isinstance(v, bool):
+                raise ValueError(f"{name} must be a boolean")
+            return v
+
+        raw_kwargs = body.get("chat_template_kwargs")
+        if raw_kwargs is not None and not isinstance(raw_kwargs, dict):
+            raise ValueError("chat_template_kwargs must be an object")
+        kwargs = dict(raw_kwargs) if raw_kwargs else {}
+        effort = kwargs.pop("reasoning_effort", None)
+        if effort is None:
+            effort = body.get("reasoning_effort")
+        if effort is None and isinstance(body.get("reasoning"), dict):
+            effort = body["reasoning"].get("effort")
+
+        if kwargs.get("preserve_thinking") is None:
+            kwargs.pop("preserve_thinking", None)
+            if body.get("preserve_thinking") is not None:
+                kwargs["preserve_thinking"] = as_bool(body["preserve_thinking"], "preserve_thinking")
+            elif self.preserve_thinking:
+                kwargs["preserve_thinking"] = True
+        else:
+            kwargs["preserve_thinking"] = as_bool(kwargs["preserve_thinking"], "preserve_thinking")
+
+        if kwargs.get("enable_thinking") is None:
+            kwargs.pop("enable_thinking", None)
+            if body.get("enable_thinking") is not None:
+                kwargs["enable_thinking"] = as_bool(body["enable_thinking"], "enable_thinking")
+            elif effort is not None:
+                if not isinstance(effort, str):
+                    raise ValueError("reasoning_effort must be a string")
+                norm = effort.strip().lower()
+                if norm in ("none", "off", "disabled", "false"):
+                    kwargs["enable_thinking"] = False
+                elif norm in ("minimal", "low", "medium", "high", "xhigh", "max", "on", "true"):
+                    kwargs["enable_thinking"] = True
+                else:
+                    raise ValueError(f"unsupported reasoning_effort: {effort!r}")
+            elif ephemeral:
+                kwargs["enable_thinking"] = False
+            elif self.default_thinking is not None:
+                kwargs["enable_thinking"] = self.default_thinking
+        else:
+            kwargs["enable_thinking"] = as_bool(kwargs["enable_thinking"], "enable_thinking")
         return kwargs
 
     def render(self, body, ephemeral=False):
@@ -514,11 +554,24 @@ class Model:
                                     add_generation_prompt=True, **self.template_kwargs(body, ephemeral=ephemeral))
 
     def sampling(self, body):
-        t = body.get("temperature")
-        s = {"temperature": 0.6 if t is None else float(t),
-             "top_p": float(body.get("top_p", 0.95)), "top_k": int(body.get("top_k", 20)),
-             "min_p": float(body.get("min_p", 0.0)),
-             "presence_penalty": float(body.get("presence_penalty", 0.0))}
+        def num(key, default, cast=float):
+            v = body.get(key)
+            return default if v is None else cast(v)
+
+        top_k = num("top_k", 20, int)
+        if top_k < 0:
+            raise ValueError("top_k must be >= 0")
+        rep = num("repetition_penalty", 1.0)
+        if not (rep > 0.0):
+            raise ValueError("repetition_penalty must be > 0")
+        s = {
+            "temperature": num("temperature", 0.6),
+            "top_p": num("top_p", 0.95),
+            "top_k": top_k,
+            "min_p": num("min_p", 0.0),
+            "presence_penalty": num("presence_penalty", 0.0),
+            "repetition_penalty": rep,
+        }
         if body.get("seed") is not None:
             s["seed"] = int(body["seed"])
         return s
@@ -808,6 +861,8 @@ def main():
     ap.add_argument("--capacity", type=int, default=204800)
     ap.add_argument("--cache-dir", default=DEFAULT_CACHE_DIR,
                     help="Directory for persisted system-prompt KV caches (empty to disable)")
+    ap.add_argument("--no-thinking", action="store_true",
+                    help="Default thinking off when requests do not set enable_thinking or reasoning_effort")
     ap.add_argument("--no-preserve-thinking", action="store_true",
                     help="Strip <think> blocks from earlier turns (default keeps them for KV cache reuse)")
     ap.add_argument("--spec-k", type=int, default=3,

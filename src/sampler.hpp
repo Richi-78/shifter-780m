@@ -1,5 +1,5 @@
-// Token sampling on host logits: temperature, top-k, top-p, min-p, presence
-// penalty. temperature <= 0 is greedy (ties -> lowest id).
+// Token sampling on host logits: temperature, top-k, top-p, min-p, repetition
+// penalty, presence penalty. temperature <= 0 is greedy (ties -> lowest id).
 #pragma once
 #include <array>
 #include <cstdint>
@@ -12,7 +12,7 @@
 namespace eng {
 
 struct SampleParams {
-  float temperature = 0.0f, topP = 1.0f, minP = 0.0f, presence = 0.0f;
+  float temperature = 0.0f, topP = 1.0f, minP = 0.0f, presence = 0.0f, repetition = 1.0f;
   uint32_t topK = 0;
 };
 

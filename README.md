@@ -42,7 +42,7 @@ uv venv .venv && uv pip install --python .venv/bin/python numpy tokenizers jinja
 
 curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"messages":[{"role":"user","content":"What is the capital of France?"}],
-       "chat_template_kwargs":{"enable_thinking":false},"max_tokens":48,"temperature":0}'
+       "enable_thinking":false,"max_tokens":48,"temperature":0}'
 ```
 
 The model loads in ~2.7 s (~20.8 GiB resident at startup without MTP, ~22.1 GiB
@@ -58,16 +58,103 @@ active session. Tool calls (Qwen XML format) come back as OpenAI `tool_calls`
 (with multi-turn JSON-string arguments normalized automatically); thinking text
 comes back as `reasoning_content`. One request at a time.
 
-For clients like **OpenCode** that support interleaved thinking, configure the
-model entry with:
+### Thinking and sampling parameters
+
+Qwen3.6-35B-A3B uses a **binary thinking toggle** (on by default; no separate low/medium/high thinking levels in the model's chat template). On `POST /v1/chat/completions`, thinking and sampling can be controlled per request:
+
+- **Thinking on/off** (precedence order):
+  1. `chat_template_kwargs.enable_thinking` (`true` / `false`)
+  2. Top-level `enable_thinking` (`true` / `false`)
+  3. OpenAI-style `reasoning_effort` (top-level, `chat_template_kwargs.reasoning_effort`, or `reasoning.effort`): `"none"` / `"off"` / `"disabled"` disables thinking; `"minimal"` / `"low"` / `"medium"` / `"high"` / `"xhigh"` / `"max"` enables it
+  4. Ephemeral background utility requests (e.g. session titling) automatically default to `enable_thinking: false` unless explicitly overridden
+  5. `--no-thinking` CLI flag on `serve.py` defaults thinking off server-wide when omitted by the request
+- **Multi-turn thinking preservation:** `preserve_thinking` (top-level or in `chat_template_kwargs`, defaults to `true`; disable globally with `--no-preserve-thinking`).
+- **Sampling parameters** (supported on `/v1/chat/completions` and `/v1/completions`, all lossless with MTP speculative decoding):
+  - `temperature` (default `0.6`, `<= 0` for greedy), `top_p` (default `0.95`), `top_k` (default `20`), `min_p` (default `0.0`), `presence_penalty` (default `0.0`), `repetition_penalty` (default `1.0`, applied over generated tokens), and `seed`.
+
+Recommended Qwen3.6-35B-A3B presets from Hugging Face:
+
+| Preset | Thinking | `temperature` | `top_p` | `top_k` | `min_p` | `presence_penalty` | `repetition_penalty` |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **Precise coding** (default) | on | `0.6` | `0.95` | `20` | `0.0` | `0.0` | `1.0` |
+| **General reasoning** | on | `1.0` | `0.95` | `20` | `0.0` | `1.5` | `1.0` |
+| **Non-thinking / instruct** | off (`enable_thinking: false`) | `0.7` | `0.8` | `20` | `0.0` | `1.5` | `1.0` |
+
+### OpenCode configuration
+
+For **OpenCode** (v2.4+), put sampling parameters and `enable_thinking` under `"body"` (not `"settings"`, which `@ai-sdk/openai-compatible` drops from the HTTP payload) and set `"compatibility": {"reasoningField": "reasoning_content"}` so prior `<think>` blocks are sent back on follow-up turns and hit the live KV cache. Example `~/.config/opencode/opencode.json` with switchable presets (`#coding`, `#general`, `#no-thinking`):
 
 ```json
-"interleaved": {
-  "field": "reasoning_content"
+{
+  "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "shifter": {
+      "package": "@ai-sdk/openai-compatible",
+      "name": "shifter-780m",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8000/v1",
+        "apiKey": "local"
+      },
+      "models": {
+        "qwen3.6-35b-a3b-sq4": {
+          "name": "Qwen3.6-35B-A3B SQ4 (780M)",
+          "compatibility": {
+            "reasoningField": "reasoning_content"
+          },
+          "limit": {
+            "context": 204800,
+            "output": 16384
+          },
+          "body": {
+            "temperature": 0.6,
+            "top_p": 0.95,
+            "top_k": 20,
+            "min_p": 0.0,
+            "presence_penalty": 0.0,
+            "repetition_penalty": 1.0
+          },
+          "variants": [
+            {
+              "id": "coding",
+              "body": {
+                "temperature": 0.6,
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.0,
+                "presence_penalty": 0.0,
+                "repetition_penalty": 1.0
+              }
+            },
+            {
+              "id": "general",
+              "body": {
+                "temperature": 1.0,
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.0,
+                "presence_penalty": 1.5,
+                "repetition_penalty": 1.0
+              }
+            },
+            {
+              "id": "no-thinking",
+              "body": {
+                "enable_thinking": false,
+                "temperature": 0.7,
+                "top_p": 0.8,
+                "top_k": 20,
+                "min_p": 0.0,
+                "presence_penalty": 1.5,
+                "repetition_penalty": 1.0
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
 }
 ```
-
-so prior `<think>` blocks are sent back on follow-up turns and hit the live KV cache.
 
 ### Direct CLI and verification gates
 

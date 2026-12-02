@@ -5,7 +5,7 @@
 //   {"op":"save_snapshot","slot":0,"path":"..."} / {"op":"load_snapshot","slot":0,"path":"..."} -> {"ok":bool}
 //   {"op":"feed","ids":[...]}             -> {"pos":..}  (consumes the tokens)
 //   {"op":"begin","stop":[ids],"temperature":..,"top_k":..,"top_p":..,
-//    "min_p":..,"presence_penalty":..,"seed":..}  -> sampling for a request
+//    "min_p":..,"presence_penalty":..,"repetition_penalty":..,"seed":..}  -> sampling for a request
 //   {"op":"next"} -> {"tok":id,"consumed":bool,"pos":..}
 //   {"op":"next_spec","max":N} -> {"toks":[...],"consumed":[...],"pos":..,"drafted":..,"accepted":..}
 #include "serve.hpp"
@@ -85,6 +85,9 @@ int serve_stdio(Model &m) {
         sp.topP = r.value("top_p", 1.0f);
         sp.minP = r.value("min_p", 0.0f);
         sp.presence = r.value("presence_penalty", 0.0f);
+        sp.repetition = r.value("repetition_penalty", 1.0f);
+        if (!(sp.repetition > 0.0f))
+          throw std::runtime_error("repetition_penalty must be > 0");
         if (r.contains("seed") && !r["seed"].is_null())
           rng.seed(r["seed"].get<uint64_t>());
         stop.clear();

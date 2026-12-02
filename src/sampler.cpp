@@ -14,8 +14,14 @@ SparseDist sample_dist(std::span<const float> logits, std::span<const uint32_t> 
   auto tokId = [&](uint32_t i) -> uint32_t { return mapped ? idMap[i] : i; };
   auto value = [&](uint32_t i) -> float {
     float v = logits[i];
-    if (p.presence != 0 && seen.count(tokId(i)))
-      v -= p.presence;
+    if ((p.repetition != 1.0f && p.repetition > 0.0f) || p.presence != 0.0f) {
+      if (seen.count(tokId(i))) {
+        if (p.repetition != 1.0f && p.repetition > 0.0f)
+          v = (v < 0.0f) ? (v * p.repetition) : (v / p.repetition);
+        if (p.presence != 0.0f)
+          v -= p.presence;
+      }
+    }
     return v;
   };
   SparseDist out;
