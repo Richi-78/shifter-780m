@@ -2,31 +2,33 @@
 // Dense INT8 prefill GEMM: 128 weight rows x 128 tokens per 256-thread (8-wave)
 // workgroup, 4x2 subgroup grid (each subgroup owns 32 rows x 64 tokens = 2x4
 // INT32 16x16 accumulators).
-// - Coalesced global loads: 4 consecutive lanes read one 64-byte row (1 full
-//   cache line per global_load_b128); clamped row/token indices keep the K-loop
-//   branchless so all 4 loads issue cleanly.
+// - Branchless global prefetch (min(k0+KS, K-KS)) avoids ACO's PHI vmcnt(0)
+//   stall and overlaps all 4 global_load_b128s with the 32 v_wmma instructions.
+// - Epilogue reuses Wp for coopMatStore staging, cutting LDS from 27.6 KB to
+//   19.9 KB (3 WGs/CU = 24 waves/CU on gfx1103) and caches tokNo/scaleOut.
 // - Conflict-free LDS: 72-byte row stride (KP2 = 9 uvec2 = 18 dwords;
 //   gcd(18, 32) = 2 -> all 16 unique addresses of ds_load_b64 hit all 32 LDS
 //   banks once each).
-// - L2-swizzled workgroup order (SW=4) keeps weight strips hot in the 2 MB L2.
+// - L2-swizzled workgroup order keeps weight strips hot in the 2 MB L2.
 #include "common.glsl"
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint SW = 4;
+layout(constant_id = 1) const uint OUT_FP16 = 0;
 
 layout(push_constant, scalar) uniform P {
-  uint64_t w, a8, scaleOut, y, cnt, off, corr;
+  uint64_t w, a8, scaleOut, y, cnt, off, corr, tiles;
   uint K, rows, rowsPerExpert, rowBase, T, ldy, yCol, wuStride, wuRow0;
 } p;
 
 const uint TN = 128, TM = 128, KS = 64, KP2 = KS / 8 + 1;
-shared uvec2 Wp[TN * KP2];
-shared uvec2 Ap[TM * KP2];
-shared int Cst[8][256];
-shared float tokScale[TM];
-shared uint tokRec[TM];
+shared uvec2 Wp[TN * KP2];  // 9,216 B (also reused for epilogue Cst: 8 * 128 uvec2 = 8,192 B)
+shared uvec2 Ap[TM * KP2];  // 9,216 B
+shared float tokScale[TM];  //   512 B
+shared uint tokRec[TM];     //   512 B
+shared uint tokNo[TM];      //   512 B -> 19,968 B total (3 WGs/CU)
 
 void main() {
   uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
@@ -48,7 +50,9 @@ void main() {
   if (tid < TM) {
     uint rec = t0 + min(tid, nt - 1);
     tokRec[tid] = rec;
-    tokScale[tid] = F32(p.a8 + uint64_t(rec) * 4608).v[0];
+    uint64_t a8 = p.a8 + uint64_t(rec) * 4608;
+    tokScale[tid] = F32(a8).v[0];
+    tokNo[tid] = U32(a8).v[1];
   }
   barrier();
 
@@ -80,13 +84,11 @@ void main() {
     Ap[(lr + 64) * KP2 + lq * 2 + 0] = na1.xy;
     Ap[(lr + 64) * KP2 + lq * 2 + 1] = na1.zw;
     barrier();
-    if (k0 + KS < p.K) {
-      uint kn = k0 + KS;
-      nw0 = V4(wbase0 + kn).v[0];
-      nw1 = V4(wbase1 + kn).v[0];
-      na0 = V4(abase0 + kn).v[0];
-      na1 = V4(abase1 + kn).v[0];
-    }
+    uint kn = min(k0 + KS, p.K - KS);
+    nw0 = V4(wbase0 + kn).v[0];
+    nw1 = V4(wbase1 + kn).v[0];
+    na0 = V4(abase0 + kn).v[0];
+    na1 = V4(abase1 + kn).v[0];
     [[unroll]] for (uint kk = 0; kk < KS; kk += 16) {
       coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
       coopMatLoad(b0, Wp, (sgN * 32)      * KP2 + kk / 8, KP2, gl_CooperativeMatrixLayoutColumnMajor);
@@ -99,22 +101,28 @@ void main() {
       }
     }
   }
+  barrier();
 
-  for (uint j = 0; j < 2; ++j)
+  uint col = lane & 15u;
+  for (uint j = 0; j < 2; ++j) {
+    uint n = sgN * 32 + j * 16 + col;
+    bool nOk = n0 + n < p.rows;
+    float so = nOk ? bf16_at(p.scaleOut, uint(uint64_t(p.rowBase) + n0 + n)) : 0.0;
     for (uint i = 0; i < 4; ++i) {
       uint tBase = sgM * 64 + i * 16;
       if (tBase >= nt) break;
-      coopMatStore(acc[j][i], Cst[sg], 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatStore(acc[j][i], Wp, sg * 128u, 8u, gl_CooperativeMatrixLayoutRowMajor);
       subgroupMemoryBarrierShared();
       subgroupBarrier();
       for (uint e = lane; e < 256; e += 32) {
-        uint t = tBase + e / 16, n = sgN * 32 + j * 16 + e % 16;
-        if (t < nt && n0 + n < p.rows) {
+        uint t = tBase + (e >> 4);
+        float v = 0.0;
+        if (t < nt && nOk) {
           uint rec = tokRec[t];
-          float sparse = 0;
-          uint64_t a8 = p.a8 + uint64_t(rec) * 4608;
-          uint no = U32(a8).v[1];
-          if (no != 0) {
+          uint no = tokNo[t];
+          float sparse = 0.0;
+          if (no != 0u) {
+            uint64_t a8 = p.a8 + uint64_t(rec) * 4608;
             if (p.corr != 0) {
               uint wn = uint(uint64_t(p.rowBase) + n0 + n) - p.wuRow0;
               for (uint q = 0; q < no; ++q)
@@ -125,11 +133,20 @@ void main() {
                 sparse += float(I8(p.w + wr * p.K).v[U32(a8).v[2 + q]]) * F32(a8).v[34 + q];
             }
           }
-          float v = (float(Cst[sg][e]) * tokScale[t] + sparse) *
-                    bf16_at(p.scaleOut, uint(uint64_t(p.rowBase) + n0 + n));
-          F32(p.y + (uint64_t(t0 + t) * p.ldy + p.yCol + n0 + n) * 4).v[0] = v;
+          uvec2 pair = Wp[sg * 128u + (e >> 1)];
+          int cval = int((e & 1u) == 0u ? pair.x : pair.y);
+          v = (float(cval) * tokScale[t] + sparse) * so;
+          if (OUT_FP16 == 0u)
+            F32(p.y + (uint64_t(t0 + t) * p.ldy + p.yCol + n0 + n) * 4).v[0] = v;
+        }
+        if (OUT_FP16 != 0u) {
+          float vc = clamp(v, -65504.0, 65504.0);
+          float v1 = subgroupShuffleXor(vc, 1u);
+          if ((lane & 1u) == 0u && t < nt && nOk)
+            U32(p.y + (uint64_t(t0 + t) * p.ldy + p.yCol + n0 + n) * 2).v[0] = packHalf2x16(vec2(vc, v1));
         }
       }
       subgroupBarrier();
     }
+  }
 }

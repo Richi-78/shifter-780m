@@ -56,6 +56,12 @@ void main() {
         v[c] = (g / (vec4(1.0) + exp(-g))) * u;
       }
     }
+  } else if (IN_FP16 != 0u) {
+    V2U X2 = V2U(p.x + uint64_t(src) * p.xStride * 2);
+    [[unroll]] for (uint c = 0; c < 4; ++c) {
+      uvec2 xp = X2.v[sg * 128 + c * 32 + lane];
+      v[c] = vec4(unpackHalf2x16(xp.x), unpackHalf2x16(xp.y));
+    }
   } else {
     F4 X4 = F4(p.x + uint64_t(src) * p.xStride * 4);
     [[unroll]] for (uint c = 0; c < 4; ++c) v[c] = X4.v[sg * 128 + c * 32 + lane];

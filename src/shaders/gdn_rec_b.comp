@@ -12,6 +12,9 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 512) in;
+layout(constant_id = 0) const uint CONV_FP16 = 0;
+layout(constant_id = 1) const uint OUT_FP16 = 0;
+layout(constant_id = 2) const uint GATE_FP16 = 0;
 layout(push_constant, scalar) uniform P {
   uint64_t qkv, ab, alog, dtb, state, out_, normW, gate;
   uint qkHeads, vHeads, T, C;
@@ -76,13 +79,23 @@ void main() {
     [[unroll]] for (uint step = 0; step < 2; ++step) {
       uint r = r0 + step * 16u;
       if (r < nt) {
-        uint64_t rowAddr = p.qkv + uint64_t(t0 + r) * p.C * 4u;
-        vec4 kv = F4(rowAddr + uint64_t(kBaseOff) * 4u).v[c4];
-        vec4 qv = F4(rowAddr + uint64_t(qBaseOff) * 4u).v[c4];
-        bufA[r * HS + c4 * 2u + 0u] = packHalf2x16(kv.xy);
-        bufA[r * HS + c4 * 2u + 1u] = packHalf2x16(kv.zw);
-        bufA[(32u + r) * HS + c4 * 2u + 0u] = packHalf2x16(qv.xy);
-        bufA[(32u + r) * HS + c4 * 2u + 1u] = packHalf2x16(qv.zw);
+        if (CONV_FP16 != 0u) {
+          uint64_t rowAddr = p.qkv + uint64_t(t0 + r) * p.C * 2u;
+          uvec2 kv = V2U(rowAddr + uint64_t(kBaseOff) * 2u).v[c4];
+          uvec2 qv = V2U(rowAddr + uint64_t(qBaseOff) * 2u).v[c4];
+          bufA[r * HS + c4 * 2u + 0u] = kv.x;
+          bufA[r * HS + c4 * 2u + 1u] = kv.y;
+          bufA[(32u + r) * HS + c4 * 2u + 0u] = qv.x;
+          bufA[(32u + r) * HS + c4 * 2u + 1u] = qv.y;
+        } else {
+          uint64_t rowAddr = p.qkv + uint64_t(t0 + r) * p.C * 4u;
+          vec4 kv = F4(rowAddr + uint64_t(kBaseOff) * 4u).v[c4];
+          vec4 qv = F4(rowAddr + uint64_t(qBaseOff) * 4u).v[c4];
+          bufA[r * HS + c4 * 2u + 0u] = packHalf2x16(kv.xy);
+          bufA[r * HS + c4 * 2u + 1u] = packHalf2x16(kv.zw);
+          bufA[(32u + r) * HS + c4 * 2u + 0u] = packHalf2x16(qv.xy);
+          bufA[(32u + r) * HS + c4 * 2u + 1u] = packHalf2x16(qv.zw);
+        }
       } else {
         bufA[r * HS + c4 * 2u + 0u] = 0u;
         bufA[r * HS + c4 * 2u + 1u] = 0u;
@@ -171,12 +184,19 @@ void main() {
       coopMatStore(Y[1], tmpF[sg * 2u + 1u], 0, 16, gl_CooperativeMatrixLayoutRowMajor);
     }
     barrier();
-    // 512 threads: 2 rows/thread, coalesced F4 load of v[r][c4*4..+3].
+    // 512 threads: 2 rows/thread, coalesced load of v[r][c4*4..+3].
+    // Store R and solve Delta in Sh (free after Phase 2), preserving K in bufA[0..32*HS)!
     [[unroll]] for (uint step = 0; step < 2; ++step) {
       uint r = r0 + step * 16u;
       uint col = c4 * 4u;
       if (r < nt) {
-        vec4 vv = F4(p.qkv + uint64_t(t0 + r) * p.C * 4u + uint64_t(vBaseOff) * 4u).v[c4];
+        vec4 vv;
+        if (CONV_FP16 != 0u) {
+          uvec2 vp = V2U(p.qkv + uint64_t(t0 + r) * p.C * 2u + uint64_t(vBaseOff) * 2u).v[c4];
+          vv = vec4(unpackHalf2x16(vp.x), unpackHalf2x16(vp.y));
+        } else {
+          vv = F4(p.qkv + uint64_t(t0 + r) * p.C * 4u + uint64_t(vBaseOff) * 4u).v[c4];
+        }
         uint tile = (r >> 4) * 8u + (c4 >> 2);
         uint inBase = (r & 15u) * 16u + (c4 & 3u) * 4u;
         float eg = exp2(gam[r]);
@@ -184,15 +204,15 @@ void main() {
         vec4 ks = vec4(tmpF[tile][inBase + 0u], tmpF[tile][inBase + 1u],
                        tmpF[tile][inBase + 2u], tmpF[tile][inBase + 3u]);
         vec4 rv = bt * (vv - eg * ks);
-        bufA[r * FS + col + 0u] = floatBitsToUint(rv.x);
-        bufA[r * FS + col + 1u] = floatBitsToUint(rv.y);
-        bufA[r * FS + col + 2u] = floatBitsToUint(rv.z);
-        bufA[r * FS + col + 3u] = floatBitsToUint(rv.w);
+        Sh[r * FS + col + 0u] = floatBitsToUint(rv.x);
+        Sh[r * FS + col + 1u] = floatBitsToUint(rv.y);
+        Sh[r * FS + col + 2u] = floatBitsToUint(rv.z);
+        Sh[r * FS + col + 3u] = floatBitsToUint(rv.w);
       } else {
-        bufA[r * FS + col + 0u] = 0u;
-        bufA[r * FS + col + 1u] = 0u;
-        bufA[r * FS + col + 2u] = 0u;
-        bufA[r * FS + col + 3u] = 0u;
+        Sh[r * FS + col + 0u] = 0u;
+        Sh[r * FS + col + 1u] = 0u;
+        Sh[r * FS + col + 2u] = 0u;
+        Sh[r * FS + col + 3u] = 0u;
       }
     }
     barrier();
@@ -201,51 +221,41 @@ void main() {
     if (tid < 128u) {
       uint j = tid;
       for (uint t = 0; t < nt; ++t) {
-        float a0 = uintBitsToFloat(bufA[t * FS + j]), a1 = 0.0, a2 = 0.0, a3 = 0.0;
+        float a0 = uintBitsToFloat(Sh[t * FS + j]), a1 = 0.0, a2 = 0.0, a3 = 0.0;
         uint r = 0u;
         for (; r + 3u < t; r += 4u) {
-          a0 = fma(-Lm[t][r + 0u], uintBitsToFloat(bufA[(r + 0u) * FS + j]), a0);
-          a1 = fma(-Lm[t][r + 1u], uintBitsToFloat(bufA[(r + 1u) * FS + j]), a1);
-          a2 = fma(-Lm[t][r + 2u], uintBitsToFloat(bufA[(r + 2u) * FS + j]), a2);
-          a3 = fma(-Lm[t][r + 3u], uintBitsToFloat(bufA[(r + 3u) * FS + j]), a3);
+          a0 = fma(-Lm[t][r + 0u], uintBitsToFloat(Sh[(r + 0u) * FS + j]), a0);
+          a1 = fma(-Lm[t][r + 1u], uintBitsToFloat(Sh[(r + 1u) * FS + j]), a1);
+          a2 = fma(-Lm[t][r + 2u], uintBitsToFloat(Sh[(r + 2u) * FS + j]), a2);
+          a3 = fma(-Lm[t][r + 3u], uintBitsToFloat(Sh[(r + 3u) * FS + j]), a3);
         }
         float acc = (a0 + a1) + (a2 + a3);
         for (; r < t; ++r)
-          acc = fma(-Lm[t][r], uintBitsToFloat(bufA[r * FS + j]), acc);
-        bufA[t * FS + j] = floatBitsToUint(acc);
+          acc = fma(-Lm[t][r], uintBitsToFloat(Sh[r * FS + j]), acc);
+        Sh[t * FS + j] = floatBitsToUint(acc);
       }
     }
     barrier();
 
-    // --- Phase 4: Pack Delta (FP32 -> FP16) and reload K_d into bufA ---
-    uint dPack[4], kPack[4];
+    // --- Phase 4: Pack Delta (Sh -> bufA[32..64*HS)) and decay K in-place (bufA[0..32*HS)) ---
+    // Zero global memory K reload and one fewer barrier!
     float gEnd = gam[nt - 1u];
     [[unroll]] for (uint step = 0; step < 2; ++step) {
       uint r = r0 + step * 16u;
       uint col = c4 * 4u;
-      float d0 = uintBitsToFloat(bufA[r * FS + col + 0u]);
-      float d1 = uintBitsToFloat(bufA[r * FS + col + 1u]);
-      float d2 = uintBitsToFloat(bufA[r * FS + col + 2u]);
-      float d3 = uintBitsToFloat(bufA[r * FS + col + 3u]);
-      dPack[step * 2u + 0u] = packHalf2x16(vec2(d0, d1));
-      dPack[step * 2u + 1u] = packHalf2x16(vec2(d2, d3));
+      float d0 = uintBitsToFloat(Sh[r * FS + col + 0u]);
+      float d1 = uintBitsToFloat(Sh[r * FS + col + 1u]);
+      float d2 = uintBitsToFloat(Sh[r * FS + col + 2u]);
+      float d3 = uintBitsToFloat(Sh[r * FS + col + 3u]);
+      bufA[(32u + r) * HS + c4 * 2u + 0u] = packHalf2x16(vec2(d0, d1));
+      bufA[(32u + r) * HS + c4 * 2u + 1u] = packHalf2x16(vec2(d2, d3));
       if (r < nt) {
         float dec = exp2(gEnd - gam[r]);
-        vec4 kv = F4(p.qkv + uint64_t(t0 + r) * p.C * 4u + uint64_t(kBaseOff) * 4u).v[c4] * dec;
-        kPack[step * 2u + 0u] = packHalf2x16(kv.xy);
-        kPack[step * 2u + 1u] = packHalf2x16(kv.zw);
-      } else {
-        kPack[step * 2u + 0u] = 0u;
-        kPack[step * 2u + 1u] = 0u;
+        vec2 k01 = unpackHalf2x16(bufA[r * HS + c4 * 2u + 0u]) * dec;
+        vec2 k23 = unpackHalf2x16(bufA[r * HS + c4 * 2u + 1u]) * dec;
+        bufA[r * HS + c4 * 2u + 0u] = packHalf2x16(k01);
+        bufA[r * HS + c4 * 2u + 1u] = packHalf2x16(k23);
       }
-    }
-    barrier();
-    [[unroll]] for (uint step = 0; step < 2; ++step) {
-      uint r = r0 + step * 16u;
-      bufA[r * HS + c4 * 2u + 0u] = dPack[step * 2u + 0u];
-      bufA[r * HS + c4 * 2u + 1u] = dPack[step * 2u + 1u];
-      bufA[(32u + r) * HS + c4 * 2u + 0u] = kPack[step * 2u + 0u];
-      bufA[(32u + r) * HS + c4 * 2u + 1u] = kPack[step * 2u + 1u];
     }
     barrier();
 
@@ -267,8 +277,8 @@ void main() {
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma;
         coopMatLoad(ma, Mm, mmRow * MS + kk * 8u, MS, gl_CooperativeMatrixLayoutRowMajor);
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> db0, db1;
-        coopMatLoad(db0, bufA, (kk * 16u) * HS + sgC * 16u,      HS, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(db1, bufA, (kk * 16u) * HS + sgC * 16u + 8u, HS, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(db0, bufA, (32u + kk * 16u) * HS + sgC * 16u,      HS, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(db1, bufA, (32u + kk * 16u) * HS + sgC * 16u + 8u, HS, gl_CooperativeMatrixLayoutRowMajor);
         Y[0] = coopMatMulAdd(ma, db0, Y[0]);
         Y[1] = coopMatMulAdd(ma, db1, Y[1]);
       }
@@ -281,11 +291,11 @@ void main() {
       S[1][0] *= gChunk; S[1][1] *= gChunk;
       [[unroll]] for (uint kk = 0; kk < 2; ++kk) {
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ka0, ka1;
-        coopMatLoad(ka0, bufA, (32u + kk * 16u) * HS + sgR * 16u,      HS, gl_CooperativeMatrixLayoutColumnMajor);
-        coopMatLoad(ka1, bufA, (32u + kk * 16u) * HS + sgR * 16u + 8u, HS, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(ka0, bufA, (kk * 16u) * HS + sgR * 16u,      HS, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(ka1, bufA, (kk * 16u) * HS + sgR * 16u + 8u, HS, gl_CooperativeMatrixLayoutColumnMajor);
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> db0, db1;
-        coopMatLoad(db0, bufA, (kk * 16u) * HS + sgC * 16u,      HS, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(db1, bufA, (kk * 16u) * HS + sgC * 16u + 8u, HS, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(db0, bufA, (32u + kk * 16u) * HS + sgC * 16u,      HS, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(db1, bufA, (32u + kk * 16u) * HS + sgC * 16u + 8u, HS, gl_CooperativeMatrixLayoutRowMajor);
         S[0][0] = coopMatMulAdd(ka0, db0, S[0][0]);
         S[0][1] = coopMatMulAdd(ka0, db1, S[0][1]);
         S[1][0] = coopMatMulAdd(ka1, db0, S[1][0]);
@@ -326,9 +336,21 @@ void main() {
         float ss = subgroupAdd(dot(xv, xv));
         float inv = inversesqrt(ss * (1.0 / 128.0) + p.eps);
         uint64_t rowOff = (uint64_t(t0 + b) * p.vHeads + h) * 128u * 4u;
-        vec4 gv = F4(p.gate + rowOff).v[lane];
+        uint64_t rowOff2 = (uint64_t(t0 + b) * p.vHeads + h) * 128u * 2u;
+        vec4 gv;
+        if (GATE_FP16 != 0u) {
+          uvec2 gp = V2U(p.gate + rowOff2).v[lane];
+          gv = vec4(unpackHalf2x16(gp.x), unpackHalf2x16(gp.y));
+        } else {
+          gv = F4(p.gate + rowOff).v[lane];
+        }
         vec4 sgv = gv / (vec4(1.0) + exp(-gv));
-        F4(p.out_ + rowOff).v[lane] = xv * inv * w4 * sgv;
+        vec4 out4 = xv * inv * w4 * sgv;
+        if (OUT_FP16 != 0u) {
+          V2U(p.out_ + rowOff2).v[lane] = uvec2(packHalf2x16(out4.xy), packHalf2x16(out4.zw));
+        } else {
+          F4(p.out_ + rowOff).v[lane] = out4;
+        }
       }
     }
   }

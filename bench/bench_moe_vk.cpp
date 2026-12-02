@@ -13,7 +13,7 @@
 #include <vector>
 
 struct GemmPush {
-  uint64_t w, a8, scaleOut, y, cnt, off, corr;
+  uint64_t w, a8, scaleOut, y, cnt, off, corr, tiles;
   uint32_t K, rows, rowsPerExpert, rowBase, T, ldy, yCol, wuStride, wuRow0;
 };
 
@@ -63,7 +63,7 @@ int main(int argc, char **argv) {
     gpu.upload(wb, 0, w.data(), w.size());
     gpu.upload(sb, 0, so.data(), so.size() * 2);
     auto pipe = gpu.pipeline(spv, sizeof(GemmPush), {4u, 32u});
-    GemmPush g{wb.address, rb.address, sb.address, yb.address, cb.address, ob.address, 0,
+    GemmPush g{wb.address, rb.address, sb.address, yb.address, cb.address, ob.address, 0, 0,
                s.K, s.N, s.N, 0, T, s.N, 0, 0, 0};
     const uint32_t gy = std::getenv("GY") ? uint32_t(std::atoi(std::getenv("GY"))) : (T + 63) / 64;
     const int reps = 10;

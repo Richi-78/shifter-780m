@@ -26,14 +26,24 @@ void main() {
   uint t = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
   uint n4 = p.n >> 2;
   F32 w = F32(p.wts + uint64_t(t) * (p.K + 1u) * 4u);
-  uint64_t ysAddr = p.pos != 0 ? (p.ys + uint64_t(t) * p.n * 4u) : (p.yd + uint64_t(p.K) * p.n * 4u);
-  F4 YS = F4(ysAddr);
+  uint64_t ysAddr = p.pos != 0
+                        ? (p.ys + uint64_t(t) * p.n * (YD_FP16 != 0u ? 2u : 4u))
+                        : (p.yd + uint64_t(p.K) * p.n * 4u);
   F4 X4 = F4(p.x + uint64_t(t) * p.n * 4u);
 
   if (n4 == 512u) {
     float ws = w.v[p.K];
-    vec4 s0 = ws * YS.v[tid];
-    vec4 s1 = ws * YS.v[tid + 256u];
+    vec4 s0, s1;
+    if (YD_FP16 != 0u) {
+      V2U YS2 = V2U(ysAddr);
+      uvec2 sp0 = YS2.v[tid], sp1 = YS2.v[tid + 256u];
+      s0 = ws * vec4(unpackHalf2x16(sp0.x), unpackHalf2x16(sp0.y));
+      s1 = ws * vec4(unpackHalf2x16(sp1.x), unpackHalf2x16(sp1.y));
+    } else {
+      F4 YS = F4(ysAddr);
+      s0 = ws * YS.v[tid];
+      s1 = ws * YS.v[tid + 256u];
+    }
     for (uint j = 0; j < p.K; ++j) {
       uint r = p.pos != 0 ? U32(p.pos).v[t * p.K + j] : j;
       float wj = w.v[j];
@@ -70,7 +80,13 @@ void main() {
   float ss = 0.0;
   float ws = w.v[p.K];
   for (uint i = tid; i < n4; i += 256u) {
-    vec4 s = ws * YS.v[i];
+    vec4 s;
+    if (YD_FP16 != 0u) {
+      uvec2 sp = V2U(ysAddr).v[i];
+      s = ws * vec4(unpackHalf2x16(sp.x), unpackHalf2x16(sp.y));
+    } else {
+      s = ws * F4(ysAddr).v[i];
+    }
     for (uint j = 0; j < p.K; ++j) {
       uint r = p.pos != 0 ? U32(p.pos).v[t * p.K + j] : j;
       float wj = w.v[j];

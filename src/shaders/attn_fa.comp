@@ -12,6 +12,7 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 512) in;
+layout(constant_id = 0) const uint OUT_FP16 = 0;
 
 layout(push_constant, scalar) uniform P {
   uint64_t qh, kcache, vcache, gate, out_;
@@ -164,11 +165,25 @@ void main() {
     coopMatStore(o[k], Ss[sg], 0, 16, gl_CooperativeMatrixLayoutRowMajor);
     subgroupMemoryBarrierShared();
     subgroupBarrier();
-    if (r < rows)
-      for (uint c = c0; c < c0 + 8; ++c) {
-        uint t = tok0 + r, d = (hf * 8u + k) * 16u + c;
-        float g = sigmoid(F32(p.gate + (uint64_t(t) * p.gateStride + h * 256u + d) * 4u).v[0]);
-        F32(p.out_ + (uint64_t(t) * p.nh * 256u + h * 256u + d) * 4u).v[0] = Ss[sg][r * 16u + c] * inv * g;
+    if (r < rows) {
+      uint t = tok0 + r;
+      if (OUT_FP16 != 0u) {
+        for (uint c = c0; c < c0 + 8; c += 2u) {
+          uint d = (hf * 8u + k) * 16u + c;
+          uint64_t gOff = (uint64_t(t) * p.gateStride + h * 256u + d) * 4u;
+          float g0 = sigmoid(F32(p.gate + gOff).v[0]);
+          float g1 = sigmoid(F32(p.gate + gOff + 4u).v[0]);
+          float v0 = clamp(Ss[sg][r * 16u + c] * inv * g0, -65504.0, 65504.0);
+          float v1 = clamp(Ss[sg][r * 16u + c + 1u] * inv * g1, -65504.0, 65504.0);
+          U32(p.out_ + (uint64_t(t) * p.nh * 256u + h * 256u + d) * 2u).v[0] = packHalf2x16(vec2(v0, v1));
+        }
+      } else {
+        for (uint c = c0; c < c0 + 8; ++c) {
+          uint d = (hf * 8u + k) * 16u + c;
+          float g = sigmoid(F32(p.gate + (uint64_t(t) * p.gateStride + h * 256u + d) * 4u).v[0]);
+          F32(p.out_ + (uint64_t(t) * p.nh * 256u + h * 256u + d) * 4u).v[0] = Ss[sg][r * 16u + c] * inv * g;
+        }
       }
+    }
   }
 }

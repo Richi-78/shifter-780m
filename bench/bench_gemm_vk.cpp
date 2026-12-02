@@ -12,7 +12,7 @@
 #include <vector>
 
 struct GemmPush {
-  uint64_t w, a8, scaleOut, y, cnt, off, corr;
+  uint64_t w, a8, scaleOut, y, cnt, off, corr, tiles;
   uint32_t K, rows, rowsPerExpert, rowBase, T, ldy, yCol, wuStride, wuRow0;
 };
 
@@ -45,7 +45,7 @@ int main(int argc, char **argv) {
     auto pipe = tm == 128 ? gpu.pipeline(spv, sizeof(GemmPush), {sw})
                           : gpu.pipeline(spv, sizeof(GemmPush), {8u, rps});
     const uint32_t tn = tm == 128 ? 128 : 4 * rps;
-    GemmPush g{wb.address, a8.address, sb.address, yb.address, 0, 0, 0, s.K, s.N, 0, 0, T, s.N, 0};
+    GemmPush g{wb.address, a8.address, sb.address, yb.address, 0, 0, 0, 0, s.K, s.N, 0, 0, T, s.N, 0};
     const int reps = 10;
     gpu.begin();
     for (int r = 0; r < 3; ++r) { gpu.dispatch(pipe, g, s.N / tn, T / tm, 1); gpu.barrier(); }

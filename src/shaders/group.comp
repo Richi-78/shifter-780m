@@ -1,36 +1,53 @@
 #version 460
 // Group a batch's expert assignments by expert. In: sel[T][K]. Out: cnt[E],
 // off[E] (exclusive prefix), and per record r in [0, T*K): tok[r], exp[r];
-// pos[t*K + j] = record of (t, j). One workgroup of 256 threads (E = 256).
+// pos[t*K + j] = record of (t, j). When tiles != 0, compacts all non-empty
+// (expert, tileIdx) pairs into tiles[0..totalTiles-1] = (e << 16) | tileIdx
+// and emits 1D indirect dispatch (gx, totalTiles, 1) with zero empty WGs.
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
-  uint64_t sel, cnt, off, tok, exp_, pos, ind;
+  uint64_t sel, cnt, off, tok, exp_, pos, ind, tiles;
   uint T, K, E, gxGu, gxDn, tm;
 } p;
 shared uint c[256], o[256], cur[256];
 void main() {
   uint t = gl_LocalInvocationID.x;
-  c[t] = 0;
+  c[t] = 0u;
   barrier();
   uint n = p.T * p.K;
-  for (uint a = t; a < n; a += 256) atomicAdd(c[U32(p.sel).v[a]], 1u);
+  for (uint a = t; a < n; a += 256u) atomicAdd(c[U32(p.sel).v[a]], 1u);
   barrier();
-  if (t == 0) {
-    uint s = 0, mx = 0;
-    for (uint e = 0; e < p.E; ++e) {
+  if (t == 0u) {
+    uint s = 0u, mx = 0u, totalTiles = 0u;
+    for (uint e = 0u; e < p.E; ++e) {
       o[e] = s;
-      s += c[e];
-      mx = max(mx, c[e]);
+      uint ce = c[e];
+      s += ce;
+      mx = max(mx, ce);
+      if (p.tiles != 0 && ce > 0u) {
+        uint nt = (ce + p.tm - 1u) / p.tm;
+        for (uint ti = 0u; ti < nt; ++ti)
+          U32(p.tiles).v[totalTiles++] = (e << 16) | ti;
+      }
     }
-    uint gy = (mx + p.tm - 1u) / p.tm;
     if (p.ind != 0) {
-      U32(p.ind).v[0] = p.gxGu;
-      U32(p.ind).v[1] = gy;
-      U32(p.ind).v[2] = p.E;
-      U32(p.ind).v[3] = p.gxDn;
-      U32(p.ind).v[4] = gy;
-      U32(p.ind).v[5] = p.E;
+      if (p.tiles != 0) {
+        U32(p.ind).v[0] = p.gxGu;
+        U32(p.ind).v[1] = totalTiles;
+        U32(p.ind).v[2] = 1u;
+        U32(p.ind).v[3] = p.gxDn;
+        U32(p.ind).v[4] = totalTiles;
+        U32(p.ind).v[5] = 1u;
+      } else {
+        uint gy = (mx + p.tm - 1u) / p.tm;
+        U32(p.ind).v[0] = p.gxGu;
+        U32(p.ind).v[1] = gy;
+        U32(p.ind).v[2] = p.E;
+        U32(p.ind).v[3] = p.gxDn;
+        U32(p.ind).v[4] = gy;
+        U32(p.ind).v[5] = p.E;
+      }
     }
   }
   barrier();
@@ -38,7 +55,7 @@ void main() {
   U32(p.cnt).v[t] = c[t];
   U32(p.off).v[t] = o[t];
   barrier();
-  for (uint a = t; a < n; a += 256) {
+  for (uint a = t; a < n; a += 256u) {
     uint e = U32(p.sel).v[a];
     uint r = atomicAdd(cur[e], 1u);
     U32(p.tok).v[r] = a / p.K;

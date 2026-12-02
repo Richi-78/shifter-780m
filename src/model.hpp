@@ -129,16 +129,18 @@ private:
   void alloc_batch();
   void batch_layer(uint32_t layer, uint32_t tokens, uint32_t pos0);
   void batch_proj(const std::string &weight, const char *in, uint32_t tokens, const char *y,
-                  uint32_t ldy, uint32_t split = 0, const char *y2 = nullptr, uint32_t ldy2 = 0);
+                  uint32_t ldy, uint32_t split = 0, const char *y2 = nullptr, uint32_t ldy2 = 0,
+                  bool inFp16 = false, bool outFp16 = false);
   void batch_linear(const std::string &weight, uint64_t in, uint32_t tokens, uint64_t y,
-                    uint32_t ldy, uint32_t split = 0, uint64_t y2 = 0, uint32_t ldy2 = 0);
+                    uint32_t ldy, uint32_t split = 0, uint64_t y2 = 0, uint32_t ldy2 = 0,
+                    bool inFp16 = false, bool outFp16 = false);
   void verify_linear(const std::string &weight, uint64_t in, uint32_t tokens, uint64_t y,
                      uint32_t ldy, uint32_t split = 0, uint64_t y2 = 0, uint32_t ldy2 = 0,
                      bool swiglu = false, uint32_t xStride = 0);
   void verify_layer(uint32_t layer, uint32_t tokens, uint32_t pos0, uint32_t gdnIdx, uint32_t attnIdx);
   void U32Set(uint32_t expert);
   const vk::Pipeline &sq_pipe(const sq::Weight &w);
-  const vk::Pipeline &quant_pipe(uint32_t K, bool swiglu = false);
+  const vk::Pipeline &quant_pipe(uint32_t K, bool swiglu = false, bool inFp16 = false);
   void record_expert_gemv(const sq::Weight &w, uint64_t a8, uint64_t out, uint32_t outStride,
                           uint32_t E);
 

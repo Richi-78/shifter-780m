@@ -7,6 +7,7 @@
 #include "common.glsl"
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint OUT_FP16 = 0;
 
 layout(push_constant, scalar) uniform P {
   uint64_t x, signs, y;
@@ -16,9 +17,7 @@ layout(push_constant, scalar) uniform P {
 void main() {
   uint tok = gl_WorkGroupID.x;
   uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
-  uint64_t rowOff = uint64_t(tok) * p.K * 4;
-  F4 X4 = F4(p.x + rowOff);
-  F4 Y4 = F4(p.y + rowOff);
+  F4 X4 = F4(p.x + uint64_t(tok) * p.K * 4);
   V2U S2 = V2U(p.signs);
   const float norm = inversesqrt(512.0);
   vec4 v[4];
@@ -42,8 +41,19 @@ void main() {
   }
   vec4 t0 = v[0] + v[1], t1 = v[0] - v[1];
   vec4 t2 = v[2] + v[3], t3 = v[2] - v[3];
-  Y4.v[sg * 128 + 0 * 32 + lane] = (t0 + t2) * norm;
-  Y4.v[sg * 128 + 1 * 32 + lane] = (t1 + t3) * norm;
-  Y4.v[sg * 128 + 2 * 32 + lane] = (t0 - t2) * norm;
-  Y4.v[sg * 128 + 3 * 32 + lane] = (t1 - t3) * norm;
+  vec4 r0 = (t0 + t2) * norm, r1 = (t1 + t3) * norm;
+  vec4 r2 = (t0 - t2) * norm, r3 = (t1 - t3) * norm;
+  if (OUT_FP16 != 0u) {
+    V2U Y2 = V2U(p.y + uint64_t(tok) * p.K * 2);
+    Y2.v[sg * 128 + 0 * 32 + lane] = uvec2(packHalf2x16(r0.xy), packHalf2x16(r0.zw));
+    Y2.v[sg * 128 + 1 * 32 + lane] = uvec2(packHalf2x16(r1.xy), packHalf2x16(r1.zw));
+    Y2.v[sg * 128 + 2 * 32 + lane] = uvec2(packHalf2x16(r2.xy), packHalf2x16(r2.zw));
+    Y2.v[sg * 128 + 3 * 32 + lane] = uvec2(packHalf2x16(r3.xy), packHalf2x16(r3.zw));
+  } else {
+    F4 Y4 = F4(p.y + uint64_t(tok) * p.K * 4);
+    Y4.v[sg * 128 + 0 * 32 + lane] = r0;
+    Y4.v[sg * 128 + 1 * 32 + lane] = r1;
+    Y4.v[sg * 128 + 2 * 32 + lane] = r2;
+    Y4.v[sg * 128 + 3 * 32 + lane] = r3;
+  }
 }

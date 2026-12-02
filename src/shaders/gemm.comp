@@ -1,27 +1,13 @@
 #version 460
-// Batched projection for prefill: Y[t][n] = (scale_t * sum_k A_t[k] W[n,k]
-//   + sum_outliers W[n,c] v_tc) * scaleOut[n], with W INT8 (CODEC 8) or
-// SQ{4,5,6}-G8A1S1 (CODEC = bits), A_t the A8 record of token t.
-//
-// Workgroup tile: 4*RPS weight rows x 64 tokens, four 32-lane subgroups; each
-// subgroup owns RPS (16 or 32) rows and all 64 tokens (RPS/16 x 4 INT32 16x16
-// accumulators).
-// K advances 64 columns per stage: weights (SQ decoded to INT8, SQ4 with a
-// SWAR expand) and activations are staged in shared memory as words and fed
-// to 16x16x16 INT8 cooperative matrices.
-// CODEC 14: SHI4-G8 planar (codes [N][K/2] at w, corrections [N][K/16] at
-// corr), operand clamp(16q + r, -128, 127), staged exactly with SWAR bytes.
-//
-// Expert mode (cnt != 0): gl_WorkGroupID.z is the expert; its tokens are the
-// records [off[e], off[e] + cnt[e]) and its weight rows e*rowsPerExpert + n.
-// Dense mode: tokens [0, T), weight rows rowBase + n.
-//
-// Outliers: INT8 projections see unrotated inputs with several outliers per
-// token (GDN output: ~10 per token, ~200 distinct columns per 64 tokens), so
-// the weight columns at the segment's outlier union are gathered once per
-// chunk (outlier_union, outlier_gather: wu = corr, [rank][row - wuRow0] with
-// stride wuStride) and the epilogue reads them by the records' ranks. SQ
-// expert inputs are Hadamard-rotated and rarely have any (direct reads).
+// Batched projection for prefill (TM = 64): Y[t][n] = (scale_t * sum_k A_t[k] W[n,k]
+//   + sum_outliers W[n,c] v_tc) * scaleOut[n], with W INT8 (CODEC 8),
+// SQ{4,5,6}-G8A1S1 (CODEC = bits), or SHI4 (CODEC = 14).
+// - Branchless global prefetch + branchless inner kk loop (full ds_load/WMMA
+//   and global_load/WMMA overlap).
+// - Unified uvec2 Wp/Ap staging (ds_load_b64 / ds_store_b64 for all codecs)
+//   and Wp reused for epilogue Cst (14.6 KB LDS -> 4 WGs/CU = 16 waves/CU).
+// - Coalesced A8 loads (4 lanes per 64B cache line) and supports compacted
+//   MoE tile lists via p.tiles.
 #include "common.glsl"
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
@@ -33,29 +19,21 @@ layout(constant_id = 2) const uint OUT_FP16 = 0;
 const uint NB = RPS / 16;
 
 layout(push_constant, scalar) uniform P {
-  uint64_t w, a8, scaleOut, y, cnt, off, corr;
+  uint64_t w, a8, scaleOut, y, cnt, off, corr, tiles;
   uint K, rows, rowsPerExpert, rowBase, T, ldy, yCol, wuStride, wuRow0;
 } p;
 
-// (128-token INT8 tiles were measured slower: 256 VGPRs, 35 KB LDS.)
-const uint TN = 4 * RPS, TM = 64, MT = TM / 16, KS = 64, KW = KS / 4; // KW words per staged row
+const uint TN = 4 * RPS, TM = 64, MT = TM / 16, KS = 64, KW = KS / 4;
 const bool SHI4 = CODEC == 14;
 const uint BITS = SHI4 ? 4 : CODEC;
-const uint BB = CODEC == 8 ? 32 : 4 * BITS + 1;    // bytes per 32 weights (SQ)
+const uint BB = CODEC == 8 ? 32 : 4 * BITS + 1;
+const uint KP2 = KS / 8 + 1; // 9 uvec2 = 72 B (gcd(18, 32) = 2: conflict-free ds_load_b64)
 
-// Shared arrays a codec does not use are declared with one element, so the
-// workgroup only claims the LDS it needs (occupancy is LDS-bound).
-// KP = 18 words (72 bytes, gcd(18, 32) = 2): conflict-free ds_load_b64 reads.
-const uint KP = KW + 2;
-const uint KP2 = KP / 2;
-shared uint Ws[CODEC == 8 ? 1 : 128 * KP];
-shared uint As[CODEC == 8 ? 1 : TM * KP];
-shared uvec2 Wp[CODEC == 8 ? 128 * KP2 : 1];
-shared uvec2 Ap[CODEC == 8 ? TM * KP2 : 1];
-shared int Cst[4][256];
-shared float tokScale[TM];
-shared uint tokRec[TM];
-
+shared uvec2 Wp[128 * KP2]; // 9,216 B (also reused for epilogue Cst: 4 * 128 uvec2 = 4,096 B)
+shared uvec2 Ap[TM * KP2];  // 4,608 B
+shared float tokScale[TM];  //   256 B
+shared uint tokRec[TM];     //   256 B
+shared uint tokNo[TM];      //   256 B -> 14,592 B total (4 WGs/CU)
 
 int code_at(uint a[7], uint e) {
   uint pos = e * BITS, wi = pos >> 5, bo = pos & 31;
@@ -89,9 +67,6 @@ int weight_at(uint64_t row, uint c) {
   return (2 * code_at(a, e) + int(s & 1u)) << (s >> 1);
 }
 
-// Full-rate biased SWAR decode for SQ{4,5,6}-G8A1S1 (no quarter-rate 32-bit
-// multiplies, no per-weight branches): four unsigned BITS-bit codes in byte
-// lanes 0..3 -> exact signed INT8 operands (2*q + (st&1)) << (st>>1).
 void sq_state_params(uint st, out uint bias, out uint gain) {
   const uint B0 = (BITS == 4 ? 0x70707070u : BITS == 5 ? 0x60606060u : 0x40404040u);
   const uint B1 = B0 + 0x01010101u;
@@ -117,8 +92,6 @@ uint sq6_quad(uint p24, uint bias, uint gain) {
   uint lanes = (p24 & 0x3Fu) | ((p24 & 0xFC0u) << 2) | ((p24 & 0x3F000u) << 4) | ((p24 & 0xFC0000u) << 6);
   return sq_biased_finish(lanes, bias, gain);
 }
-// SHI4: four unsigned nibbles u (one per byte) and the group correction r ->
-// clamp(16q + r) per byte, using full-rate ops only (no 32-bit multiplies).
 uint splat_byte(uint b) {
   uint x = b & 0xFFu;
   x |= x << 8;
@@ -140,14 +113,8 @@ uint nib_spread(uint two) {
   return (x | (x << 4)) & 0x0F0F0F0Fu;
 }
 
-// Fetch TWO consecutive blocks (64 weights) into registers using 128-bit loads.
-// SQ: 2*BB consecutive bytes starting at off (SQ4: 34 B -> 9..10 dwords;
-//     SQ5: 42 B -> 11..12 dwords; SQ6: 50 B -> 13..14 dwords).
-// SHI4: 8 code dwords in w[0..7], 1 correction dword (two u16s) in w[8].
-const uint PAIR_WORDS = (2 * BB + 6) / 4; // max covering dwords for any byte alignment
-void fetch_two_blocks(uint64_t row, bool ok, uint blkPair, out uint w[14]) {
+void fetch_two_blocks(uint64_t row, uint blkPair, out uint w[14]) {
   [[unroll]] for (uint j = 0; j < 14; ++j) w[j] = 0u;
-  if (!ok) return;
   if (SHI4) {
     V4 csrc = V4(p.w + row * (p.K / 2) + blkPair * 32);
     uvec4 c0 = csrc.v[0], c1 = csrc.v[1];
@@ -166,27 +133,27 @@ void fetch_two_blocks(uint64_t row, bool ok, uint blkPair, out uint w[14]) {
   w[4] = v1.x; w[5] = v1.y; w[6] = v1.z; w[7] = v1.w;
   if (CODEC == 4) {
     w[8] = u32.v[8];
-    if (lastW >= 9u) w[9] = u32.v[9];
+    w[9] = lastW >= 9u ? u32.v[9] : 0u;
   } else if (CODEC == 5) {
     uvec2 v2 = V2U(base).v[4];
     w[8] = v2.x; w[9] = v2.y; w[10] = u32.v[10];
-    if (lastW >= 11u) w[11] = u32.v[11];
+    w[11] = lastW >= 11u ? u32.v[11] : 0u;
   } else {
     uvec4 v2 = v4.v[2];
     w[8] = v2.x; w[9] = v2.y; w[10] = v2.z; w[11] = v2.w;
     w[12] = u32.v[12];
-    if (lastW >= 13u) w[13] = u32.v[13];
+    w[13] = lastW >= 13u ? u32.v[13] : 0u;
   }
 }
 
-void decode_sq_block(uint a[7], bool ok, uint r, uint wordBase) {
-  uint states = ok ? (a[CODEC] & 0xFFu) : 0u;
+void decode_sq_block(uint a[7], uint r, uint halfIdx) {
+  uint dstBase = r * KP2 + halfIdx * 4u;
+  uint states = a[CODEC] & 0xFFu;
   if (CODEC == 4) {
     [[unroll]] for (uint g = 0; g < 4; ++g) {
       uint bias, gain;
       sq_state_params((states >> (2 * g)) & 3u, bias, gain);
-      Ws[r * KP + wordBase + g * 2 + 0] = ok ? sq4_quad(a[g], bias, gain) : 0u;
-      Ws[r * KP + wordBase + g * 2 + 1] = ok ? sq4_quad(a[g] >> 16, bias, gain) : 0u;
+      Wp[dstBase + g] = uvec2(sq4_quad(a[g], bias, gain), sq4_quad(a[g] >> 16, bias, gain));
     }
   } else if (CODEC == 5) {
     uint b0, g0, b1, g1, b2, g2, b3, g3;
@@ -194,40 +161,30 @@ void decode_sq_block(uint a[7], bool ok, uint r, uint wordBase) {
     sq_state_params((states >> 2) & 3u, b1, g1);
     sq_state_params((states >> 4) & 3u, b2, g2);
     sq_state_params((states >> 6) & 3u, b3, g3);
-    Ws[r * KP + wordBase + 0] = ok ? sq5_quad(a[0], b0, g0) : 0u;
-    Ws[r * KP + wordBase + 1] = ok ? sq5_quad((a[0] >> 20) | (a[1] << 12), b0, g0) : 0u;
-    Ws[r * KP + wordBase + 2] = ok ? sq5_quad(a[1] >> 8, b1, g1) : 0u;
-    Ws[r * KP + wordBase + 3] = ok ? sq5_quad((a[1] >> 28) | (a[2] << 4), b1, g1) : 0u;
-    Ws[r * KP + wordBase + 4] = ok ? sq5_quad((a[2] >> 16) | (a[3] << 16), b2, g2) : 0u;
-    Ws[r * KP + wordBase + 5] = ok ? sq5_quad(a[3] >> 4, b2, g2) : 0u;
-    Ws[r * KP + wordBase + 6] = ok ? sq5_quad((a[3] >> 24) | (a[4] << 8), b3, g3) : 0u;
-    Ws[r * KP + wordBase + 7] = ok ? sq5_quad(a[4] >> 12, b3, g3) : 0u;
+    Wp[dstBase + 0] = uvec2(sq5_quad(a[0], b0, g0), sq5_quad((a[0] >> 20) | (a[1] << 12), b0, g0));
+    Wp[dstBase + 1] = uvec2(sq5_quad(a[1] >> 8, b1, g1), sq5_quad((a[1] >> 28) | (a[2] << 4), b1, g1));
+    Wp[dstBase + 2] = uvec2(sq5_quad((a[2] >> 16) | (a[3] << 16), b2, g2), sq5_quad(a[3] >> 4, b2, g2));
+    Wp[dstBase + 3] = uvec2(sq5_quad((a[3] >> 24) | (a[4] << 8), b3, g3), sq5_quad(a[4] >> 12, b3, g3));
   } else {
     uint b0, g0, b1, g1, b2, g2, b3, g3;
     sq_state_params((states >> 0) & 3u, b0, g0);
     sq_state_params((states >> 2) & 3u, b1, g1);
     sq_state_params((states >> 4) & 3u, b2, g2);
     sq_state_params((states >> 6) & 3u, b3, g3);
-    Ws[r * KP + wordBase + 0] = ok ? sq6_quad(a[0], b0, g0) : 0u;
-    Ws[r * KP + wordBase + 1] = ok ? sq6_quad((a[0] >> 24) | (a[1] << 8), b0, g0) : 0u;
-    Ws[r * KP + wordBase + 2] = ok ? sq6_quad((a[1] >> 16) | (a[2] << 16), b1, g1) : 0u;
-    Ws[r * KP + wordBase + 3] = ok ? sq6_quad(a[2] >> 8, b1, g1) : 0u;
-    Ws[r * KP + wordBase + 4] = ok ? sq6_quad(a[3], b2, g2) : 0u;
-    Ws[r * KP + wordBase + 5] = ok ? sq6_quad((a[3] >> 24) | (a[4] << 8), b2, g2) : 0u;
-    Ws[r * KP + wordBase + 6] = ok ? sq6_quad((a[4] >> 16) | (a[5] << 16), b3, g3) : 0u;
-    Ws[r * KP + wordBase + 7] = ok ? sq6_quad(a[5] >> 8, b3, g3) : 0u;
+    Wp[dstBase + 0] = uvec2(sq6_quad(a[0], b0, g0), sq6_quad((a[0] >> 24) | (a[1] << 8), b0, g0));
+    Wp[dstBase + 1] = uvec2(sq6_quad((a[1] >> 16) | (a[2] << 16), b1, g1), sq6_quad(a[2] >> 8, b1, g1));
+    Wp[dstBase + 2] = uvec2(sq6_quad(a[3], b2, g2), sq6_quad((a[3] >> 24) | (a[4] << 8), b2, g2));
+    Wp[dstBase + 3] = uvec2(sq6_quad((a[4] >> 16) | (a[5] << 16), b3, g3), sq6_quad(a[5] >> 8, b3, g3));
   }
 }
 
-// Decode a fetched pair of blocks (64 operands) into Ws[r][0..16).
-void store_two_blocks(uint64_t row, bool ok, uint blkPair, uint w[14], uint r) {
+void store_two_blocks(uint64_t row, uint blkPair, uint w[14], uint r) {
   if (SHI4) {
     uint rr = w[8];
     [[unroll]] for (uint g = 0; g < 8; ++g) {
       uint rn = (rr >> (4 * g)) & 15u;
       int ri = int(rn) - (rn >= 8u ? 16 : 0);
-      Ws[r * KP + g * 2] = ok ? shi4_apply(nib_spread(w[g]), ri) : 0u;
-      Ws[r * KP + g * 2 + 1] = ok ? shi4_apply(nib_spread(w[g] >> 16), ri) : 0u;
+      Wp[r * KP2 + g] = uvec2(shi4_apply(nib_spread(w[g]), ri), shi4_apply(nib_spread(w[g] >> 16), ri));
     }
     return;
   }
@@ -236,12 +193,12 @@ void store_two_blocks(uint64_t row, bool ok, uint blkPair, uint w[14], uint r) {
   uint sh0 = rem0 * 8;
   uint sh1 = ((rem0 + BB) & 3) * 8;
   const uint B1 = BB >> 2;
-  bool hi = (rem0 + (BB & 3)) >= 4u; // w1Base is strictly B1 or B1 + 1 (constant index!)
+  bool hi = (rem0 + (BB & 3)) >= 4u;
   const uint NA = (BB + 3) / 4;
   uint a[7];
   [[unroll]] for (uint j = 0; j < 7; ++j)
     a[j] = j < NA ? (sh0 == 0 ? w[j] : (w[j] >> sh0) | (w[j + 1] << (32 - sh0))) : 0u;
-  decode_sq_block(a, ok, r, 0);
+  decode_sq_block(a, r, 0u);
   [[unroll]] for (uint j = 0; j < 7; ++j) {
     if (j < NA) {
       uint x0 = hi ? w[B1 + 1 + j] : w[B1 + j];
@@ -251,15 +208,13 @@ void store_two_blocks(uint64_t row, bool ok, uint blkPair, uint w[14], uint r) {
       a[j] = 0u;
     }
   }
-  decode_sq_block(a, ok, r, 8);
+  decode_sq_block(a, r, 1u);
 }
 
 void main() {
   uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
   uint gx = gl_WorkGroupID.x, gy = gl_WorkGroupID.y;
   if (p.cnt == 0) {
-    // L2-friendly super-tile swizzle: walk all token tiles (y) across strips
-    // of SW weight tiles (x) so weight strips stay hot in the 2 MB L2.
     const uint SW = 4u;
     uint nx = gl_NumWorkGroups.x, ny = gl_NumWorkGroups.y;
     uint lin = gy * nx + gx;
@@ -273,20 +228,27 @@ void main() {
   }
   uint n0 = gx * TN;
   uint expert = gl_WorkGroupID.z;
+  uint t0 = gy * TM;
   uint count = p.T, base = 0;
   uint64_t rowOrigin = p.rowBase;
   if (p.cnt != 0) {
+    if (p.tiles != 0) {
+      uint meta = U32(p.tiles).v[gy];
+      expert = meta >> 16;
+      t0 = (meta & 0xFFFFu) * TM;
+    }
     count = U32(p.cnt).v[expert];
     base = U32(p.off).v[expert];
     rowOrigin = uint64_t(expert) * p.rowsPerExpert;
   }
-  uint t0 = gy * TM;
   if (t0 >= count) return;
   uint nt = min(TM, count - t0);
   if (tid < TM) {
     uint rec = base + t0 + min(tid, nt - 1);
     tokRec[tid] = rec;
-    tokScale[tid] = F32(p.a8 + uint64_t(rec) * 4608).v[0];
+    uint64_t a8 = p.a8 + uint64_t(rec) * 4608;
+    tokScale[tid] = F32(a8).v[0];
+    tokNo[tid] = U32(a8).v[1];
   }
   barrier();
 
@@ -295,36 +257,35 @@ void main() {
     [[unroll]] for (uint i = 0; i < MT; ++i)
       acc[j][i] = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
 
-  // Thread tid stages weight row tid (all 64 columns) and half of token tid/2.
-  uint64_t wrow = rowOrigin + n0 + tid;
-  bool rowOk = tid < TN && n0 + tid < p.rows;
-  uint at = tid >> 1, ah = tid & 1;
-  uint64_t arec = p.a8 + uint64_t(tokRec[at]) * 4608 + A8_CODES;
-  bool tokOk = at < nt;
+  // Coalesced A8 loading: 4 lanes share one 64B cache line per token (2 tokens/thread).
+  uint lr = tid >> 2, lq = tid & 3u;
+  uint64_t abase0 = p.a8 + uint64_t(tokRec[lr]) * 4608 + A8_CODES + lq * 16;
+  uint64_t abase1 = p.a8 + uint64_t(tokRec[lr + 32]) * 4608 + A8_CODES + lq * 16;
 
   if (CODEC == 8) {
-    // INT8: weight and activation tiles staged in shared memory (72-byte rows:
-    // conflict-free ds_load_b64), the next K stage fetched into registers while
-    // this one is multiplied.
-    uvec4 nw[4], na[2];
-    [[unroll]] for (uint q = 0; q < 4; ++q) nw[q] = rowOk ? V4(p.w + wrow * p.K).v[q] : uvec4(0);
-    [[unroll]] for (uint q = 0; q < 2; ++q) na[q] = tokOk ? V4(arec + ah * 32).v[q] : uvec4(0);
+    uint64_t wbase0 = p.w + (rowOrigin + min(n0 + lr, p.rows - 1)) * p.K + lq * 16;
+    uint64_t wbase1 = p.w + (rowOrigin + min(n0 + lr + 32, p.rows - 1)) * p.K + lq * 16;
+    uint64_t wbase2 = p.w + (rowOrigin + min(n0 + min(lr + 64, TN - 1), p.rows - 1)) * p.K + lq * 16;
+    uint64_t wbase3 = p.w + (rowOrigin + min(n0 + min(lr + 96, TN - 1), p.rows - 1)) * p.K + lq * 16;
+    uvec4 nw0 = V4(wbase0).v[0], nw1 = V4(wbase1).v[0];
+    uvec4 nw2 = TN > 64 ? V4(wbase2).v[0] : uvec4(0);
+    uvec4 nw3 = TN > 64 ? V4(wbase3).v[0] : uvec4(0);
+    uvec4 na0 = V4(abase0).v[0], na1 = V4(abase1).v[0];
     for (uint k0 = 0; k0 < p.K; k0 += KS) {
       barrier();
-      if (tid < TN)
-        [[unroll]] for (uint q = 0; q < 4; ++q) {
-          Wp[tid * KP2 + q * 2] = nw[q].xy;
-          Wp[tid * KP2 + q * 2 + 1] = nw[q].zw;
-        }
-      [[unroll]] for (uint q = 0; q < 2; ++q) {
-        Ap[at * KP2 + ah * 4 + q * 2] = na[q].xy;
-        Ap[at * KP2 + ah * 4 + q * 2 + 1] = na[q].zw;
+      Wp[lr * KP2 + lq * 2 + 0] = nw0.xy; Wp[lr * KP2 + lq * 2 + 1] = nw0.zw;
+      Wp[(lr + 32) * KP2 + lq * 2 + 0] = nw1.xy; Wp[(lr + 32) * KP2 + lq * 2 + 1] = nw1.zw;
+      if (TN > 64) {
+        Wp[(lr + 64) * KP2 + lq * 2 + 0] = nw2.xy; Wp[(lr + 64) * KP2 + lq * 2 + 1] = nw2.zw;
+        Wp[(lr + 96) * KP2 + lq * 2 + 0] = nw3.xy; Wp[(lr + 96) * KP2 + lq * 2 + 1] = nw3.zw;
       }
+      Ap[lr * KP2 + lq * 2 + 0] = na0.xy; Ap[lr * KP2 + lq * 2 + 1] = na0.zw;
+      Ap[(lr + 32) * KP2 + lq * 2 + 0] = na1.xy; Ap[(lr + 32) * KP2 + lq * 2 + 1] = na1.zw;
       barrier();
-      if (k0 + KS < p.K) {
-        [[unroll]] for (uint q = 0; q < 4; ++q) nw[q] = rowOk ? V4(p.w + wrow * p.K + k0 + KS).v[q] : uvec4(0);
-        [[unroll]] for (uint q = 0; q < 2; ++q) na[q] = tokOk ? V4(arec + k0 + KS + ah * 32).v[q] : uvec4(0);
-      }
+      uint kn = min(k0 + KS, p.K - KS);
+      nw0 = V4(wbase0 + kn).v[0]; nw1 = V4(wbase1 + kn).v[0];
+      if (TN > 64) { nw2 = V4(wbase2 + kn).v[0]; nw3 = V4(wbase3 + kn).v[0]; }
+      na0 = V4(abase0 + kn).v[0]; na1 = V4(abase1 + kn).v[0];
       [[unroll]] for (uint kk = 0; kk < KS; kk += 16) {
         coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b[NB];
         [[unroll]] for (uint j = 0; j < NB; ++j)
@@ -337,62 +298,98 @@ void main() {
       }
     }
   } else {
-    // Decoding codecs: raw weight block pairs and activations of the next K
-    // stage are fetched into registers while this stage is multiplied.
+    uint wr = min(tid, TN - 1);
+    uint64_t wrow = rowOrigin + min(n0 + wr, p.rows - 1);
     uint rw[14];
-    uvec4 ra0 = uvec4(0), ra1 = uvec4(0);
-    if (tid < TN) fetch_two_blocks(wrow, rowOk, 0, rw);
-    if (tokOk) { ra0 = V4(arec + ah * 32).v[0]; ra1 = V4(arec + ah * 32 + 16).v[0]; }
+    fetch_two_blocks(wrow, 0u, rw);
+    uvec4 na0 = V4(abase0).v[0], na1 = V4(abase1).v[0];
+    uint mt = min(MT, (nt + 15u) >> 4);
     for (uint k0 = 0; k0 < p.K; k0 += KS) {
       barrier();
-      if (tid < TN) store_two_blocks(wrow, rowOk, k0 / 64, rw, tid);
-      uint wb = at * KP + ah * 8;
-      As[wb + 0] = ra0.x; As[wb + 1] = ra0.y; As[wb + 2] = ra0.z; As[wb + 3] = ra0.w;
-      As[wb + 4] = ra1.x; As[wb + 5] = ra1.y; As[wb + 6] = ra1.z; As[wb + 7] = ra1.w;
+      if (tid < TN) store_two_blocks(wrow, k0 >> 6, rw, tid);
+      Ap[lr * KP2 + lq * 2 + 0] = na0.xy; Ap[lr * KP2 + lq * 2 + 1] = na0.zw;
+      Ap[(lr + 32) * KP2 + lq * 2 + 0] = na1.xy; Ap[(lr + 32) * KP2 + lq * 2 + 1] = na1.zw;
       barrier();
-      if (k0 + KS < p.K) {
-        if (tid < TN) fetch_two_blocks(wrow, rowOk, (k0 + KS) / 64, rw);
-        if (tokOk) { ra0 = V4(arec + k0 + KS + ah * 32).v[0]; ra1 = V4(arec + k0 + KS + ah * 32 + 16).v[0]; }
-      }
-      [[unroll]] for (uint kk = 0; kk < KS; kk += 16) {
-        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b[NB];
-        [[unroll]] for (uint j = 0; j < NB; ++j)
-          coopMatLoad(b[j], Ws, (sg * RPS + j * 16) * KP + kk / 4, KP, gl_CooperativeMatrixLayoutColumnMajor);
-        [[unroll]] for (uint i = 0; i < MT; ++i) {
-          if (i * 16 >= nt) break; // token tiles past the expert's tokens (uniform)
+      uint kn = min(k0 + KS, p.K - KS);
+      fetch_two_blocks(wrow, kn >> 6, rw);
+      na0 = V4(abase0 + kn).v[0]; na1 = V4(abase1 + kn).v[0];
+      if (mt == 4u) {
+        [[unroll]] for (uint kk = 0; kk < KS; kk += 16) {
+          coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b[NB];
+          [[unroll]] for (uint j = 0; j < NB; ++j)
+            coopMatLoad(b[j], Wp, (sg * RPS + j * 16) * KP2 + kk / 8, KP2, gl_CooperativeMatrixLayoutColumnMajor);
+          [[unroll]] for (uint i = 0; i < 4; ++i) {
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+            coopMatLoad(a, Ap, (i * 16) * KP2 + kk / 8, KP2, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint j = 0; j < NB; ++j) acc[j][i] = coopMatMulAdd(a, b[j], acc[j][i]);
+          }
+        }
+      } else if (mt == 3u) {
+        [[unroll]] for (uint kk = 0; kk < KS; kk += 16) {
+          coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b[NB];
+          [[unroll]] for (uint j = 0; j < NB; ++j)
+            coopMatLoad(b[j], Wp, (sg * RPS + j * 16) * KP2 + kk / 8, KP2, gl_CooperativeMatrixLayoutColumnMajor);
+          [[unroll]] for (uint i = 0; i < 3; ++i) {
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+            coopMatLoad(a, Ap, (i * 16) * KP2 + kk / 8, KP2, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint j = 0; j < NB; ++j) acc[j][i] = coopMatMulAdd(a, b[j], acc[j][i]);
+          }
+        }
+      } else if (mt == 2u) {
+        [[unroll]] for (uint kk = 0; kk < KS; kk += 16) {
+          coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b[NB];
+          [[unroll]] for (uint j = 0; j < NB; ++j)
+            coopMatLoad(b[j], Wp, (sg * RPS + j * 16) * KP2 + kk / 8, KP2, gl_CooperativeMatrixLayoutColumnMajor);
+          [[unroll]] for (uint i = 0; i < 2; ++i) {
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+            coopMatLoad(a, Ap, (i * 16) * KP2 + kk / 8, KP2, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint j = 0; j < NB; ++j) acc[j][i] = coopMatMulAdd(a, b[j], acc[j][i]);
+          }
+        }
+      } else {
+        [[unroll]] for (uint kk = 0; kk < KS; kk += 16) {
+          coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b[NB];
+          [[unroll]] for (uint j = 0; j < NB; ++j)
+            coopMatLoad(b[j], Wp, (sg * RPS + j * 16) * KP2 + kk / 8, KP2, gl_CooperativeMatrixLayoutColumnMajor);
           coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
-          coopMatLoad(a, As, (i * 16) * KP + kk / 4, KP, gl_CooperativeMatrixLayoutRowMajor);
-          [[unroll]] for (uint j = 0; j < NB; ++j) acc[j][i] = coopMatMulAdd(a, b[j], acc[j][i]);
+          coopMatLoad(a, Ap, kk / 8, KP2, gl_CooperativeMatrixLayoutRowMajor);
+          [[unroll]] for (uint j = 0; j < NB; ++j) acc[j][0] = coopMatMulAdd(a, b[j], acc[j][0]);
         }
       }
     }
   }
+  barrier();
 
-  for (uint j = 0; j < NB; ++j)
+  uint col = lane & 15u;
+  for (uint j = 0; j < NB; ++j) {
+    uint n = sg * RPS + j * 16 + col;
+    bool nOk = n0 + n < p.rows;
+    float so = nOk ? bf16_at(p.scaleOut, uint(rowOrigin + n0 + n)) : 0.0;
     for (uint i = 0; i < MT; ++i) {
       if (i * 16 >= nt) break;
-      coopMatStore(acc[j][i], Cst[sg], 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatStore(acc[j][i], Wp, sg * 128u, 8u, gl_CooperativeMatrixLayoutRowMajor);
       subgroupMemoryBarrierShared();
       subgroupBarrier();
       for (uint e = lane; e < 256; e += 32) {
-        uint t = i * 16 + e / 16, n = sg * RPS + j * 16 + e % 16;
-        if (t < nt && n0 + n < p.rows) {
+        uint t = i * 16 + (e >> 4);
+        if (t < nt && nOk) {
           uint rec = tokRec[t];
-          float sparse = 0;
-          if (CODEC == 8 && p.corr != 0) {
+          uint no = tokNo[t];
+          float sparse = 0.0;
+          if (no != 0u) {
             uint64_t a8 = p.a8 + uint64_t(rec) * 4608;
-            uint no = U32(a8).v[1];
-            uint wn = uint(rowOrigin + n0 + n) - p.wuRow0;
-            for (uint q = 0; q < no; ++q)
-              sparse += float(I8(p.corr + uint64_t(U32(a8).v[66 + q]) * p.wuStride + wn).v[0]) * F32(a8).v[34 + q];
-          } else {
-            uint64_t a8 = p.a8 + uint64_t(rec) * 4608;
-            uint no = U32(a8).v[1];
-            for (uint q = 0; q < no; ++q)
-              sparse += float(weight_at(rowOrigin + n0 + n, U32(a8).v[2 + q])) * F32(a8).v[34 + q];
+            if (CODEC == 8 && p.corr != 0) {
+              uint wn = uint(rowOrigin + n0 + n) - p.wuRow0;
+              for (uint q = 0; q < no; ++q)
+                sparse += float(I8(p.corr + uint64_t(U32(a8).v[66 + q]) * p.wuStride + wn).v[0]) * F32(a8).v[34 + q];
+            } else {
+              for (uint q = 0; q < no; ++q)
+                sparse += float(weight_at(rowOrigin + n0 + n, U32(a8).v[2 + q])) * F32(a8).v[34 + q];
+            }
           }
-          float v = (float(Cst[sg][e]) * tokScale[t] + sparse) *
-                    bf16_at(p.scaleOut, uint(rowOrigin + n0 + n));
+          uvec2 pair = Wp[sg * 128u + (e >> 1)];
+          int cval = int((e & 1u) == 0u ? pair.x : pair.y);
+          float v = (float(cval) * tokScale[t] + sparse) * so;
           uint outRow = p.cnt != 0 ? rec : t0 + t;
           if (OUT_FP16 != 0u)
             F16(p.y + (uint64_t(outRow) * p.ldy + p.yCol + n0 + n) * 2).v[0] =
@@ -403,4 +400,5 @@ void main() {
       }
       subgroupBarrier();
     }
+  }
 }

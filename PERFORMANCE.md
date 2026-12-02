@@ -9,9 +9,9 @@ Measured 2026-12-02 (decode numbers vary by ~3% with desktop load).
 
 | | llama.cpp Q4_K_M | shifter-780m SQ4 | vs. llama.cpp |
 |---|---:|---:|---:|
-| prefill 1,000 tokens | 435 tok/s | **738 tok/s** (`1.35 s`) | **1.70×** |
-| prefill 4,000 tokens | 427 tok/s | **892 tok/s** (`4.49 s`) | **2.09×** |
-| prefill 8,000 tokens | 342 tok/s | **865 tok/s** (`9.25 s`) | **2.53×** |
+| prefill 1,000 tokens | 435 tok/s | **845 tok/s** (`1.18 s`) | **1.94×** |
+| prefill 4,000 tokens | 427 tok/s | **1,025 tok/s** (`3.90 s`) | **2.40×** |
+| prefill 8,000 tokens | 342 tok/s | **975 tok/s** (`8.20 s`) | **2.85×** |
 | decode, short context (1-tok) | 24.6 tok/s | **27.4 tok/s** (`36.4 ms`) | **1.11×** |
 | decode, 8,000-token context (1-tok) | 20.1 tok/s | **25.6 tok/s** (`39.0 ms`) | **1.27×** |
 | decode + MTP (`K=3`, 65K shortlist), coding / 1K | 24.6 tok/s | **47.4 – 54.9 tok/s** | **1.93 – 2.23×** |
@@ -29,7 +29,7 @@ at `temperature = 0` and exact lossless Leviathan rejection sampling at
 - **1K technical markdown (`ids1000.txt`, greedy):** **47.4 tok/s** (`3.20 tok/rnd`, 75.2% accept) vs `26.9 tok/s` baseline (**1.76×**).
 - **10K OpenCode sessions (`opencode run`, `pinned@9984` / `live@10249`):** **35.5 – 47.1 tok/s** (`2.79–3.67 tok/rnd`) vs `~25 tok/s` baseline (**1.42–1.88×**).
 - **8K high-entropy prose (`ids8000.txt`, greedy):** **33.3 tok/s** at `K=3, 65K` (`34.2 tok/s` at `K=2, 32K`) vs `25.4 tok/s` baseline (**1.31–1.35×**).
-- **Prefill overhead:** **<1%** (`9.020 s` vs `9.021 s` at 8K — prefill only runs MTP input projection + attention QKV + RoPE, skipping MTP attention core and MoE).
+- **Prefill overhead:** **<1%** (`8.21 s` with `--spec-k 3 --timing` vs `8.20 s` clean at 8K — prefill only runs MTP input projection + attention QKV + RoPE, skipping MTP attention core and MoE).
 - **Small-batch verification (`T=4` @ 8K):** **62.5 ms** total (`gdn.in` 10.2 ms, `moe.gateup` 14.3 ms, `moe.down` 9.5 ms, `attn.core` 6.6 ms, `head` 5.2 ms for all 4 full-vocab logit vectors). Zero-copy `state_`/`specState_` swap on full accept (`0 ms`); exact FP32 GDN replay rollback on partial accept (`~3.7–4.0 ms`).
 - **MTP draft latency:** `1.81 ms` (`32K` shortlist), `2.59 ms` (`65K`), `4.04 ms` (`131K`), `6.10 ms` (full `248K` vocab).
 - **Memory & cache persistence:** `24.66 GiB` resident at `131072` context (`+1.1 GiB` vs non-MTP, within `29.7 GiB` budget). Disk-persisted pinned system-prompt KV snapshots (`~278 MiB` at 10K, including MTP KV and `lastHidden`) save in `0.15 s` and reload at server startup in `0.04 s`.
@@ -40,28 +40,29 @@ shared expert, SQ4/5/6 routed experts and head, GDN state RMW, FP16 KV) at
 70–80 GB/s on the major kernels. Steady-state 8K decode is ~39.0 ms/tok
 (clean tokens down to 38.7 ms); short-context decode is ~36.4 ms/tok.
 
-Prefill at 8,000 tokens (`9.25 s` wall / `9.21 s` GPU time with `--timing`):
-`gdn.in` 2.26 s, `moe.gateup` 1.58 s, `moe.down` 1.15 s, `attn.core` 0.85 s,
-`gdn.out` 0.81 s, `attn.in` 0.59 s, `gdn.rec` 0.47 s, `moe.quant1` 0.34 s,
-`combine_moe` 0.27 s, `attn.out` 0.24 s, `gdn.conv` 0.21 s, `router.gemm`
-0.15 s, `norm` 0.15 s, `moe.quant2` 0.12 s, `router` 0.01 s.
+Prefill at 8,000 tokens (`8.20 s` clean wall; `8.21 s` wall / `8.16 s` GPU time with `--spec-k 3 --timing`):
+`gdn.in` 1.97 s, `moe.gateup` 1.41 s, `moe.down` 0.98 s, `attn.core` 0.88 s,
+`gdn.out` 0.71 s, `attn.in` 0.51 s, `gdn.rec` 0.45 s, `combine_moe` 0.25 s,
+`attn.out` 0.22 s, `moe.quant1` 0.22 s, `router.gemm` 0.13 s, `norm` 0.13 s,
+`moe.quant2` 0.11 s, `gdn.conv` 0.11 s, `mtp.kv` 0.06 s, `router` 0.01 s.
 Kernel microbenchmarks (`build/bench_*`, exact-reference checked):
-- Dense INT8 GEMM (`gemm_i8.comp`, `128×128`): **6.11 TOPS** (`gdn.in`), **5.35 TOPS** (`attn.in`) vs 15.4 TOPS peak.
-- SQ4 expert GEMMs (`bench_moe_vk`, T=1024): 3.69 / 2.22 TOPS (gate/up / down); `gemm_sq128.comp` (`128×128`, 256 threads) used for `Tn >= 1536`.
-- Prefill Flash Attention (`attn_fa.comp`, `BC=32`, 8K): **83–84 ms/layer (6.6 TFLOPS useful)**.
-- Decode attention (`attn_dec.comp`, coalesced 32-lane `H8` K loads + `V_FMA_MIX_F32`): **~400 µs/layer at 8K**, rel err `≤ 7.4e-7`.
+- Dense INT8 GEMM (`gemm_i8.comp`, `128×128`, `SW=2`, 3 WGs/CU): **6.50 TOPS** (`gdn.in`), **5.58 TOPS** (`attn.in`) vs 15.4 TOPS peak.
+- SQ4 expert GEMMs (`bench_moe_vk`, T=1024): **4.10 / 2.54 TOPS** (gate/up / down); `gemm_sq128.comp` (`128×128`, 3 WGs/CU) used for `Tn >= 1536`, `gemm.comp` (`128×64`, 4 WGs/CU) for smaller chunks.
+- Prefill Flash Attention (`attn_fa.comp`, `BC=32`, 8K): **83.2 ms/layer (6.61 TFLOPS useful)**.
+- Decode attention (`attn_dec.comp`, coalesced 32-lane `H8` K loads + `V_FMA_MIX_F32`): **~400–420 µs/layer at 8K**, rel err `≤ 7.4e-7`.
 
 Key RDNA3 (gfx1103) optimizations landed on 2026-12-02:
-- **Dense & MoE WMMA GEMMs:** 256-thread `128×128` conflict-free 72-byte LDS (`ds_load_b64`) INT8 (`gemm_i8.comp`) and SQ4/5/6 (`gemm_sq128.comp`) tiles with `SW=4` L2 swizzling, biased full-rate SWAR SQ4/5/6 decoding (eliminating quarter-rate 32-bit multiplies), `vkCmdDispatchIndirect` MoE tile sizing, FP16 prefill MoE intermediates (`gu`/`yd`), `chunk=4096` / `layersPerSubmit=4`, and overlapped `moe.shared` prep/GEMMs.
+- **Dense & MoE WMMA GEMMs:** 256-thread `128×128` conflict-free 72-byte LDS (`ds_load_b64`) INT8 (`gemm_i8.comp`, `SW=2`) and SQ4/5/6 (`gemm_sq128.comp`, `gemm.comp`) tiles with branchless global prefetch (`min(k0+KS, K-KS)` avoiding ACO PHI `vmcnt(0)` stalls), `Wp`-reused epilogue staging (`19.9 KB` LDS -> 3 WGs/CU; `14.6 KB` -> 4 WGs/CU), wave-uniform `mt=1..4` partial-tile WMMA specialization, coalesced 64B A8 and 2× coalesced SQ weight loads, compacted 1D MoE tile lists (`group.comp` + `vkCmdDispatchIndirect` eliminating empty expert workgroups), biased full-rate SWAR SQ4/5/6 decoding, `chunk=4096` / `layersPerSubmit=4`, and overlapped `moe.shared` prep/GEMMs.
+- **FP16 prefill intermediates:** End-to-end FP16 activation/output handoffs across `xrot` (`h512_rot.comp` -> `moe.quant1`), GDN `big`/`z`/`conv`/`gated` (`gemm_i8.comp` -> `gdn_conv_b.comp` -> `gdn_rec_b.comp` -> `gdn.out`), `attn_o` (`attn_fa.comp` -> `attn.out`), `tmp` (`combine_norm.comp`), and MoE `gu`/`gus`/`yd`/`ys` (`combine_moe_norm.comp`), keeping residual `x`, conv `ring`, and GDN state `S` in exact FP32.
 - **Warp-resident H512 quantization & fusions:** Barrier-free wave32 H512 (`quant.comp` via DPP / `V_PERMLANEX16_B32`), shared pre-rotation (`h512_rot.comp`), fused SwiGLU+quant (`SWIGLU=1`), fused residual combine + RMSNorm (`combine_norm.comp`, `combine_moe_norm.comp`), and FP16 WMMA `gemm_bf16.comp` / vectorized `gemv_bf16.comp`.
-- **GDN linear attention:** Chunkwise `B=32` parallel FP16 WMMA recurrence (`gdn_rec_b.comp`: 16 waves, 0 spills, VGPR-resident FP32 state, exact FP32 forward substitution, fused RMSNorm+SiLU), barrier-free `F4` parallel `gdn_conv_b.comp` / `gdn_conv.comp`, and fused decode `gdn_rec.comp`.
+- **GDN linear attention:** Chunkwise `B=32` parallel FP16 WMMA recurrence (`gdn_rec_b.comp`: 16 waves, 0 spills, VGPR-resident FP32 state, exact FP32 forward substitution in `Sh` preserving LDS-resident `K` with zero global reload, fused RMSNorm+SiLU), barrier-free `F4`/`V2U` parallel `gdn_conv_b.comp` / `gdn_conv.comp`, and fused decode `gdn_rec.comp`.
 - **Flash & decode attention:** Zero-spill `BC=32` `attn_fa.comp` (`128` VGPRs, 8 waves/SIMD, split partner-wave softmax, `exp2()` scaling, conflict-free `Vt`/`Ps`) and coalesced 128-bit `H8` `attn_dec.comp`.
 
 Accuracy gates (all current):
-- Greedy `"The capital of France is"` continues `" Paris, a city renowned for its rich"` (exact float64 oracle match, identical with `--spec-k 3`).
-- Decode vs. batched prefill (`--check-decode`): `KL(prefill||decode) = 8.19e-5` at 1K (`1.72e-4` with `--mtp`, `argmax 328 == 328`), `1.79e-4` at 8K (`argmax 8049 == 8049`).
-- Small-batch speculative verification & GDN rollback (`--check-verify`, `T=2..5` @ 8K): `maxKL <= 1.25e-4`, post-rollback `nextKL <= 6.02e-5`, 100% `argmax` match.
-- Microbenchmarks: `bench_gemm_vk` exact, `bench_moe_vk` exact, `bench_fa` rel err `4.06e-4`, `bench_attn` rel err `≤ 7.43e-7`.
+- Greedy `"The capital of France is"` continues `" Paris, a city renowned for its rich"` (exact float64 oracle match, bit-identical with `--spec-k 3`).
+- Decode vs. batched prefill (`--check-decode`, with `--mtp`): `KL(prefill||decode) = 1.63e-4` at 1K (`argmax 328 == 328`), `1.74e-4` at 8K (`argmax 8049 == 8049`).
+- Small-batch speculative verification & GDN rollback (`--check-verify`, `T=2..5` @ 8K): `maxKL <= 6.77e-4`, post-rollback `nextKL <= 3.02e-4`, 100% `argmax` match.
+- Microbenchmarks: `bench_gemm_vk` exact, `bench_moe_vk` exact, `bench_fa` rel err `4.06e-4`, `bench_attn` rel err `≤ 7.65e-7`.
 - WikiText-2 perplexity (ctx 512, 80 chunks, measured before the final prefill speedups): SQ4 `6.4827`.
 
 ## SHI4 checkpoints (2026-12-02)

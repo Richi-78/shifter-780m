@@ -28,9 +28,9 @@ struct SwigluPush { uint64_t gu, act; uint32_t F; };
 struct CombinePush { uint64_t x, y, wts; uint32_t n, K; };
 struct CombineNormPush { uint64_t x, add, w, y; uint32_t n, offset; float eps; };
 struct CombineMoeNormPush { uint64_t x, yd, ys, wts, pos, normW, yn; uint32_t n, K; float eps; };
-struct GemmPush { uint64_t w, a8, scaleOut, y, cnt, off, corr; uint32_t K, rows, rowsPerExpert, rowBase, T, ldy, yCol, wuStride, wuRow0; };
+struct GemmPush { uint64_t w, a8, scaleOut, y, cnt, off, corr, tiles; uint32_t K, rows, rowsPerExpert, rowBase, T, ldy, yCol, wuStride, wuRow0; };
 struct H512Push { uint64_t x, signs, y; uint32_t K; };
-struct GroupPush { uint64_t sel, cnt, off, tok, exp, pos, ind; uint32_t T, K, E, gxGu, gxDn, tm; };
+struct GroupPush { uint64_t sel, cnt, off, tok, exp, pos, ind, tiles; uint32_t T, K, E, gxGu, gxDn, tm; };
 struct CombineMoePush { uint64_t x, yd, ys, wts, pos; uint32_t n, K; };
 struct ConvBPush { uint64_t x, w, ring, y, ringOut; uint32_t C, qkHeads, dk, T, xStride; float eps; };
 struct RecBPush { uint64_t qkv, ab, alog, dtb, state, out, normW, gate; uint32_t qkHeads, vHeads, T, C; float eps; };
@@ -56,11 +56,14 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   auto mk = [&](const char *name, uint32_t push, std::vector<uint32_t> spec = {}) {
     return gpu_.pipeline(spv / (std::string(name) + ".spv"), push, std::move(spec));
   };
-  for (uint32_t k : {512u, 1024u, 2048u, 4096u})
+  for (uint32_t k : {512u, 1024u, 2048u, 4096u}) {
     pipe_["quant_" + std::to_string(k)] = mk("quant", sizeof(QuantPush), {k / 16, 0u, 0u});
+    pipe_["quant_h_" + std::to_string(k)] = mk("quant", sizeof(QuantPush), {k / 16, 0u, 1u});
+  }
   pipe_["quant_swiglu_512"] = mk("quant", sizeof(QuantPush), {512u / 16, 1u, 0u});
   pipe_["quant_swiglu_h_512"] = mk("quant", sizeof(QuantPush), {512u / 16, 1u, 1u});
-  pipe_["h512_rot"] = mk("h512_rot", sizeof(H512Push), {c.hidden / 16});
+  pipe_["h512_rot"] = mk("h512_rot", sizeof(H512Push), {c.hidden / 16, 0u});
+  pipe_["h512_rot_h"] = mk("h512_rot", sizeof(H512Push), {c.hidden / 16, 1u});
   pipe_["gemv_i8"] = mk("gemv_i8", sizeof(GemvI8Push));
   for (uint32_t bits : {4u, 5u, 6u})
     for (uint32_t lanes : {16u, 32u})
@@ -91,7 +94,8 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   pipe_["topk"] = mk("topk", sizeof(TopkPush));
   pipe_["swiglu"] = mk("swiglu", sizeof(SwigluPush));
   pipe_["combine"] = mk("combine", sizeof(CombinePush));
-  pipe_["combine_norm"] = mk("combine_norm", sizeof(CombineNormPush));
+  pipe_["combine_norm"] = mk("combine_norm", sizeof(CombineNormPush), {0u});
+  pipe_["combine_norm_h"] = mk("combine_norm", sizeof(CombineNormPush), {1u});
   pipe_["combine_moe_norm"] = mk("combine_moe_norm", sizeof(CombineMoeNormPush), {0u});
   pipe_["combine_moe_norm_h"] = mk("combine_moe_norm", sizeof(CombineMoeNormPush), {1u});
   for (uint32_t codec : {4u, 5u, 6u, 8u, 14u})
@@ -103,12 +107,16 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
     pipe_["gemm128_" + std::to_string(codec)] = mk("gemm_sq128", sizeof(GemmPush), {codec, 0u});
     pipe_["gemm128_h_" + std::to_string(codec)] = mk("gemm_sq128", sizeof(GemmPush), {codec, 1u});
   }
-  pipe_["gemm_i8_128"] = mk("gemm_i8", sizeof(GemmPush), {4u});
+  pipe_["gemm8_32_h"] = mk("gemm", sizeof(GemmPush), {8u, 32u, 1u});
+  pipe_["gemm_i8_128"] = mk("gemm_i8", sizeof(GemmPush), {2u, 0u});
+  pipe_["gemm_i8_128_h"] = mk("gemm_i8", sizeof(GemmPush), {2u, 1u});
   pipe_["group"] = mk("group", sizeof(GroupPush));
   pipe_["combine_moe"] = mk("combine_moe", sizeof(CombineMoePush));
-  pipe_["gdn_conv_b"] = mk("gdn_conv_b", sizeof(ConvBPush));
-  pipe_["gdn_rec_b"] = mk("gdn_rec_b", sizeof(RecBPush));
-  pipe_["attn_fa"] = mk("attn_fa", 64);
+  pipe_["gdn_conv_b"] = mk("gdn_conv_b", sizeof(ConvBPush), {0u, 0u});
+  pipe_["gdn_conv_b_h"] = mk("gdn_conv_b", sizeof(ConvBPush), {1u, 1u});
+  pipe_["gdn_rec_b"] = mk("gdn_rec_b", sizeof(RecBPush), {1u, 1u, 1u});
+  pipe_["attn_fa"] = mk("attn_fa", 64, {0u});
+  pipe_["attn_fa_h"] = mk("attn_fa", 64, {1u});
   pipe_["gemm_bf16"] = mk("gemm_bf16", 40);
   pipe_["logprob"] = mk("logprob", 32);
   pipe_["act_a4"] = mk("act_a4", 104); // 100-byte block, C++ struct padded to 104
@@ -421,10 +429,12 @@ void Model::record_quant(uint64_t x, uint64_t signs, uint64_t scaleIn, uint64_t 
   gpu_.dispatch(quant_pipe(K, swiglu), q, count);
 }
 
-const vk::Pipeline &Model::quant_pipe(uint32_t K, bool swiglu) {
-  auto it = pipe_.find(std::string(swiglu ? "quant_swiglu_" : "quant_") + std::to_string(K));
+const vk::Pipeline &Model::quant_pipe(uint32_t K, bool swiglu, bool inFp16) {
+  std::string name = swiglu ? (inFp16 ? "quant_swiglu_h_" : "quant_swiglu_")
+                            : (inFp16 ? "quant_h_" : "quant_");
+  auto it = pipe_.find(name + std::to_string(K));
   if (it == pipe_.end())
-    throw sq::Error("no quant pipeline for K=" + std::to_string(K));
+    throw sq::Error("no quant pipeline for " + name + std::to_string(K));
   return it->second;
 }
 
