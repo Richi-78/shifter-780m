@@ -121,7 +121,7 @@ Recommended Qwen3.6-35B-A3B presets from Hugging Face:
 
 ### OpenCode configuration
 
-For **OpenCode** (v2.4+), put sampling parameters and `enable_thinking` / `reasoning_effort` under `"body"` (not `"settings"`, which `@ai-sdk/openai-compatible` drops from the HTTP payload) and set `"compatibility": {"reasoningField": "reasoning_content"}` so prior thinking blocks are sent back on follow-up turns and hit the live KV cache. Example `~/.config/opencode/opencode.json` with switchable presets (`#coding`, `#general`, `#no-thinking`):
+For **OpenCode** (v2.4+), put sampling parameters and `enable_thinking` / `reasoning_effort` under `"body"` (not `"settings"`, which `@ai-sdk/openai-compatible` drops from the HTTP payload) and set `"compatibility": {"reasoningField": "reasoning_content"}` so prior thinking blocks are sent back on follow-up turns and hit the live KV cache. Example `~/.config/opencode/opencode.json` covering both served model IDs (`qwen3.6-35b-a3b-sq4` and `inkling-2-mini`) with switchable presets and thinking variants:
 
 ```json
 {
@@ -185,6 +185,63 @@ For **OpenCode** (v2.4+), put sampling parameters and `enable_thinking` / `reaso
                 "min_p": 0.0,
                 "presence_penalty": 1.5,
                 "repetition_penalty": 1.0
+              }
+            }
+          ]
+        },
+        "inkling-2-mini": {
+          "name": "Inkling-2-Mini SHI4 + DSpark (780M)",
+          "compatibility": {
+            "reasoningField": "reasoning_content"
+          },
+          "limit": {
+            "context": 204800,
+            "output": 16384
+          },
+          "body": {
+            "temperature": 1.0,
+            "top_p": 1.0,
+            "top_k": 0,
+            "min_p": 0.0,
+            "presence_penalty": 0.0,
+            "repetition_penalty": 1.0,
+            "reasoning_effort": "high"
+          },
+          "variants": [
+            {
+              "id": "no-thinking",
+              "body": {
+                "reasoning_effort": "none"
+              }
+            },
+            {
+              "id": "minimal",
+              "body": {
+                "reasoning_effort": "minimal"
+              }
+            },
+            {
+              "id": "low",
+              "body": {
+                "reasoning_effort": "low"
+              }
+            },
+            {
+              "id": "medium",
+              "body": {
+                "reasoning_effort": "medium"
+              }
+            },
+            {
+              "id": "high",
+              "body": {
+                "reasoning_effort": "high"
+              }
+            },
+            {
+              "id": "max",
+              "body": {
+                "reasoning_effort": "max"
               }
             }
           ]
