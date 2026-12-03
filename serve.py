@@ -514,9 +514,9 @@ def _safe_tag_cut(s, tags=INKLING_TAGS):
 class InklingParser:
     """Incremental parser for Inkling-2-Mini typed control-token segments."""
 
-    def __init__(self):
+    def __init__(self, initial_mode="idle"):
         self.buf = ""
-        self.mode = "idle"
+        self.mode = initial_mode
         self.header = ""
         self.reasoning = ""
         self.content = ""
@@ -717,6 +717,47 @@ class Model:
         if effort is None and isinstance(body.get("reasoning"), dict):
             effort = body["reasoning"].get("effort")
 
+        if self.is_inkling:
+            preserve = kwargs.get("preserve_thinking")
+            if preserve is None:
+                preserve = as_bool(body["preserve_thinking"], "preserve_thinking") if body.get("preserve_thinking") is not None else self.preserve_thinking
+            else:
+                preserve = as_bool(preserve, "preserve_thinking")
+            re_eff = None
+            if kwargs.get("reasoning_effort") is not None:
+                re_eff = kwargs["reasoning_effort"]
+            elif effort is not None:
+                re_eff = effort
+            elif kwargs.get("enable_thinking") is not None:
+                re_eff = 0.9 if as_bool(kwargs["enable_thinking"], "enable_thinking") else 0.0
+            elif body.get("enable_thinking") is not None:
+                re_eff = 0.9 if as_bool(body["enable_thinking"], "enable_thinking") else 0.0
+            elif ephemeral or self.default_thinking is False:
+                re_eff = 0.0
+            if isinstance(re_eff, str):
+                norm = re_eff.strip().lower()
+                if norm in ("off", "disabled", "false"):
+                    re_eff = 0.0
+                elif norm in ("on", "true"):
+                    re_eff = 0.9
+                elif norm in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
+                    re_eff = norm
+                else:
+                    try:
+                        re_eff = float(norm)
+                    except ValueError as exc:
+                        raise ValueError(f"unsupported reasoning_effort: {re_eff!r}") from exc
+            elif isinstance(re_eff, bool):
+                re_eff = 0.9 if re_eff else 0.0
+            elif isinstance(re_eff, (int, float)):
+                re_eff = float(re_eff)
+            elif re_eff is not None:
+                raise ValueError(f"unsupported reasoning_effort: {re_eff!r}")
+            keep = {"preserve_thinking": preserve}
+            if re_eff is not None:
+                keep["reasoning_effort"] = re_eff
+            return keep
+
         if kwargs.get("preserve_thinking") is None:
             kwargs.pop("preserve_thinking", None)
             if body.get("preserve_thinking") is not None:
@@ -746,37 +787,6 @@ class Model:
                 kwargs["enable_thinking"] = self.default_thinking
         else:
             kwargs["enable_thinking"] = as_bool(kwargs["enable_thinking"], "enable_thinking")
-        if self.is_inkling:
-            keep = {"preserve_thinking": kwargs.pop("preserve_thinking")}
-            re_eff = None
-            if kwargs.get("reasoning_effort") is not None:
-                re_eff = kwargs["reasoning_effort"]
-            elif effort is not None:
-                re_eff = effort
-            elif kwargs.get("enable_thinking") is not None:
-                re_eff = 0.9 if kwargs["enable_thinking"] else 0.0
-            elif ephemeral or self.default_thinking is False:
-                re_eff = 0.0
-            if isinstance(re_eff, str):
-                norm = re_eff.strip().lower()
-                if norm in ("off", "disabled", "false"):
-                    re_eff = 0.0
-                elif norm in ("on", "true"):
-                    re_eff = 0.9
-                elif norm in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
-                    re_eff = norm
-                else:
-                    try:
-                        re_eff = float(norm)
-                    except ValueError as exc:
-                        raise ValueError(f"unsupported reasoning_effort: {re_eff!r}") from exc
-            elif isinstance(re_eff, bool):
-                re_eff = 0.9 if re_eff else 0.0
-            elif isinstance(re_eff, (int, float)):
-                re_eff = float(re_eff)
-            if re_eff is not None:
-                keep["reasoning_effort"] = re_eff
-            return keep
         return kwargs
 
     def render(self, body, ephemeral=False):
@@ -786,7 +796,10 @@ class Model:
         if self.is_inkling and not preserve:
             msgs = [{k: v for k, v in m.items() if k != "reasoning_content"} if m.get("role") == "assistant" else m
                     for m in msgs]
-        return self.template.render(messages=msgs, tools=body.get("tools"), add_generation_prompt=True, **tkw)
+        out = self.template.render(messages=msgs, tools=body.get("tools"), add_generation_prompt=True, **tkw)
+        if self.is_inkling and not body.get("tools") and tkw.get("reasoning_effort") in (0.0, "none"):
+            out += "<|message_model|><|content_text|>"
+        return out
 
     def sampling(self, body):
         def num(key, default, cast=float):
@@ -1008,7 +1021,8 @@ class Handler(BaseHTTPRequestHandler):
         else:
             split, sys_split, query_split = m.compute_splits(body, ids)
         if m.is_inkling:
-            ip = InklingParser()
+            init_mode = "text" if prompt.endswith("<|message_model|><|content_text|>") else "idle"
+            ip = InklingParser(initial_mode=init_mode)
             for delta, fin in m.run(ids, body, split=split, sys_split=sys_split, query_split=query_split, ephemeral=ephemeral):
                 if fin:
                     finish = fin
