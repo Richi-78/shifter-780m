@@ -77,6 +77,12 @@ int serve_stdio(Model &m) {
         auto t0 = std::chrono::steady_clock::now();
         m.prefill(ids);
         double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (auto tm = m.last_timing(); !tm.empty()) {
+          std::fprintf(stderr, "feed %zu tokens @%u: %.1f ms wall\n", ids.size(),
+                       m.position() - uint32_t(ids.size()), s * 1e3);
+          for (auto &[k, v] : tm)
+            std::fprintf(stderr, "   %-12s %8.2f ms\n", k.c_str(), v);
+        }
         reply({{"pos", m.position()}, {"seconds", s}});
       } else if (op == "begin") {
         sp = SampleParams{};

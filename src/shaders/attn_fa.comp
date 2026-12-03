@@ -10,10 +10,17 @@
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint OUT_FP16 = 0;
+// SPLIT != 0: split-K over key blocks for short query chunks at long context.
+// Workgroup z covers key blocks [z * kbPer, (z + 1) * kbPer) and writes its
+// unnormalized partial (m, l in the log2 domain, O[256]) per (token, head) to
+// part[((z * T + t) * nh + h) * 258]; attn_fa_merge.comp combines and gates.
+layout(constant_id = 1) const uint SPLIT = 0;
 
 layout(push_constant, scalar) uniform P {
   uint64_t qh, kcache, vcache, gate, out_;
   uint nh, nkv, pos0, capacity, T, gateStride;
+  uint64_t part;
+  uint kbPer, pad_;
 } p;
 
 const uint RS = 33;
@@ -29,6 +36,11 @@ void main() {
   uint lastPos = firstPos + rows - 1u;
   uint nkb = (lastPos >> 6) + 1u;
   uint nFull = (firstPos + 1u) >> 6;
+  uint kbStart = 0u;
+  if (SPLIT != 0u) {
+    kbStart = gl_WorkGroupID.z * p.kbPer;
+    nkb = min(nkb, kbStart + p.kbPer);
+  }
 
   uint qStride4 = (p.nh * 256u) >> 3;
   uint qBase4 = (tok0 * p.nh * 256u + h * 256u) >> 3;
@@ -53,7 +65,7 @@ void main() {
   uint scol = tid & 31u;  // 0..31
   uint maxRow = lastPos;
 
-  for (uint kb = 0; kb < nkb; ++kb) {
+  for (uint kb = kbStart; kb < nkb; ++kb) {
     uint kbBase = kb * 64u;
     // Load 64 K rows (8 rows/thread) directly into KV LDS.
     [[unroll]] for (uint u = 0; u < 8u; ++u)
@@ -154,7 +166,7 @@ void main() {
     rs += subgroupShuffleXor(rs, 16);
     l = l * alpha + rs;
     m = mn;
-    if (kb > 0u && subgroupAny(alpha < 1.0)) {
+    if (kb > kbStart && subgroupAny(alpha < 1.0)) {
       [[unroll]] for (uint d = 0; d < 16u; ++d)
         [[unroll]] for (uint r = 0; r < 8u; ++r)
           o[d][r] *= alpha;
@@ -180,8 +192,33 @@ void main() {
     barrier();
   }
 
-  float inv = 1.0 / l;
   uint rr = lane >> 1, cc0 = (lane & 1u) * 8u;
+  if (SPLIT != 0u) {
+    // Lane q holds m, l of query column q; output row rr needs query rr's.
+    float mRow = subgroupShuffle(m, rr), lRow = subgroupShuffle(l, rr);
+    uint64_t pBase = uint64_t(gl_WorkGroupID.z * p.T + tok0) * p.nh + h;
+    if (rr < rows && (lane & 1u) == 0u) {
+      F32 hdr = F32(p.part + ((pBase + uint64_t(rr) * p.nh) * 258u) * 4u);
+      hdr.v[0] = mRow;
+      hdr.v[1] = lRow;
+    }
+    [[unroll]] for (uint d = 0; d < 16u; ++d) {
+      subgroupBarrier();
+      coopMatStore(o[d], KV, sg * 64u, 4u, gl_CooperativeMatrixLayoutColumnMajor);
+      subgroupMemoryBarrierShared();
+      subgroupBarrier();
+      if (rr < rows) {
+        uint dim0 = d * 16u + cc0;
+        F32 dst = F32(p.part + ((pBase + uint64_t(rr) * p.nh) * 258u + 2u + dim0) * 4u);
+        vec4 v0 = uintBitsToFloat(KV[sg * 64u + rr * 4u + (lane & 1u) * 2u]);
+        vec4 v1 = uintBitsToFloat(KV[sg * 64u + rr * 4u + (lane & 1u) * 2u + 1u]);
+        dst.v[0] = v0.x; dst.v[1] = v0.y; dst.v[2] = v0.z; dst.v[3] = v0.w;
+        dst.v[4] = v1.x; dst.v[5] = v1.y; dst.v[6] = v1.z; dst.v[7] = v1.w;
+      }
+    }
+    return;
+  }
+  float inv = 1.0 / l;
   [[unroll]] for (uint d = 0; d < 16u; ++d) {
     [[unroll]] for (uint r = 0; r < 8u; ++r) o[d][r] *= inv;
     subgroupBarrier();

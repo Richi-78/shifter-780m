@@ -131,6 +131,7 @@ private:
  private:
   void alloc_batch();
   void batch_layer(uint32_t layer, uint32_t tokens, uint32_t pos0);
+  uint32_t fa_splits(uint32_t tokens, uint32_t pos0, uint32_t &kbPer) const;
   void batch_proj(const std::string &weight, const char *in, uint32_t tokens, const char *y,
                   uint32_t ldy, uint32_t split = 0, const char *y2 = nullptr, uint32_t ldy2 = 0,
                   bool inFp16 = false, bool outFp16 = false);

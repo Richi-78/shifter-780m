@@ -1,0 +1,38 @@
+#version 460
+// Merge attn_fa.comp split-K partials (SPLIT = 1) for token t = gl_WorkGroupID.x,
+// head h = gl_WorkGroupID.y, one thread per head dimension; applies the sigmoid
+// output gate and writes the same layout as the unsplit kernel (FP16 or FP32).
+// Partial z of (t, h) lives at part[((z * T + t) * nh + h) * 258]: m, l (log2
+// domain, l relative to m), O[256] unnormalized.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint OUT_FP16 = 0;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t part, gate, out_;
+  uint splits, T, nh, gateStride;
+} p;
+
+void main() {
+  uint t = gl_WorkGroupID.x, h = gl_WorkGroupID.y, d = gl_LocalInvocationID.x;
+  const uint64_t zBytes = uint64_t(p.T) * p.nh * 258u * 4u;
+  const uint64_t base = p.part + ((uint64_t(t) * p.nh + h) * 258u) * 4u;
+  float m = -1e30;
+  for (uint z = 0; z < p.splits; ++z)
+    m = max(m, F32(base + z * zBytes).v[0]);
+  float l = 0.0, o = 0.0;
+  for (uint z = 0; z < p.splits; ++z) {
+    F32 part = F32(base + z * zBytes);
+    float mz = part.v[0];
+    float f = mz <= -1e29 ? 0.0 : exp2(mz - m);
+    l += part.v[1] * f;
+    o += part.v[2u + d] * f;
+  }
+  float g = F32(p.gate + (uint64_t(t) * p.gateStride + h * 256u) * 4u).v[d];
+  float v = o / l / (1.0 + exp(-g));
+  uint64_t idx = uint64_t(t) * p.nh * 256u + h * 256u + d;
+  if (OUT_FP16 != 0u)
+    F16(p.out_ + idx * 2u).v[0] = float16_t(clamp(v, -65504.0, 65504.0));
+  else
+    F32(p.out_ + idx * 4u).v[0] = v;
+}

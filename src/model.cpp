@@ -115,8 +115,10 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   pipe_["gdn_conv_b"] = mk("gdn_conv_b", sizeof(ConvBPush), {0u, 0u});
   pipe_["gdn_conv_b_h"] = mk("gdn_conv_b", sizeof(ConvBPush), {1u, 1u});
   pipe_["gdn_rec_b"] = mk("gdn_rec_b", sizeof(RecBPush), {1u, 1u, 1u});
-  pipe_["attn_fa"] = mk("attn_fa", 64, {0u});
-  pipe_["attn_fa_h"] = mk("attn_fa", 64, {1u});
+  pipe_["attn_fa"] = mk("attn_fa", 80, {0u, 0u});
+  pipe_["attn_fa_h"] = mk("attn_fa", 80, {1u, 0u});
+  pipe_["attn_fa_s"] = mk("attn_fa", 80, {1u, 1u});
+  pipe_["attn_fa_merge_h"] = mk("attn_fa_merge", 40, {1u});
   pipe_["gemm_bf16"] = mk("gemm_bf16", 40);
   pipe_["logprob"] = mk("logprob", 32);
   pipe_["act_a4"] = mk("act_a4", 104); // 100-byte block, C++ struct padded to 104

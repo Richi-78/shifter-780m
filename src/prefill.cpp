@@ -32,7 +32,13 @@ struct H512Push { uint64_t x, signs, y; uint32_t K; };
 struct GroupPush { uint64_t sel, cnt, off, tok, exp, pos, ind, tiles; uint32_t T, K, E, gxGu, gxDn, tm; };
 struct CombineMoePush { uint64_t x, yd, ys, wts, pos; uint32_t n, K; };
 struct ConvBPush { uint64_t x, w, ring, y, ringOut; uint32_t C, qkHeads, dk, T, xStride; float eps; };
-struct FaPush { uint64_t qh, kcache, vcache, gate, out; uint32_t nh, nkv, pos0, capacity, T, gateStride; };
+struct FaPush {
+  uint64_t qh, kcache, vcache, gate, out;
+  uint32_t nh, nkv, pos0, capacity, T, gateStride;
+  uint64_t part = 0;    // split-K partials (attn_fa_s)
+  uint32_t kbPer = 0, pad = 0;
+};
+struct FaMergePush { uint64_t part, gate, out; uint32_t splits, T, nh, gateStride; };
 struct Bf16BPush { uint64_t w, x, y; uint32_t K, rows, T; };
 struct LogprobPush { uint64_t logits, out; uint32_t n, target, slot; };
 struct RecBPush { uint64_t qkv, ab, alog, dtb, state, out, normW, gate; uint32_t qkHeads, vHeads, T, C; float eps; };
@@ -266,11 +272,22 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
         gpu_.barrier();
       }
     } else {
-      FaPush fa{R("qh"), kc, vc, R("big") + uint64_t(c.heads * 256 + c.kvHeads * 256) * 4, R("attn_o"),
-                c.heads, c.kvHeads, pos0, opt_.capacity, Tn, QW};
+      const uint64_t gate = R("big") + uint64_t(c.heads * 256 + c.kvHeads * 256) * 4;
+      FaPush fa{R("qh"), kc, vc, gate, R("attn_o"), c.heads, c.kvHeads, pos0, opt_.capacity, Tn, QW};
       if (c.heads / c.kvHeads != 8)
         throw sq::Error("attn_fa assumes 8 query heads per KV head");
-      gpu_.dispatch(pipe_["attn_fa_h"], fa, (Tn + 15) / 16, c.kvHeads);
+      const uint32_t splits = fa_splits(Tn, pos0, fa.kbPer);
+      if (splits > 1) {
+        // Short chunk at long context: (Tn + 15) / 16 * kvHeads workgroups would
+        // each walk the whole cache; split the keys and merge.
+        fa.part = R("part");
+        gpu_.dispatch(pipe_["attn_fa_s"], fa, (Tn + 15) / 16, c.kvHeads, splits);
+        gpu_.barrier();
+        FaMergePush mg{R("part"), gate, R("attn_o"), splits, Tn, c.heads, QW};
+        gpu_.dispatch(pipe_["attn_fa_merge_h"], mg, Tn, c.heads);
+      } else {
+        gpu_.dispatch(pipe_["attn_fa_h"], fa, (Tn + 15) / 16, c.kvHeads);
+      }
       gpu_.barrier();
     }
     stamp("attn.core");
@@ -478,6 +495,28 @@ void Model::record_mtp_kv_batch(uint64_t embAddr, uint64_t hidAddr, uint32_t Tn,
   stamp("mtp.kv");
 }
 
+// Key-block splits for prefill attention of Tn tokens at pos0 (1 = unsplit).
+// Large chunks already fill the GPU with (Tn + 15) / 16 * kvHeads workgroups;
+// short ones at long context get split so each walks >= 8 key blocks.
+uint32_t Model::fa_splits(uint32_t Tn, uint32_t pos0, uint32_t &kbPer) const {
+  static const uint32_t target = [] {
+    const char *e = std::getenv("ENGINE_FA_SPLIT_WGS");
+    return e ? uint32_t(std::stoul(e)) : 48u;
+  }();
+  const auto &c = ck_.config();
+  const uint32_t base = (Tn + 15) / 16 * c.kvHeads;
+  const uint32_t nkb = (pos0 + Tn - 1) / 64 + 1;
+  if (base >= target)
+    return 1;
+  const uint64_t partFloats = uint64_t(AttnGroup) * c.heads * ((opt_.capacity + 255) / 256) * 258;
+  uint32_t s = std::min<uint64_t>({(target + base - 1) / base, nkb / 8,
+                                   partFloats / (uint64_t(Tn) * c.heads * 258)});
+  if (s < 2)
+    return 1;
+  kbPer = (nkb + s - 1) / s;
+  return (nkb + kbPer - 1) / kbPer;
+}
+
 // Consume `ids` from position(); the logits of the last one become current.
 void Model::prefill(const std::vector<uint32_t> &ids) {
   const auto &c = ck_.config();
@@ -494,6 +533,19 @@ void Model::prefill(const std::vector<uint32_t> &ids) {
         lpOut_.push_back(float(logits[(*lpTargets_)[i]] - m - std::log(z)));
       }
     }
+    return;
+  }
+  // Tiny feeds (e.g. a chat template's generation prompt) through the
+  // small-batch verify path: batched GEMVs and split-K decode attention instead
+  // of 128-row prefill tiles that are mostly padding. Same state, KV, MTP KV
+  // and logits as the batched prefill (`--check-verify`).
+  if (mtpEnabled_ && !lpTargets_ && ids.size() <= MaxVerify && !std::getenv("ENGINE_NO_VERIFY_FEED")) {
+    for (uint32_t token : ids)
+      if (token >= c.vocab)
+        throw sq::Error("token id out of range");
+    std::vector<std::vector<float>> logits;
+    verify_forward(ids, logits);
+    verify_commit(ids, uint32_t(ids.size()), logits.back(), /*mtpHasFirst=*/false);
     return;
   }
   timing_.clear();
