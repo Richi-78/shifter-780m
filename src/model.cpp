@@ -239,6 +239,7 @@ Model::~Model() {
   for (auto &sn : snapshots_) {
     gpu_.free(sn.state);
     gpu_.free(sn.kv);
+    gpu_.free(sn.dsparkKv);
   }
   for (auto &b : arenas_)
     gpu_.free(b);
@@ -910,6 +911,13 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
       gpu_.free(sn.kv);
       sn.kv = gpu_.alloc(need, "snapshot kv");
     }
+    if (dspark_) {
+      uint64_t dNeed = dspark_->kv_snapshot_bytes(pos_);
+      if (sn.dsparkKv.size < dNeed) {
+        gpu_.free(sn.dsparkKv);
+        sn.dsparkKv = gpu_.alloc(dNeed, "snapshot dspark kv");
+      }
+    }
   }
   const uint32_t H = ck_.config().hidden;
   gpu_.begin();
@@ -917,8 +925,10 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
   if (saveKv && pos_ > 0) {
     for (uint32_t s = 0; s < nSlices; ++s)
       gpu_.copy(kv_, uint64_t(s) * sliceStride, sn.kv, uint64_t(s) * sliceBytes, sliceBytes);
+    if (dspark_)
+      dspark_->record_snapshot_kv(pos_, sn.dsparkKv);
   }
-  if (mtpEnabled_ && pos_ > 0) {
+  if (mtpEnabled_ && !isInkling_ && pos_ > 0) {
     gpu_.copy(scratch_, off_["mtp_last_h"], io_, 0, H * 4);
     gpu_.host_barrier();
   }
@@ -954,6 +964,8 @@ bool Model::restore(uint32_t slot) {
   if (sn.hasKv && sn.pos > 0) {
     for (uint32_t s = 0; s < nSlices; ++s)
       gpu_.copy(sn.kv, uint64_t(s) * sliceBytes, kv_, uint64_t(s) * sliceStride, sliceBytes);
+    if (dspark_ && sn.dsparkKv.buffer)
+      dspark_->record_restore_kv(sn.pos, sn.dsparkKv);
   }
   if (!dspark_ && mtpEnabled_ && !isInkling_ && sn.lastHidden.size() == H)
     gpu_.copy(io_, 0, scratch_, off_["mtp_last_h"], H * 4);
@@ -1028,6 +1040,14 @@ bool Model::save_snapshot(uint32_t slot, const std::filesystem::path &path) {
     std::filesystem::remove(tmp, ec);
     return false;
   }
+  if (dspark_) {
+    uint64_t dsBytes = dspark_->kv_snapshot_bytes(sn.pos);
+    if (sn.dsparkKv.size < dsBytes || !write_buf(sn.dsparkKv, dsBytes)) {
+      out.close();
+      std::filesystem::remove(tmp, ec);
+      return false;
+    }
+  }
   if (!sn.logits.empty()) {
     out.write(reinterpret_cast<const char *>(sn.logits.data()),
               std::streamsize(sn.logits.size() * sizeof(float)));
@@ -1062,7 +1082,8 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
 
   const auto &c = ck_.config();
   const uint32_t nSlices = kv_slice_count();
-  const uint32_t needHidden = mtpEnabled_ ? c.hidden : 0u;
+  const uint32_t needHidden = dspark_ ? (4u * c.hidden) : ((mtpEnabled_ && !isInkling_) ? c.hidden : 0u);
+  const uint64_t dsBytes = dspark_ ? dspark_->kv_snapshot_bytes(hdr.pos) : 0ull;
   if (hdr.modelSize != ck_.file_size() || hdr.stateBytes != state_.size ||
       hdr.nSlices != nSlices || hdr.pos == 0 || hdr.pos >= opt_.capacity ||
       hdr.kvBytes != uint64_t(nSlices) * hdr.pos * kvElemBytes_ ||
@@ -1071,7 +1092,7 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
     return false;
 
   std::error_code ec;
-  uint64_t expectedSize = sizeof(hdr) + hdr.stateBytes + hdr.kvBytes +
+  uint64_t expectedSize = sizeof(hdr) + hdr.stateBytes + hdr.kvBytes + dsBytes +
                           uint64_t(hdr.logitsCount) * 4 + uint64_t(hdr.hiddenCount) * 4;
   if (std::filesystem::file_size(path, ec) != expectedSize || ec)
     return false;
@@ -1084,6 +1105,10 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
   if (sn.kv.size < hdr.kvBytes) {
     gpu_.free(sn.kv);
     sn.kv = gpu_.alloc(hdr.kvBytes, "snapshot kv");
+  }
+  if (dsBytes > 0 && sn.dsparkKv.size < dsBytes) {
+    gpu_.free(sn.dsparkKv);
+    sn.dsparkKv = gpu_.alloc(dsBytes, "snapshot dspark kv");
   }
 
   constexpr std::size_t kChunk = 16u << 20;
@@ -1099,6 +1124,8 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
     return true;
   };
   if (!read_buf(sn.state, hdr.stateBytes) || !read_buf(sn.kv, hdr.kvBytes))
+    return false;
+  if (dsBytes > 0 && !read_buf(sn.dsparkKv, dsBytes))
     return false;
 
   std::vector<float> logits(hdr.logitsCount);

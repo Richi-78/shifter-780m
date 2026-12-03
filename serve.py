@@ -3,6 +3,8 @@
 
   .venv/bin/python serve.py --model models/Qwen3.6-35B-A3B-SQ4.gguf [--port 8000]
                             [--capacity 204800] [--host 127.0.0.1]
+  .venv/bin/python serve.py --model models/inkling2/Inkling-2-Mini-SHI4.gguf \
+                            --draft models/inkling2/Inkling-2-Mini-DSpark.gguf
 
 Endpoints: GET /v1/models, POST /v1/chat/completions (stream or not),
 POST /v1/completions (raw prompt). The tokenizer and chat template are the
@@ -25,7 +27,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "too
 import sqref  # noqa: E402  (GGUF + embedded resources)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-EOS = (248046, 248044)  # <|im_end|>, <|endoftext|>
+QWEN_EOS = (248046, 248044)     # <|im_end|>, <|endoftext|>
+INKLING_EOS = (200006, 199999)  # <|content_model_end_sampling|>, <|endoftext|>
 
 
 PIN_SLOTS = 2          # full KV+state slots in GPU VRAM for reusable system+tools prefixes
@@ -58,8 +61,10 @@ def prefix_key(model_fp, tokens):
 class Engine:
     """The C++ worker process and the token sequence its state holds."""
 
-    def __init__(self, model, capacity, engine, cache_dir=None, spec_k=3, mtp_vocab=65536):
+    def __init__(self, model, capacity, engine, cache_dir=None, draft="", spec_k=3, mtp_vocab=65536, eos=QWEN_EOS):
         cmd = [engine, "--model", model, "--serve", "--capacity", str(capacity)]
+        if draft:
+            cmd += ["--draft", draft]
         if spec_k > 0:
             cmd += ["--spec-k", str(spec_k), "--mtp-vocab", str(mtp_vocab)]
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
@@ -68,7 +73,10 @@ class Engine:
             raise RuntimeError(f"engine failed to start: {hello}")
         self.capacity = hello["capacity"]
         self.spec_k = int(hello.get("spec_k", 0))
+        self.eos = tuple(eos)
         self.model_fp = model_fingerprint(model)
+        if draft:
+            self.model_fp = hashlib.sha256((self.model_fp + ":" + model_fingerprint(draft)).encode()).hexdigest()[:32]
         self.cache_dir = cache_dir or ""
         self.tokens = []      # sequence the engine state has consumed
         self.active = {}      # slot -> tokens strictly along the current valid KV prefix
@@ -336,7 +344,7 @@ class Engine:
             self.call(op="reset")
             self.last_cache = "ephemeral"
             self.call(op="feed", ids=prompt)
-            self.call(op="begin", stop=list(EOS), **sampling)
+            self.call(op="begin", stop=list(self.eos), **sampling)
             if self.spec_k > 0 and allow_spec:
                 emitted = rounds = accepted = drafted = 0
                 while emitted < max_tokens:
@@ -370,7 +378,7 @@ class Engine:
         """Yield generated token ids. A stop token is yielded last, not consumed;
         the caller may stop iterating at any point."""
         self.last_spec = (0, 0, 0)
-        self.call(op="begin", stop=list(EOS), **sampling)
+        self.call(op="begin", stop=list(self.eos), **sampling)
         if self.spec_k > 0 and allow_spec:
             emitted = rounds = accepted = drafted = 0
             while emitted < max_tokens:
@@ -482,24 +490,215 @@ def normalize_messages(messages):
     return out
 
 
+INKLING_TAGS = (
+    "<|message_model|>",
+    "<|content_thinking|>",
+    "<|content_text|>",
+    "<|content_invoke_tool_json|>",
+    "<|end_message|>",
+    "<|content_model_end_sampling|>",
+)
+
+
+def _safe_tag_cut(s, tags=INKLING_TAGS):
+    idx = s.rfind("<")
+    if idx < 0:
+        return len(s)
+    tail = s[idx:]
+    for tag in tags:
+        if tag.startswith(tail):
+            return idx
+    return len(s)
+
+
+class InklingParser:
+    """Incremental parser for Inkling-2-Mini typed control-token segments."""
+
+    def __init__(self):
+        self.buf = ""
+        self.mode = "idle"
+        self.header = ""
+        self.reasoning = ""
+        self.content = ""
+        self.calls = []
+
+    def _find_next(self, tags):
+        best_i, best_t = -1, None
+        for tag in tags:
+            i = self.buf.find(tag)
+            if i >= 0 and (best_i < 0 or i < best_i):
+                best_i, best_t = i, tag
+        return best_i, best_t
+
+    def _record_tool(self, raw):
+        raw = raw.strip()
+        fn_name = self.header
+        fn_args = {}
+        try:
+            obj = json.loads(raw) if raw else {}
+            if isinstance(obj, dict):
+                fn_name = str(obj.get("name") or fn_name)
+                args = obj.get("args", obj.get("arguments", {}))
+                fn_args = args if isinstance(args, dict) else {"value": args}
+        except ValueError:
+            fn_args = {"raw": raw}
+        if fn_name:
+            self.calls.append({
+                "id": "call_" + uuid.uuid4().hex[:24],
+                "type": "function",
+                "function": {"name": fn_name, "arguments": json.dumps(fn_args, ensure_ascii=False)},
+            })
+
+    def feed(self, chunk):
+        self.buf += chunk
+        out = []
+        while self.buf:
+            if self.mode == "idle":
+                i, tag = self._find_next(INKLING_TAGS)
+                if i < 0:
+                    cut = _safe_tag_cut(self.buf)
+                    self.buf = self.buf[cut:]
+                    break
+                self.buf = self.buf[i + len(tag):]
+                if tag == "<|message_model|>":
+                    self.mode, self.header = "header", ""
+                elif tag == "<|content_thinking|>":
+                    self.mode = "thinking"
+                elif tag == "<|content_text|>":
+                    self.mode = "text"
+                elif tag == "<|content_invoke_tool_json|>":
+                    self.mode = "tool"
+            elif self.mode == "header":
+                i, tag = self._find_next(("<|content_thinking|>", "<|content_text|>",
+                                          "<|content_invoke_tool_json|>", "<|end_message|>",
+                                          "<|content_model_end_sampling|>"))
+                if i < 0:
+                    break
+                hdr = self.buf[:i]
+                self.buf = self.buf[i + len(tag):]
+                if tag == "<|content_thinking|>":
+                    self.mode = "thinking"
+                elif tag == "<|content_text|>":
+                    self.mode = "text"
+                elif tag == "<|content_invoke_tool_json|>":
+                    self.header = hdr.strip()
+                    self.mode = "tool"
+                else:
+                    self.mode = "idle"
+            elif self.mode in ("thinking", "text"):
+                i, tag = self._find_next(("<|end_message|>", "<|message_model|>",
+                                          "<|content_model_end_sampling|>"))
+                kind = "reasoning" if self.mode == "thinking" else "content"
+                if i >= 0:
+                    piece = self.buf[:i]
+                    self.buf = self.buf[i + len(tag):]
+                    if piece:
+                        out.append((kind, piece))
+                        if kind == "reasoning":
+                            self.reasoning += piece
+                        else:
+                            self.content += piece
+                    self.mode = "header" if tag == "<|message_model|>" else "idle"
+                    self.header = ""
+                else:
+                    cut = _safe_tag_cut(self.buf)
+                    if cut <= 0:
+                        break
+                    piece = self.buf[:cut]
+                    self.buf = self.buf[cut:]
+                    out.append((kind, piece))
+                    if kind == "reasoning":
+                        self.reasoning += piece
+                    else:
+                        self.content += piece
+                    break
+            elif self.mode == "tool":
+                i, tag = self._find_next(("<|end_message|>", "<|content_model_end_sampling|>"))
+                if i < 0:
+                    break
+                raw = self.buf[:i]
+                self.buf = self.buf[i + len(tag):]
+                self._record_tool(raw)
+                self.mode = "idle"
+                self.header = ""
+        return out
+
+    def finalize(self):
+        out = []
+        if self.buf:
+            if self.mode == "thinking":
+                out.append(("reasoning", self.buf))
+                self.reasoning += self.buf
+            elif self.mode == "text":
+                out.append(("content", self.buf))
+                self.content += self.buf
+            elif self.mode == "tool":
+                self._record_tool(self.buf)
+            self.buf = ""
+        return out
+
+
+def _load_tokenizer(g, model_path):
+    from tokenizers import AddedToken, Tokenizer, decoders, models, pre_tokenizers
+    if "resources.text.tokenizer.json" in g.table:
+        return sqref.tokenizer(g)
+    sidecar = os.path.join(os.path.dirname(os.path.abspath(model_path)), "tokenizer.json")
+    if os.path.isfile(sidecar):
+        return Tokenizer.from_file(sidecar)
+    tokens = g.meta.get("tokenizer.ggml.tokens")
+    merges = g.meta.get("tokenizer.ggml.merges")
+    if not tokens or not merges:
+        raise RuntimeError(f"no embedded or sidecar tokenizer found for {model_path}")
+    ttypes = g.meta.get("tokenizer.ggml.token_type") or []
+    vocab = {}
+    specials = []
+    for idx, tok in enumerate(tokens):
+        tt = ttypes[idx] if idx < len(ttypes) else 1
+        if tt in (3, 4):
+            specials.append(AddedToken(tok, special=(tt == 3), normalized=False))
+        else:
+            vocab[tok] = idx
+    pair_merges = [tuple(m.split(" ", 1)) for m in merges if " " in m]
+    tk = Tokenizer(models.BPE(vocab=vocab, merges=pair_merges))
+    tk.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tk.decoder = decoders.ByteLevel()
+    if specials:
+        tk.add_special_tokens(specials)
+    return tk
+
+
 class Model:
     def __init__(self, args):
         g = sqref.Gguf(args.model)
-        self.tok = sqref.tokenizer(g)
+        arch = g.meta.get("general.architecture", "")
+        self.is_inkling = (arch == "inkling2_loop")
+        self.eos = INKLING_EOS if self.is_inkling else QWEN_EOS
+        self.tok = _load_tokenizer(g, args.model)
         from jinja2.sandbox import ImmutableSandboxedEnvironment
 
         def raise_exception(msg):
             raise ValueError(msg)
 
+        def _tojson(v, indent=None, sort_keys=False, separators=None):
+            return json.dumps(v, ensure_ascii=False, indent=indent, sort_keys=sort_keys, separators=separators)
+
         env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
         env.globals["raise_exception"] = raise_exception
-        env.filters["tojson"] = lambda v, indent=None: json.dumps(v, ensure_ascii=False, indent=indent)
-        self.template = env.from_string(bytes(g.raw("resources.text.chat_template.jinja")).decode())
-        self.name = args.name
+        env.filters["tojson"] = _tojson
+        if "resources.text.chat_template.jinja" in g.table:
+            tmpl_src = bytes(g.raw("resources.text.chat_template.jinja")).decode()
+        else:
+            tmpl_src = g.meta["tokenizer.chat_template"]
+        tmpl_src = re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", tmpl_src)
+        self.template = env.from_string(tmpl_src)
+        default_name = "inkling-2-mini" if self.is_inkling else "qwen3.6-35b-a3b-sq4"
+        self.name = args.name or default_name
         self.default_thinking = False if args.no_thinking else None
         self.preserve_thinking = not args.no_preserve_thinking
+        spec_k = (7 if args.draft else 3) if args.spec_k is None else args.spec_k
+        mtp_vocab = (0 if args.draft else 65536) if args.mtp_vocab is None else args.mtp_vocab
         self.engine = Engine(args.model, args.capacity, args.engine, cache_dir=args.cache_dir,
-                             spec_k=args.spec_k, mtp_vocab=args.mtp_vocab)
+                             draft=args.draft, spec_k=spec_k, mtp_vocab=mtp_vocab, eos=self.eos)
         del g
 
     def template_kwargs(self, body, ephemeral=False):
@@ -547,11 +746,47 @@ class Model:
                 kwargs["enable_thinking"] = self.default_thinking
         else:
             kwargs["enable_thinking"] = as_bool(kwargs["enable_thinking"], "enable_thinking")
+        if self.is_inkling:
+            keep = {"preserve_thinking": kwargs.pop("preserve_thinking")}
+            re_eff = None
+            if kwargs.get("reasoning_effort") is not None:
+                re_eff = kwargs["reasoning_effort"]
+            elif effort is not None:
+                re_eff = effort
+            elif kwargs.get("enable_thinking") is not None:
+                re_eff = 0.9 if kwargs["enable_thinking"] else 0.0
+            elif ephemeral or self.default_thinking is False:
+                re_eff = 0.0
+            if isinstance(re_eff, str):
+                norm = re_eff.strip().lower()
+                if norm in ("off", "disabled", "false"):
+                    re_eff = 0.0
+                elif norm in ("on", "true"):
+                    re_eff = 0.9
+                elif norm in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
+                    re_eff = norm
+                else:
+                    try:
+                        re_eff = float(norm)
+                    except ValueError as exc:
+                        raise ValueError(f"unsupported reasoning_effort: {re_eff!r}") from exc
+            elif isinstance(re_eff, bool):
+                re_eff = 0.9 if re_eff else 0.0
+            elif isinstance(re_eff, (int, float)):
+                re_eff = float(re_eff)
+            if re_eff is not None:
+                keep["reasoning_effort"] = re_eff
+            return keep
         return kwargs
 
     def render(self, body, ephemeral=False):
-        return self.template.render(messages=normalize_messages(body["messages"]), tools=body.get("tools"),
-                                    add_generation_prompt=True, **self.template_kwargs(body, ephemeral=ephemeral))
+        tkw = self.template_kwargs(body, ephemeral=ephemeral)
+        preserve = tkw.pop("preserve_thinking", True) if self.is_inkling else True
+        msgs = normalize_messages(body["messages"])
+        if self.is_inkling and not preserve:
+            msgs = [{k: v for k, v in m.items() if k != "reasoning_content"} if m.get("role") == "assistant" else m
+                    for m in msgs]
+        return self.template.render(messages=msgs, tools=body.get("tools"), add_generation_prompt=True, **tkw)
 
     def sampling(self, body):
         def num(key, default, cast=float):
@@ -581,12 +816,18 @@ class Model:
         msgs = normalize_messages(body["messages"])
         tools = body.get("tools")
         kwargs = self.template_kwargs(body)
+        preserve = kwargs.pop("preserve_thinking", True) if self.is_inkling else True
+        if self.is_inkling and not preserve:
+            msgs = [{k: v for k, v in m.items() if k != "reasoning_content"} if m.get("role") == "assistant" else m
+                    for m in msgs]
 
         split = None
         try:
             base = self.template.render(messages=msgs, tools=tools, add_generation_prompt=False, **kwargs)
             b = self.tok.encode(base, add_special_tokens=False).ids
-            if ids[:len(b)] == b:
+            if len(b) < len(ids) and ids[:len(b)] == b:
+                split = len(b)
+            elif self.is_inkling and len(b) == len(ids):
                 split = len(b)
         except Exception:
             pass
@@ -602,7 +843,7 @@ class Model:
                     messages=msgs[:first_non_sys] + [{"role": "user", "content": sentinel}],
                     tools=tools, add_generation_prompt=False, **kwargs,
                 )
-                marker = "<|im_start|>user\n" + sentinel
+                marker = ("<|message_user|><|content_text|>" if self.is_inkling else "<|im_start|>user\n") + sentinel
                 idx = probe.rfind(marker)
                 if idx > 0:
                     s = self.tok.encode(probe[:idx], add_special_tokens=False).ids
@@ -632,8 +873,11 @@ class Model:
 
         return split, sys_split, query_split
 
-    def run(self, prompt_ids, body, split=None, sys_split=None, query_split=None, ephemeral=False):
+    def run(self, prompt_ids, body, split=None, sys_split=None, query_split=None, ephemeral=False,
+            skip_special_tokens=None):
         """Yield (delta_text, finish) pieces; holds the engine lock throughout."""
+        if skip_special_tokens is None:
+            skip_special_tokens = not self.is_inkling
         max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or 4096)
         stops = body.get("stop") or []
         if isinstance(stops, str):
@@ -657,12 +901,12 @@ class Model:
                 for tok in gen:
                     if t1 is None:
                         t1 = time.time()
-                    if tok in EOS:
+                    if tok in self.eos:
                         finish = "stop"
                         break
                     out.append(tok)
-                    prev = self.tok.decode(out[pre:rd])
-                    cur = self.tok.decode(out[pre:])
+                    prev = self.tok.decode(out[pre:rd], skip_special_tokens=skip_special_tokens)
+                    cur = self.tok.decode(out[pre:], skip_special_tokens=skip_special_tokens)
                     if len(cur) <= len(prev) or cur.endswith("\ufffd"):
                         continue
                     delta = cur[len(prev):]
@@ -763,6 +1007,44 @@ class Handler(BaseHTTPRequestHandler):
             split = sys_split = query_split = None
         else:
             split, sys_split, query_split = m.compute_splits(body, ids)
+        if m.is_inkling:
+            ip = InklingParser()
+            for delta, fin in m.run(ids, body, split=split, sys_split=sys_split, query_split=query_split, ephemeral=ephemeral):
+                if fin:
+                    finish = fin
+                if delta:
+                    for kind, piece in ip.feed(delta):
+                        if stream and piece:
+                            field = "reasoning_content" if kind == "reasoning" else "content"
+                            self.sse(dict(base, choices=[{"index": 0, "delta": {field: piece}, "finish_reason": None}]))
+            for kind, piece in ip.finalize():
+                if stream and piece:
+                    field = "reasoning_content" if kind == "reasoning" else "content"
+                    self.sse(dict(base, choices=[{"index": 0, "delta": {field: piece}, "finish_reason": None}]))
+            reasoning = ip.reasoning
+            content = ip.content
+            calls = ip.calls
+            if calls:
+                finish = "tool_calls"
+            usage = {"prompt_tokens": m.stats["prompt_tokens"], "completion_tokens": m.stats["completion_tokens"],
+                     "total_tokens": m.stats["prompt_tokens"] + m.stats["completion_tokens"]}
+            sys.stderr.write("chat: %(prompt_tokens)d prompt (%(prefilled)d prefilled, %(prefill_s).2f s, %(cache)s), "
+                             "%(completion_tokens)d out (%(decode_s).2f s, %(tok_s).1f tok/s%(spec_str)s)\n" % m.stats)
+            if stream:
+                if calls:
+                    self.sse(dict(base, choices=[{"index": 0, "delta": {"tool_calls": [
+                        dict(c, index=i) for i, c in enumerate(calls)]}, "finish_reason": None}]))
+                self.sse(dict(base, choices=[{"index": 0, "delta": {}, "finish_reason": finish}], usage=usage))
+                self.end_stream()
+                return
+            msg = {"role": "assistant", "content": content}
+            if reasoning:
+                msg["reasoning_content"] = reasoning.strip("\n")
+            if calls:
+                msg["tool_calls"] = calls
+            self.send_json(200, {"id": cid, "object": "chat.completion", "created": created, "model": m.name,
+                                 "choices": [{"index": 0, "message": msg, "finish_reason": finish}], "usage": usage})
+            return
         for delta, fin in m.run(ids, body, split=split, sys_split=sys_split, query_split=query_split, ephemeral=ephemeral):
             text += delta
             if fin:
@@ -842,7 +1124,7 @@ class Handler(BaseHTTPRequestHandler):
         prompt = body["prompt"]
         ids = m.tok.encode(prompt, add_special_tokens=False).ids
         text, finish = "", None
-        for delta, fin in m.run(ids, body):
+        for delta, fin in m.run(ids, body, skip_special_tokens=True):
             text += delta
             finish = fin or finish
         self.send_json(200, {"id": "cmpl-" + uuid.uuid4().hex, "object": "text_completion",
@@ -854,8 +1136,11 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default=os.path.join(HERE, "models/Qwen3.6-35B-A3B-SQ4.gguf"))
+    ap.add_argument("--draft", default="",
+                    help="Optional DSpark drafter GGUF (e.g. models/inkling2/Inkling-2-Mini-DSpark.gguf)")
     ap.add_argument("--engine", default=os.path.join(HERE, "build/engine"))
-    ap.add_argument("--name", default="qwen3.6-35b-a3b-sq4")
+    ap.add_argument("--name", default=None,
+                    help="Model id reported by /v1/models (default: inferred from checkpoint)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--capacity", type=int, default=204800)
@@ -865,10 +1150,10 @@ def main():
                     help="Default thinking off when requests do not set enable_thinking or reasoning_effort")
     ap.add_argument("--no-preserve-thinking", action="store_true",
                     help="Strip <think> blocks from earlier turns (default keeps them for KV cache reuse)")
-    ap.add_argument("--spec-k", type=int, default=3,
-                    help="MTP speculative draft tokens per step (0 to disable, max 4)")
-    ap.add_argument("--mtp-vocab", type=int, default=65536,
-                    help="MTP draft shortlist vocabulary size (0 for full vocab)")
+    ap.add_argument("--spec-k", type=int, default=None,
+                    help="Speculative draft tokens per step (0 to disable; defaults to 7 with --draft, else 3)")
+    ap.add_argument("--mtp-vocab", type=int, default=None,
+                    help="Draft shortlist vocabulary size (0 for full vocab; defaults to 0 with --draft, else 65536)")
     args = ap.parse_args()
     try:
         os.nice(10)
@@ -876,7 +1161,7 @@ def main():
         pass
     Handler.model = Model(args)
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
-    sys.stderr.write(f"serving {args.name} on http://{args.host}:{args.port}/v1\n")
+    sys.stderr.write(f"serving {Handler.model.name} on http://{args.host}:{args.port}/v1\n")
     srv.serve_forever()
 
 

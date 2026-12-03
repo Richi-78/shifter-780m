@@ -388,6 +388,28 @@ void DsparkEngine::load_last_taps(const std::vector<float> &in) {
   gpu_.upload(lastTaps_, 0, in.data(), bytes);
 }
 
+uint64_t DsparkEngine::kv_snapshot_bytes(uint32_t pos) const {
+  return uint64_t(cfg_.layers) * 2ull * cfg_.kvHeads * pos * cfg_.headDim * 2ull;
+}
+
+void DsparkEngine::record_snapshot_kv(uint32_t pos, const vk::Buffer &dst) const {
+  if (pos == 0u) return;
+  const uint32_t nSlices = cfg_.layers * 2u * cfg_.kvHeads;
+  const uint64_t sliceStride = uint64_t(capacity_) * cfg_.headDim * 2ull;
+  const uint64_t sliceBytes = uint64_t(pos) * cfg_.headDim * 2ull;
+  for (uint32_t s = 0; s < nSlices; ++s)
+    gpu_.copy(kvCache_, uint64_t(s) * sliceStride, dst, uint64_t(s) * sliceBytes, sliceBytes);
+}
+
+void DsparkEngine::record_restore_kv(uint32_t pos, const vk::Buffer &src) {
+  if (pos == 0u) return;
+  const uint32_t nSlices = cfg_.layers * 2u * cfg_.kvHeads;
+  const uint64_t sliceStride = uint64_t(capacity_) * cfg_.headDim * 2ull;
+  const uint64_t sliceBytes = uint64_t(pos) * cfg_.headDim * 2ull;
+  for (uint32_t s = 0; s < nSlices; ++s)
+    gpu_.copy(src, uint64_t(s) * sliceBytes, kvCache_, uint64_t(s) * sliceStride, sliceBytes);
+}
+
 void DsparkEngine::stamp(const char *what) {
   if (!timing_) return;
   gpu_.write_ts(uint32_t(stamps_.size()));

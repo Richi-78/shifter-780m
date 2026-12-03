@@ -52,6 +52,9 @@ class DsparkEngine {
 
   void save_last_taps(std::vector<float> &out) const;
   void load_last_taps(const std::vector<float> &in);
+  uint64_t kv_snapshot_bytes(uint32_t pos) const;
+  void record_snapshot_kv(uint32_t pos, const vk::Buffer &dst) const;
+  void record_restore_kv(uint32_t pos, const vk::Buffer &src);
 
   // Draft `K` tokens (1 <= K <= block_size - 1) from `anchorTok` at `pos0` given its raw target embedding.
   std::vector<uint32_t> draft_block(uint32_t anchorTok, const float *anchorEmb, uint32_t pos0,

@@ -225,6 +225,7 @@ private:
   struct Snapshot {
     vk::Buffer state;
     vk::Buffer kv;
+    vk::Buffer dsparkKv;
     uint32_t pos = 0;
     bool hasKv = false;
     std::vector<float> logits;
