@@ -1,0 +1,58 @@
+#version 460
+// Pass-2 argmax + global softmax peak probability over numWg partials (writes 8 B to outPair).
+// Grid: (1), local_size_x = 256.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t wgVal, wgSum, wgIdx, outPair;
+  uint numWg;
+} p;
+
+shared float sv[8];
+shared uint si[8];
+shared float ss[8];
+shared float gmShared;
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+
+  float v = (tid < p.numWg) ? F32(p.wgVal).v[tid] : -1e30;
+  uint idx = (tid < p.numWg) ? U32(p.wgIdx).v[tid] : 0u;
+  float smax = subgroupMax(v);
+  uvec4 bm = subgroupBallot(v == smax);
+  uint sidx = subgroupBroadcast(idx, subgroupBallotFindLSB(bm));
+
+  if (lane == 0u) {
+    sv[sg] = smax;
+    si[sg] = sidx;
+  }
+  barrier();
+
+  uint gIdx = 0u;
+  if (sg == 0u) {
+    float lv = (lane < 8u) ? sv[lane] : -1e30;
+    uint li = (lane < 8u) ? si[lane] : 0u;
+    float gm = subgroupMax(lv);
+    uvec4 b = subgroupBallot(lv == gm);
+    gIdx = subgroupBroadcast(li, subgroupBallotFindLSB(b));
+    if (lane == 0u) gmShared = gm;
+  }
+  barrier();
+
+  float gm = gmShared;
+  float sumE = (tid < p.numWg) ? (F32(p.wgSum).v[tid] * exp(v - gm)) : 0.0;
+  float ws = subgroupAdd(sumE);
+  if (lane == 0u) ss[sg] = ws;
+  barrier();
+
+  if (sg == 0u) {
+    float ls = (lane < 8u) ? ss[lane] : 0.0;
+    float tot = subgroupAdd(ls);
+    if (lane == 0u) {
+      U32(p.outPair).v[0] = gIdx;
+      F32(p.outPair).v[1] = (tot > 0.0) ? (1.0 / tot) : 0.0;
+    }
+  }
+}

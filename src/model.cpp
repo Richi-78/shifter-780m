@@ -35,6 +35,8 @@ struct CombineMoePush { uint64_t x, yd, ys, wts, pos; uint32_t n, K; };
 struct ConvBPush { uint64_t x, w, ring, y, ringOut; uint32_t C, qkHeads, dk, T, xStride; float eps; };
 struct RecBPush { uint64_t qkv, ab, alog, dtb, state, out, normW, gate; uint32_t qkHeads, vHeads, T, C; float eps; };
 struct MtpPrepPush { uint64_t emb, hid, embW, hidW, out; uint32_t H, swapOrder; float eps; };
+struct MtpArgmaxP1Push { uint64_t logits, wgVal, wgSum, wgIdx; uint32_t N, stride; };
+struct MtpArgmaxP2Push { uint64_t wgVal, wgSum, wgIdx, outPair; uint32_t numWg; };
 struct GemvI8BPush { uint64_t w, a8, scaleOut, out; uint32_t K, rows, a8Stride, outStride; };
 struct GemvSqBPush { uint64_t w, a8, scaleOut, out, actExp, cntBuf, offBuf; uint32_t K, rowsPerExpert, a8Stride, outStride, T; };
 struct RecSPush { uint64_t qkv, ab, alog, dtb, stateIn, stateOut, out, normW, gate; uint32_t qkHeads, vHeads, T, C, gateStride; float eps; };
@@ -80,6 +82,8 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
           mk("gemv_sq", sizeof(GemvSqPush), {bits, lanes, 0u});
   pipe_["sq6_32_idx"] = mk("gemv_sq", sizeof(GemvSqPush), {6u, 32u, 1u});
   pipe_["mtp_prep"] = mk("mtp_prep", sizeof(MtpPrepPush));
+  pipe_["mtp_argmax_p1"] = mk("mtp_argmax_p1", sizeof(MtpArgmaxP1Push));
+  pipe_["mtp_argmax_p2"] = mk("mtp_argmax_p2", sizeof(MtpArgmaxP2Push));
   for (uint32_t bt = 2; bt <= 5; ++bt) {
     pipe_["gemv_i8_b" + std::to_string(bt)] = mk("gemv_i8_b", sizeof(GemvI8BPush), {bt});
     pipe_["attn_dec_b" + std::to_string(bt)] = mk("attn_dec_b", sizeof(AttnPush), {bt});
@@ -251,6 +255,9 @@ Model::~Model() {
   gpu_.free(io_);
   gpu_.free(batch_);
   gpu_.free(mtpShortlist_);
+  gpu_.free(mtpHeadCore_);
+  gpu_.free(mtpHeadScale_);
+  gpu_.free(mtpArgmaxBuf_);
   gpu_.free(specState_);
   gpu_.free(specGdnQkv_);
   gpu_.free(specGdnAb_);
@@ -349,7 +356,27 @@ void Model::upload_weights() {
       }
       mtpShortlist_ = gpu_.alloc(mtpVocabIds_.size() * 4, "mtp shortlist");
       gpu_.upload(mtpShortlist_, 0, mtpVocabIds_.data(), mtpVocabIds_.size() * 4);
+      const auto &hw = m.weight("text.output_head");
+      if (hw.codec == sq::Codec::SQ4 || hw.codec == sq::Codec::SQ5 || hw.codec == sq::Codec::SQ6) {
+        sq::Bytes hwCore = m.tensor(hw.core);
+        sq::Bytes hwScale = m.tensor(hw.outputScale);
+        uint64_t rowBytes = hwCore.size / m.config().vocab;
+        std::vector<uint8_t> packedCore(mtpVocabIds_.size() * rowBytes);
+        std::vector<uint16_t> packedScale(mtpVocabIds_.size());
+        const uint16_t *srcScale = reinterpret_cast<const uint16_t *>(hwScale.data);
+        for (size_t r = 0; r < mtpVocabIds_.size(); ++r) {
+          uint32_t id = mtpVocabIds_[r];
+          std::memcpy(packedCore.data() + r * rowBytes, hwCore.data + uint64_t(id) * rowBytes, rowBytes);
+          packedScale[r] = srcScale[id];
+        }
+        mtpHeadCore_ = gpu_.alloc(packedCore.size(), "mtp head core");
+        mtpHeadScale_ = gpu_.alloc(packedScale.size() * 2, "mtp head scale");
+        gpu_.upload(mtpHeadCore_, 0, packedCore.data(), packedCore.size());
+        gpu_.upload(mtpHeadScale_, 0, packedScale.data(), packedScale.size() * 2);
+      }
     }
+    // Partial buffer for GPU argmax+softmax (256 * 3 * 4 B + 64 B pair)
+    mtpArgmaxBuf_ = gpu_.alloc(4096, "mtp argmax");
   }
   // Place tensors in arenas of up to 1 GiB (exportable for HSA when A4 is on),
   // first-fit decreasing so little of each arena is left unused.
@@ -785,8 +812,8 @@ void Model::record_mtp_kv_single(uint64_t embAddr, uint64_t hidAddr, uint32_t mt
   gpu_.barrier();
 }
 
-std::vector<float> Model::mtp_draft(uint32_t token, uint32_t mtpPos, bool useChainHidden,
-                                    bool useShortlist) {
+void Model::mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useChainHidden,
+                              bool useShortlist, bool gpuArgmax) {
   if (!mtpEnabled_)
     throw sq::Error("mtp_draft called with MTP disabled");
   if (mtpPos >= opt_.capacity)
@@ -805,6 +832,8 @@ std::vector<float> Model::mtp_draft(uint32_t token, uint32_t mtpPos, bool useCha
   ensure_kv(mtpPos + 1);
 
   gpu_.begin();
+  stamps_.clear();
+  stamp("start");
   gpu_.copy(io_, 0, scratch_, off_["mtp_emb"], H * 4);
   gpu_.barrier();
 
@@ -813,10 +842,12 @@ std::vector<float> Model::mtp_draft(uint32_t token, uint32_t mtpPos, bool useCha
                  addr(ck_.param_tensor("mtp/hidden_norm")), R("mtp_cat"), H, 0u, c.eps};
   gpu_.dispatch(pipe_["mtp_prep"], mp, 1);
   gpu_.barrier();
+  stamp("mtp.prep");
   record_linear("mtp.input_projection", R("mtp_cat"), R("x"), 0);
   gpu_.barrier();
   record_norm(R("x"), "mtp/layers/0/input_norm", R("xn"), H, 1, true);
   gpu_.barrier();
+  stamp("mtp.in");
 
   uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2;
   uint64_t kc = kv_.address + uint64_t(mtpKvLayer_) * 2 * kvBytes, vc = kc + kvBytes;
@@ -827,6 +858,7 @@ std::vector<float> Model::mtp_draft(uint32_t token, uint32_t mtpPos, bool useCha
               c.heads, c.kvHeads, mtpPos, opt_.capacity, c.rotaryDim, 0, c.eps, c.ropeTheta};
   gpu_.dispatch(pipe_["attn_prep"], pp, c.heads + 2 * c.kvHeads);
   gpu_.barrier();
+  stamp("mtp.attn_in");
   uint32_t n = mtpPos + 1, chunks = (n + AttnChunk - 1) / AttnChunk;
   AttnPush at{R("q"), kc, vc, R("part"), c.heads, c.kvHeads, n, opt_.capacity, chunks};
   gpu_.dispatch(pipe_["attn_dec"], at, c.kvHeads, chunks);
@@ -835,6 +867,7 @@ std::vector<float> Model::mtp_draft(uint32_t token, uint32_t mtpPos, bool useCha
                chunks, n, 0, c.heads, AttnChunk};
   gpu_.dispatch(pipe_["attn_merge"], mg, c.heads);
   gpu_.barrier();
+  stamp("mtp.attn_core");
   record_linear("mtp.layers.0.attention.output", R("attn_o"), R("tmp"), 0);
   gpu_.barrier();
 
@@ -842,6 +875,7 @@ std::vector<float> Model::mtp_draft(uint32_t token, uint32_t mtpPos, bool useCha
                      R("xn"), H, 1, c.eps};
   gpu_.dispatch(pipe_["combine_norm"], cn, 1);
   gpu_.barrier();
+  stamp("mtp.attn_out");
 
   Bf16Push rt{addr("mtp.layers.0.moe.router"), R("xn"), R("rlog"), H, c.experts + 1};
   gpu_.dispatch(pipe_["gemv_bf16"], rt, (c.experts + 1 + 3) / 4);
@@ -849,6 +883,7 @@ std::vector<float> Model::mtp_draft(uint32_t token, uint32_t mtpPos, bool useCha
   TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E};
   gpu_.dispatch(pipe_["topk"], tk, 1);
   gpu_.barrier();
+  stamp("mtp.router");
 
   const sq::Weight &gw = ck_.weight("mtp.layers.0.moe.experts.0.gate");
   const sq::Weight &dw = ck_.weight("mtp.layers.0.moe.experts.0.down");
@@ -858,27 +893,37 @@ std::vector<float> Model::mtp_draft(uint32_t token, uint32_t mtpPos, bool useCha
                scale_map(gw));
   record_linear_quant(sg, R("xn"), E);
   gpu_.barrier();
+  stamp("mtp.moe_q1");
   record_expert_gemv(gw, S + off_["a8"], R("gu"), 2 * F, E);
   record_linear_gemv(sg, R("gu") + uint64_t(E) * 2 * F * 4, E);
   gpu_.barrier();
+  stamp("mtp.moe_gu");
   record_quant(R("gu"), addr(dw.signs), addr(dw.inputScale), R("sel"), F, 2 * F, 0, 0, E,
                scale_map(dw), true);
   record_linear_quant(sd, R("gu") + uint64_t(E) * 2 * F * 4, E, true);
   gpu_.barrier();
+  stamp("mtp.moe_q2");
   record_expert_gemv(dw, S + off_["a8"], R("yd"), H, E);
   record_linear_gemv(sd, R("yd") + uint64_t(E) * H * 4, E);
   gpu_.barrier();
+  stamp("mtp.moe_dn");
 
   CombineMoeNormPush cb{R("x"), R("yd"), 0, R("wts"), 0,
                         addr(ck_.param_tensor("mtp/final_norm")), R("xn"), H, E, c.eps};
   gpu_.dispatch(pipe_["combine_moe_norm"], cb, 1);
   gpu_.barrier();
   gpu_.copy(scratch_, off_["xn"], scratch_, off_["mtp_chain_h"], H * 4);
+  stamp("mtp.combine");
 
   const sq::Weight &hw = ck_.weight("text.output_head");
   record_quant(R("xn"), addr(hw.signs), addr(hw.inputScale), 0, H, 0, 0, 0, 1);
   gpu_.barrier();
-  if (doShort) {
+  stamp("mtp.head_q");
+  if (doShort && mtpHeadCore_.buffer) {
+    GemvSqPush hd{mtpHeadCore_.address, S + off_["a8"], mtpHeadScale_.address,
+                  io_.address + ioLogitsOff_, 0, H, outRows, A8Stride, 0};
+    gpu_.dispatch(sq_pipe(hw), hd, outRows / 4, 1);
+  } else if (doShort) {
     GemvSqPush hd{addr(hw.core), S + off_["a8"], addr(hw.outputScale), io_.address + ioLogitsOff_,
                   mtpShortlist_.address, H, outRows, A8Stride, 0};
     gpu_.dispatch(pipe_["sq6_32_idx"], hd, outRows / 4, 1);
@@ -887,13 +932,58 @@ std::vector<float> Model::mtp_draft(uint32_t token, uint32_t mtpPos, bool useCha
                   0, H, outRows, A8Stride, 0};
     gpu_.dispatch(sq_pipe(hw), hd, outRows / 4, 1);
   }
-  gpu_.host_barrier();
+  if (gpuArgmax) {
+    gpu_.barrier();
+    stamp("mtp.head");
+    uint32_t numWg = std::min<uint32_t>(256u, (outRows + 255u) / 256u);
+    uint64_t A = mtpArgmaxBuf_.address;
+    gpu_.dispatch(pipe_["mtp_argmax_p1"],
+                  MtpArgmaxP1Push{io_.address + ioLogitsOff_, A, A + 1024ull, A + 2048ull,
+                                  outRows, numWg * 256u},
+                  numWg);
+    gpu_.barrier();
+    gpu_.dispatch(pipe_["mtp_argmax_p2"],
+                  MtpArgmaxP2Push{A, A + 1024ull, A + 2048ull, A + 3072ull, numWg}, 1u);
+    gpu_.barrier();
+    gpu_.copy(mtpArgmaxBuf_, 3072ull, io_, ioLogitsOff_, 8ull);
+    gpu_.host_barrier();
+    stamp("mtp.argmax");
+  } else {
+    gpu_.host_barrier();
+    stamp("mtp.head");
+  }
   gpu_.submit_wait();
+  if (opt_.timing && !stamps_.empty()) {
+    auto ts = gpu_.read_ts(uint32_t(stamps_.size()));
+    timing_.clear();
+    for (std::size_t k = 1; k < stamps_.size(); ++k) timing_[stamps_[k]] += (ts[k] - ts[k - 1]) / 1e6;
+    timing_["total"] = ts.back() / 1e6;
+  }
+}
 
+std::vector<float> Model::mtp_draft(uint32_t token, uint32_t mtpPos, bool useChainHidden,
+                                    bool useShortlist) {
+  mtp_draft_forward(token, mtpPos, useChainHidden, useShortlist, false);
+  const auto &c = ck_.config();
+  const bool doShort = useShortlist && !mtpVocabIds_.empty();
+  const uint32_t outRows = doShort ? uint32_t(mtpVocabIds_.size()) : c.vocab;
   std::vector<float> logits(outRows);
   std::memcpy(logits.data(), static_cast<const char *>(io_.map) + ioLogitsOff_,
               uint64_t(outRows) * 4);
   return logits;
+}
+
+uint32_t Model::mtp_draft_greedy(uint32_t token, uint32_t mtpPos, bool useChainHidden,
+                                 bool useShortlist, float *peakOut) {
+  mtp_draft_forward(token, mtpPos, useChainHidden, useShortlist, true);
+  struct Pair {
+    uint32_t idx;
+    float peak;
+  } res{};
+  std::memcpy(&res, static_cast<const char *>(io_.map) + ioLogitsOff_, sizeof(res));
+  if (peakOut) *peakOut = res.peak;
+  const bool doShort = useShortlist && !mtpVocabIds_.empty();
+  return doShort ? mtpVocabIds_[res.idx] : res.idx;
 }
 
 void Model::snapshot(uint32_t slot, bool saveKv) {

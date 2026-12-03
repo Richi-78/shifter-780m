@@ -1,0 +1,71 @@
+#version 460
+// Pass-1 argmax + per-WG softmax normalization over N logits:
+// Grid: (min(256, ceil(N/256))), local_size_x = 256.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t logits, wgVal, wgSum, wgIdx;
+  uint N, stride;
+} p;
+
+shared float sVal[8];
+shared uint sIdx[8];
+shared float sSum[8];
+shared float wMaxShared;
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint wg = gl_WorkGroupID.x;
+  uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+
+  float bestV = -1e30;
+  uint bestI = 0u;
+  F32 L = F32(p.logits);
+  for (uint i = wg * 256u + tid; i < p.N; i += p.stride) {
+    float v = L.v[i];
+    if (v > bestV) {
+      bestV = v;
+      bestI = i;
+    }
+  }
+
+  float smax = subgroupMax(bestV);
+  uvec4 bm = subgroupBallot(bestV == smax);
+  uint sidx = subgroupBroadcast(bestI, subgroupBallotFindLSB(bm));
+  if (lane == 0u) {
+    sVal[sg] = smax;
+    sIdx[sg] = sidx;
+  }
+  barrier();
+
+  uint wIdx = 0u;
+  if (sg == 0u) {
+    float lv = (lane < 8u) ? sVal[lane] : -1e30;
+    uint li = (lane < 8u) ? sIdx[lane] : 0u;
+    float wm = subgroupMax(lv);
+    uvec4 gm = subgroupBallot(lv == wm);
+    wIdx = subgroupBroadcast(li, subgroupBallotFindLSB(gm));
+    if (lane == 0u) wMaxShared = wm;
+  }
+  barrier();
+
+  float wm = wMaxShared;
+  float sumE = 0.0;
+  for (uint i = wg * 256u + tid; i < p.N; i += p.stride) {
+    sumE += exp(L.v[i] - wm);
+  }
+  float ws = subgroupAdd(sumE);
+  if (lane == 0u) sSum[sg] = ws;
+  barrier();
+
+  if (sg == 0u) {
+    float ls = (lane < 8u) ? sSum[lane] : 0.0;
+    float tot = subgroupAdd(ls);
+    if (lane == 0u) {
+      F32(p.wgVal).v[wg] = wm;
+      F32(p.wgSum).v[wg] = tot;
+      U32(p.wgIdx).v[wg] = wIdx;
+    }
+  }
+}

@@ -179,6 +179,25 @@ int serve_stdio(Model &m) {
             draftSeen.insert(dtok);
             if (stop.count(dtok)) break;
           }
+        } else if (sp.temperature <= 0.f && sp.presence == 0.f && sp.repetition == 1.0f) {
+          for (uint32_t d = 0; d < K; ++d) {
+            float peak = 1.0f;
+            uint32_t dtok = m.mtp_draft_greedy(cur, m.position() - 1 + d, d > 0, useShort,
+                                               useConf ? &peak : nullptr);
+            if (useConf) {
+              cumConf *= peak;
+              float dropThr = (d == 0) ? specConf[2] : specConf[1];
+              if (dropThr > 0.f && cumConf < dropThr) break;
+            }
+            SparseDist q;
+            q.items.emplace_back(dtok, 1.0);
+            draftDists.push_back(std::move(q));
+            batch.push_back(dtok);
+            draftSeen.insert(dtok);
+            cur = dtok;
+            if (stop.count(dtok)) break;
+            if (useConf && specConf[0] > 0.f && cumConf < specConf[0]) break;
+          }
         } else {
           for (uint32_t d = 0; d < K; ++d) {
             auto dl = m.mtp_draft(cur, m.position() - 1 + d, d > 0, useShort);

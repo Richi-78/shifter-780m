@@ -70,6 +70,8 @@ public:
   // `mtp_chain_h` with the post-final_norm hidden state for chaining.
   std::vector<float> mtp_draft(uint32_t token, uint32_t mtpPos, bool useChainHidden,
                                bool useShortlist);
+  uint32_t mtp_draft_greedy(uint32_t token, uint32_t mtpPos, bool useChainHidden,
+                            bool useShortlist, float *peakOut = nullptr);
   // Small-batch speculative verification (2 <= tokens.size() <= MaxVerify):
   // snapshots GDN state, runs all tokens in one GPU submission, returns all T
   // full-vocab logit vectors without advancing pos_. Follow with verify_commit.
@@ -102,6 +104,8 @@ private:
   struct Seg;
   uint64_t addr(const std::string &tensor);
   void upload_weights();
+  void mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useChainHidden,
+                         bool useShortlist, bool gpuArgmax);
   void record_layer(uint32_t layer, bool normDone = false, uint64_t nextNormW = 0);
   void record_linear(const std::string &weight, uint64_t in, uint64_t out, uint32_t slotBase);
   void record_linear_quant(const sq::Weight &w, uint64_t in, uint32_t slotBase, bool swiglu = false);
@@ -200,7 +204,7 @@ private:
 #endif
   std::map<std::string, vk::Buffer> scaleMaps_; // expert -> input-scale row
   vk::Buffer scratch_, state_, kv_, io_, batch_;
-  vk::Buffer mtpShortlist_;
+  vk::Buffer mtpShortlist_, mtpHeadCore_, mtpHeadScale_, mtpArgmaxBuf_;
   vk::Buffer specState_, specGdnQkv_, specGdnAb_, specHiddens_, specTaps_;
   uint32_t lastVerifyT_ = 0;
   std::vector<uint32_t> mtpVocabIds_;

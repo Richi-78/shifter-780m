@@ -34,13 +34,18 @@ void main() {
   uint kvh = gl_WorkGroupID.x, chunk = gl_WorkGroupID.y, t = gl_LocalInvocationID.x;
   uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
 
-  // Each lane holds its 8 Q dims in FP32 registers for all G = 8 query heads.
-  vec4 qa[G], qb[G];
-  [[unroll]] for (uint h = 0; h < G; ++h) {
-    F4 Q4 = F4(p.q + uint64_t((kvh * G + h) * 256u + lane * 8u) * 4u);
-    qa[h] = Q4.v[0];
-    qb[h] = Q4.v[1];
+  // Stage FP32 Q once per WG into os[h][d*32 + lane] (bank-conflict-free, frees 56 VGPRs -> 16 waves/SIMD).
+  if (sg == 0u) {
+    [[unroll]] for (uint h = 0; h < G; ++h) {
+      F4 Q4 = F4(p.q + uint64_t((kvh * G + h) * 256u + lane * 8u) * 4u);
+      vec4 a = Q4.v[0], b = Q4.v[1];
+      os[h][0u * 32u + lane] = a.x; os[h][1u * 32u + lane] = a.y;
+      os[h][2u * 32u + lane] = a.z; os[h][3u * 32u + lane] = a.w;
+      os[h][4u * 32u + lane] = b.x; os[h][5u * 32u + lane] = b.y;
+      os[h][6u * 32u + lane] = b.z; os[h][7u * 32u + lane] = b.w;
+    }
   }
+  barrier();
 
   F16V8 K = F16V8(p.kcache + uint64_t(kvh) * p.capacity * 512);
   float mySc[G];
@@ -54,19 +59,23 @@ void main() {
       uint pos = pos0 + p0 + u;
       if (pos < p.n) k[u] = K.v[pos * 32u + lane];
     }
-    [[unroll]] for (uint u = 0; u < 4u; ++u) {
-      uint pos = pos0 + p0 + u;
-      if (pos < p.n) {
-        f16vec4 ka = k[u].a, kb = k[u].b;
-        [[unroll]] for (uint h = 0; h < G; ++h) {
-          float s = fma(qa[h].x, float(ka.x), 0.0);
-          s = fma(qa[h].y, float(ka.y), s);
-          s = fma(qa[h].z, float(ka.z), s);
-          s = fma(qa[h].w, float(ka.w), s);
-          s = fma(qb[h].x, float(kb.x), s);
-          s = fma(qb[h].y, float(kb.y), s);
-          s = fma(qb[h].z, float(kb.z), s);
-          s = fma(qb[h].w, float(kb.w), s);
+    for (uint h = 0u; h < G; ++h) {
+      float q0 = os[h][0u * 32u + lane], q1 = os[h][1u * 32u + lane];
+      float q2 = os[h][2u * 32u + lane], q3 = os[h][3u * 32u + lane];
+      float q4 = os[h][4u * 32u + lane], q5 = os[h][5u * 32u + lane];
+      float q6 = os[h][6u * 32u + lane], q7 = os[h][7u * 32u + lane];
+      [[unroll]] for (uint u = 0; u < 4u; ++u) {
+        uint pos = pos0 + p0 + u;
+        if (pos < p.n) {
+          f16vec4 ka = k[u].a, kb = k[u].b;
+          float s = fma(q0, float(ka.x), 0.0);
+          s = fma(q1, float(ka.y), s);
+          s = fma(q2, float(ka.z), s);
+          s = fma(q3, float(ka.w), s);
+          s = fma(q4, float(kb.x), s);
+          s = fma(q5, float(kb.y), s);
+          s = fma(q6, float(kb.z), s);
+          s = fma(q7, float(kb.w), s);
           s = subgroupAdd(s) * scale2;
           if (lane == p0 + u) mySc[h] = s;
         }

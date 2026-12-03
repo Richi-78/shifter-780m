@@ -230,10 +230,9 @@ int main(int argc, char **argv) try {
     const auto &sl = m.mtp_shortlist();
     auto draft_tok = [&](uint32_t token, uint32_t mtpPos, bool chain, bool useShort, double &msOut) -> uint32_t {
       auto dt0 = std::chrono::steady_clock::now();
-      auto dl = m.mtp_draft(token, mtpPos, chain, useShort);
+      uint32_t tokOut = m.mtp_draft_greedy(token, mtpPos, chain, useShort);
       msOut = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dt0).count();
-      uint32_t idx = argmax(dl);
-      return (useShort && !sl.empty()) ? sl[idx] : idx;
+      return tokOut;
     };
     uint32_t cur = argmax(m.current_logits());
     if (m.dspark_enabled()) {
@@ -289,11 +288,16 @@ int main(int argc, char **argv) try {
     std::vector<uint32_t> mainToks{cur};
     std::vector<uint32_t> d1Full, d1Short, d2Short, d3Short;
     double msFull = 0, msShort = 0;
+    std::map<std::string, double> fullAcc, shortAcc;
     for (int g = 0; g < ngen; ++g) {
       uint32_t mp = m.position() - 1;
       double mf = 0, ms1 = 0, ms2 = 0, ms3 = 0;
       uint32_t p1f = draft_tok(cur, mp, false, false, mf);
+      if (o.timing)
+        for (auto &[k, v] : m.last_timing()) fullAcc[k] += v;
       uint32_t p1s = draft_tok(cur, mp, false, true, ms1);
+      if (o.timing)
+        for (auto &[k, v] : m.last_timing()) shortAcc[k] += v;
       uint32_t p2s = draft_tok(p1s, mp + 1, true, true, ms2);
       uint32_t p3s = draft_tok(p2s, mp + 2, true, true, ms3);
       msFull += mf;
@@ -327,6 +331,11 @@ int main(int argc, char **argv) try {
                 hit2s, std::max(1, ngen - 1), 100.0 * hit2s / std::max(1, ngen - 1),
                 hit3s, std::max(1, ngen - 2), 100.0 * hit3s / std::max(1, ngen - 2),
                 expAcc3 / ngen);
+    if (o.timing) {
+      std::fprintf(stderr, "qwen mtp avg timing (%d drafts, short vs full):\n", ngen);
+      for (auto &[k, v] : shortAcc)
+        std::fprintf(stderr, "   %-14s %8.3f ms (full %8.3f ms)\n", k.c_str(), v / ngen, fullAcc[k] / ngen);
+    }
     return 0;
   }
   if (checkVerify) {
@@ -443,11 +452,11 @@ int main(int argc, char **argv) try {
         const bool useConf = specConf[0] > 0.f || specConf[1] > 0.f || specConf[2] > 0.f;
         float cumConf = 1.0f;
         for (uint32_t d = 0; d < K; ++d) {
-          auto dl = m.mtp_draft(cur, m.position() - 1 + d, d > 0, useShort);
-          uint32_t idx = argmax(dl);
-          uint32_t dtok = useShort ? sl[idx] : idx;
+          float peak = 1.0f;
+          uint32_t dtok = m.mtp_draft_greedy(cur, m.position() - 1 + d, d > 0, useShort,
+                                             useConf ? &peak : nullptr);
           if (useConf) {
-            cumConf *= eng::draft_confidence(dl);
+            cumConf *= peak;
             float dropThr = (d == 0) ? specConf[2] : specConf[1];
             if (dropThr > 0.f && cumConf < dropThr) break;
             batch.push_back(dtok);
