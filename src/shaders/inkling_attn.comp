@@ -1,0 +1,155 @@
+#version 460
+// Inkling split-K GQA attention (hd = 128, G = 3 query heads per KV head):
+// includes relative-position bias (rel_bias[b_idx] . R[h]), per-head sink logit,
+// causal masking, and optional sliding window.
+// Grid: (nkv, chunks, T); local_size_x = 256 (8 waves x 16 key rows per chunk = 128 keys).
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer F16V4 { f16vec4 v[]; };
+layout(push_constant, scalar) uniform P {
+  uint64_t q, r, sinks, relBias, kcache, vcache, part;
+  uint nh, nkv, pos0, capacity, chunks, swa, extent, chunk0;
+} p;
+
+const uint G = 3;
+const uint CHUNK = 128;
+const float LOG2E = 1.4426950408889634;
+const float LN2 = 0.6931471805599453;
+
+shared float pr[G][CHUNK];
+shared float red[G][8];
+shared float os[8][G][128];
+
+void main() {
+  uint kvh = gl_WorkGroupID.x, localChunk = gl_WorkGroupID.y, chunk = localChunk + p.chunk0, tok = gl_WorkGroupID.z;
+  uint t = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  uint qpos = p.pos0 + tok;
+  uint pStart = (p.swa > 0u && qpos + 1u > p.swa) ? (qpos + 1u - p.swa) : 0u;
+  uint pEnd = qpos + 1u;
+  uint cStart = chunk * CHUNK;
+  uint cEnd = cStart + CHUNK;
+  uint64_t partStride = uint64_t(p.chunks) * 130u;
+
+  if (cEnd <= pStart || cStart >= pEnd) {
+    if (t < G) {
+      F32 part = F32(p.part + (uint64_t(tok) * p.nh + kvh * G + t) * partStride * 4u);
+      part.v[localChunk * 130u + 0u] = -1e30;
+      part.v[localChunk * 130u + 1u] = 0.0;
+    }
+    return;
+  }
+
+  vec4 qv[G];
+  float rv[G], sk[G];
+  const float invSqrt128 = inversesqrt(128.0);
+  [[unroll]] for (uint h = 0; h < G; ++h) {
+    uint gh = kvh * G + h;
+    qv[h] = F4(p.q + (uint64_t(tok) * p.nh + gh) * 512u).v[lane] * invSqrt128;
+    rv[h] = (lane < 16u) ? F32(p.r + (uint64_t(tok) * p.nh + gh) * 64u).v[lane] : 0.0;
+    sk[h] = F32(p.sinks + uint64_t(tok) * p.nh * 4u).v[gh];
+  }
+
+  F16V4 K = F16V4(p.kcache + uint64_t(kvh) * p.capacity * 256u);
+  float mySc[G];
+  [[unroll]] for (uint h = 0; h < G; ++h) mySc[h] = -1e30;
+  uint pos0 = cStart + sg * 16u;
+
+  for (uint u0 = 0; u0 < 16u; u0 += 4u) {
+    f16vec4 kv[4];
+    float rb[4];
+    [[unroll]] for (uint j = 0; j < 4u; ++j) {
+      uint kpos = pos0 + u0 + j;
+      if (kpos >= pStart && kpos < pEnd) {
+        kv[j] = K.v[kpos * 32u + lane];
+        uint dist = qpos - kpos;
+        uint bidx = dist < p.extent ? dist : p.extent;
+        rb[j] = (lane < 16u) ? F32(p.relBias + uint64_t(bidx) * 64u).v[lane] : 0.0;
+      }
+    }
+    [[unroll]] for (uint j = 0; j < 4u; ++j) {
+      uint kpos = pos0 + u0 + j;
+      if (kpos >= pStart && kpos < pEnd) {
+        [[unroll]] for (uint h = 0; h < G; ++h) {
+          float part = dot(qv[h], vec4(kv[j])) + rb[j] * rv[h];
+          float s = (subgroupAdd(part) - sk[h]) * LOG2E;
+          if (lane == 0u) {
+            pr[h][sg * 16u + u0 + j] = s;
+            mySc[h] = max(mySc[h], s);
+          }
+        }
+      } else if (lane == 0u) {
+        [[unroll]] for (uint h = 0; h < G; ++h) pr[h][sg * 16u + u0 + j] = -1e30;
+      }
+    }
+  }
+  [[unroll]] for (uint h = 0; h < G; ++h)
+    if (lane == 0u) red[h][sg] = mySc[h];
+  barrier();
+
+  float m[G], ls[G];
+  [[unroll]] for (uint h = 0; h < G; ++h) {
+    float mh = -1e30;
+    for (uint s = 0; s < 8u; ++s) mh = max(mh, red[h][s]);
+    m[h] = mh;
+  }
+  if (t < CHUNK) {
+    uint kpos = cStart + t;
+    bool valid = (kpos >= pStart && kpos < pEnd);
+    [[unroll]] for (uint h = 0; h < G; ++h) {
+      float w = valid ? exp2(pr[h][t] - m[h]) : 0.0;
+      pr[h][t] = w;
+      float ws = subgroupAdd(w);
+      if (subgroupElect()) red[h][sg] = ws;
+    }
+  } else if (subgroupElect()) {
+    [[unroll]] for (uint h = 0; h < G; ++h) red[h][sg] = 0.0;
+  }
+  barrier();
+
+  [[unroll]] for (uint h = 0; h < G; ++h) {
+    float s = 0.0;
+    for (uint w = 0; w < 4u; ++w) s += red[h][w];
+    ls[h] = s;
+  }
+
+  F16V4 V = F16V4(p.vcache + uint64_t(kvh) * p.capacity * 256u);
+  vec4 ov[G];
+  [[unroll]] for (uint h = 0; h < G; ++h) ov[h] = vec4(0.0);
+  for (uint u0 = 0; u0 < 16u; u0 += 4u) {
+    f16vec4 vv[4];
+    [[unroll]] for (uint j = 0; j < 4u; ++j) {
+      uint kpos = pos0 + u0 + j;
+      if (kpos >= pStart && kpos < pEnd) vv[j] = V.v[kpos * 32u + lane];
+    }
+    [[unroll]] for (uint j = 0; j < 4u; ++j) {
+      uint kpos = pos0 + u0 + j;
+      if (kpos >= pStart && kpos < pEnd) {
+        [[unroll]] for (uint h = 0; h < G; ++h) {
+          float w = pr[h][sg * 16u + u0 + j];
+          ov[h] = fma(vec4(w), vec4(vv[j]), ov[h]);
+        }
+      }
+    }
+  }
+  [[unroll]] for (uint h = 0; h < G; ++h) {
+    os[sg][h][lane * 4u + 0u] = ov[h].x;
+    os[sg][h][lane * 4u + 1u] = ov[h].y;
+    os[sg][h][lane * 4u + 2u] = ov[h].z;
+    os[sg][h][lane * 4u + 3u] = ov[h].w;
+  }
+  barrier();
+  if (t < 128u) {
+    [[unroll]] for (uint h = 0; h < G; ++h) {
+      uint gh = kvh * G + h;
+      F32 part = F32(p.part + (uint64_t(tok) * p.nh + gh) * partStride * 4u);
+      if (t == 0u) {
+        part.v[localChunk * 130u + 0u] = m[h] * LN2;
+        part.v[localChunk * 130u + 1u] = ls[h];
+      }
+      float sum = 0.0;
+      [[unroll]] for (uint s = 0; s < 8u; ++s) sum += os[s][h][t];
+      part.v[localChunk * 130u + 2u + t] = sum;
+    }
+  }
+}

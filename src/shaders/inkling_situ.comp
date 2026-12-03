@@ -1,0 +1,18 @@
+#version 460
+// Inkling SiTU activation on gate+up expert outputs ([slots][2*F] -> [slots][F]):
+//   act = (beta * tanh(gate / beta) * sigmoid(gate)) * (lb * tanh(up / lb))
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t gu, act;
+  uint F;
+  float beta, lb;
+} p;
+void main() {
+  uint f = gl_GlobalInvocationID.x, slot = gl_WorkGroupID.y;
+  if (f >= p.F) return;
+  float g = F32(p.gu + uint64_t(slot) * 2u * p.F * 4u).v[f];
+  float u = F32(p.gu + (uint64_t(slot) * 2u * p.F + p.F) * 4u).v[f];
+  float a = (p.beta * tanh(g / p.beta) * sigmoid(g)) * (p.lb * tanh(u / p.lb));
+  F32(p.act + uint64_t(slot) * p.F * 4u).v[f] = a;
+}

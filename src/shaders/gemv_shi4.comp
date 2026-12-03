@@ -59,30 +59,39 @@ void main() {
   V4 C = V4(p.w + g * (p.K / 2));
   U16 R = U16(p.corr + g * (p.K / 16));
   uint64_t a8 = p.a8 + uint64_t(slot) * p.a8Stride;
-  V2 X = V2(a8 + A8_CODES);
+  V4 X4 = V4(a8 + A8_CODES);
 
   int acc = 0;
   for (uint b = l; b < blocks; b += LANES) {
     uvec4 cw = C.v[b];
     uint rr = uint(R.v[b]);
+    uvec4 x0 = X4.v[b * 2u + 0u];
+    uvec4 x1 = X4.v[b * 2u + 1u];
     [[unroll]] for (uint gi = 0; gi < 4; ++gi) {
       uint word = cw[gi];
       uint rn = (rr >> (4 * gi)) & 15u;
       bool neg = rn >= 8u;
       uint rrep = splat_byte(rn | (neg ? 0xF0u : 0u));
-      uvec2 x = X.v[b * 4 + gi];
-      acc += dotPacked4x8EXT(int(shi4_bytes(spread(word), rrep, neg)), int(x.x)) +
-             dotPacked4x8EXT(int(shi4_bytes(spread(word >> 16), rrep, neg)), int(x.y));
+      uint xa = (gi == 0u) ? x0.x : (gi == 1u) ? x0.z : (gi == 2u) ? x1.x : x1.z;
+      uint xb = (gi == 0u) ? x0.y : (gi == 1u) ? x0.w : (gi == 2u) ? x1.y : x1.w;
+      acc += dotPacked4x8EXT(int(shi4_bytes(spread(word), rrep, neg)), int(xa)) +
+             dotPacked4x8EXT(int(shi4_bytes(spread(word >> 16), rrep, neg)), int(xb));
     }
   }
-  acc = LANES == 16 ? subgroupClusteredAdd(acc, 16) : subgroupAdd(acc);
+  acc = (LANES == 4u) ? subgroupClusteredAdd(acc, 4u)
+      : (LANES == 8u) ? subgroupClusteredAdd(acc, 8u)
+      : (LANES == 16u) ? subgroupClusteredAdd(acc, 16u)
+      : subgroupAdd(acc);
 
   uint n = U32(a8).v[1];
   float sparse = 0;
   if (n != 0) {
     for (uint j = l; j < n; j += LANES)
       sparse += float(weight_at(g, U32(a8).v[2 + j])) * F32(a8).v[34 + j];
-    sparse = LANES == 16 ? subgroupClusteredAdd(sparse, 16) : subgroupAdd(sparse);
+    sparse = (LANES == 4u) ? subgroupClusteredAdd(sparse, 4u)
+           : (LANES == 8u) ? subgroupClusteredAdd(sparse, 8u)
+           : (LANES == 16u) ? subgroupClusteredAdd(sparse, 16u)
+           : subgroupAdd(sparse);
   }
 
   if (l == 0) {

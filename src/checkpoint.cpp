@@ -41,7 +41,9 @@ namespace {
 Codec parse_codec(const std::string &s) {
   if (s == "bf16") return Codec::BF16;
   if (s == "fp32") return Codec::F32;
-  if (s == "int8-channel-v1" || s == "int8-channel-h512-v1") return Codec::I8;
+  if (s == "int8-channel-v1" || s == "int8-channel-h512-v1" || s == "int8-channel-h256-v1" ||
+      s == "int8-channel-h128-v1")
+    return Codec::I8;
   if (s == "sq4-g8-a1s1-v1") return Codec::SQ4;
   if (s == "sq5-g8-a1s1-v1") return Codec::SQ5;
   if (s == "sq6-g8-a1s1-v1") return Codec::SQ6;
@@ -140,7 +142,8 @@ void Checkpoint::parse_header() {
       c.skip_value(kind);
     }
   }
-  if (schema != "shifter-ggml-0.1" || profile != "qwen35-mapped-sq")
+  if (schema != "shifter-ggml-0.1" ||
+      (profile != "qwen35-mapped-sq" && profile != "inkling2-mapped-sq"))
     throw Error("unsupported Shifter profile '" + profile + "' / schema '" + schema + "'");
   for (uint64_t i = 0; i < nt; ++i) {
     auto name = c.str();
@@ -156,31 +159,61 @@ void Checkpoint::parse_header() {
 
 void Checkpoint::parse_map(const std::string &text) {
   json m = json::parse(text);
-  if (m["contract"]["format_version"] != "ggml-qwen35-mapped-0.1" ||
+  const std::string fmt = m["contract"]["format_version"];
+  if ((fmt != "ggml-qwen35-mapped-0.1" && fmt != "ggml-inkling2-mapped-0.1") ||
       m["contract"]["execution_profile"] != "protected-a8")
     throw Error("unsupported model-map contract");
   const json &c = m["model_components"]["text"]["config"];
   Config &k = config_;
+  k.modelType = c.value("model_type", fmt == "ggml-inkling2-mapped-0.1" ? "inkling2_loop_text" : "qwen35");
   k.hidden = c["hidden_size"];
   k.layers = c["num_hidden_layers"];
   k.heads = c["num_attention_heads"];
   k.kvHeads = c["num_key_value_heads"];
   k.headDim = c["head_dim"];
-  k.rotaryDim = uint32_t(k.headDim * c["rope_parameters"]["partial_rotary_factor"].get<double>());
-  k.ropeTheta = c["rope_parameters"]["rope_theta"].get<float>();
-  k.linKeyHeads = c["linear_num_key_heads"];
-  k.linValueHeads = c["linear_num_value_heads"];
-  k.linKeyDim = c["linear_key_head_dim"];
-  k.linValueDim = c["linear_value_head_dim"];
-  k.convKernel = c["linear_conv_kernel_dim"];
   k.experts = c["num_experts"];
   k.topK = c["num_experts_per_tok"];
   k.expertFf = c["moe_intermediate_size"];
-  k.sharedFf = c["shared_expert_intermediate_size"];
   k.vocab = c["vocab_size"];
   k.eps = c["rms_norm_eps"].get<float>();
-  for (auto &t : c["layer_types"])
-    k.fullAttention.push_back(t == "full_attention");
+  if (fmt == "ggml-inkling2-mapped-0.1") {
+    k.unpaddedVocab = c.value("unpadded_vocab_size", k.vocab);
+    k.convKernel = c["sconv_kernel_size"];
+    k.swaWindow = c["sliding_window_size"];
+    k.dRel = c["d_rel"];
+    k.relExtent = c["rel_extent"];
+    k.qkClip = c["qk_l2_clip_threshold"].get<float>();
+    k.relClip = c["rel_l2_clip_threshold"].get<float>();
+    k.logScaleFloor = c["log_scaling_n_floor"];
+    k.logScaleAlpha = c["log_scaling_alpha"].get<float>();
+    k.attnResBlock = c["n_layers_per_attn_res_block"];
+    k.situBeta = c["mlp_gate_softcap"].get<float>();
+    k.situLinearBeta = c["mlp_up_softcap"].get<float>();
+    k.routeScale = c["route_scale"].get<float>();
+    k.logitSoftcap = c.value("final_logit_softcapping", 0.0f);
+    if (c.contains("loop_config")) {
+      k.loopStart = c["loop_config"]["core_start"];
+      k.loopEnd = c["loop_config"]["core_end"];
+      k.loopPasses = c["loop_config"]["num_passes"];
+      k.loopGateRank = c["loop_config"]["gate_rank"];
+    }
+    for (auto &sw : c["sliding_window_pattern"]) {
+      bool s = sw.get<bool>();
+      k.isSwa.push_back(s);
+      k.fullAttention.push_back(!s);
+    }
+  } else {
+    k.rotaryDim = uint32_t(k.headDim * c["rope_parameters"]["partial_rotary_factor"].get<double>());
+    k.ropeTheta = c["rope_parameters"]["rope_theta"].get<float>();
+    k.linKeyHeads = c["linear_num_key_heads"];
+    k.linValueHeads = c["linear_num_value_heads"];
+    k.linKeyDim = c["linear_key_head_dim"];
+    k.linValueDim = c["linear_value_head_dim"];
+    k.convKernel = c["linear_conv_kernel_dim"];
+    k.sharedFf = c["shared_expert_intermediate_size"];
+    for (auto &t : c["layer_types"])
+      k.fullAttention.push_back(t == "full_attention");
+  }
 
   for (auto &e : m["storage"]) {
     std::string name = e["name"];
@@ -214,10 +247,12 @@ void Checkpoint::parse_map(const std::string &text) {
     if (w.contains("corrections")) x.corrections = w["corrections"];
     if (w.contains("rotation")) {
       auto &r = w["rotation"];
-      if (r["block"] != 512 || r["kind"] != "normalized_signed_hadamard" ||
+      uint32_t blk = r["block"];
+      if ((blk != 128 && blk != 256 && blk != 512) || r["kind"] != "normalized_signed_hadamard" ||
           r["order"] != "signs_then_hadamard_then_input_scale")
         throw Error("unsupported rotation on " + x.name);
       x.rotated = true;
+      x.hadamardBlock = blk;
     }
     if (x.codec == Codec::SHI4P) {
       auto &q = w["quantization"];

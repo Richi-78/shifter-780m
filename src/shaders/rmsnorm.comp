@@ -1,9 +1,10 @@
 #version 460
 // y[row] = x[row] / sqrt(mean(x^2) + eps) * (w + offset); one workgroup per row.
-// gated != 0: GDN norm, y *= silu(gate[row]).  addTo != 0: also write x into
-// nothing; residual handling is separate.
+// Vectorized 128-bit F4 loads/stores when n % 4 == 0, scalar fallback otherwise.
 #include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint F32_W = 0;
 layout(push_constant, scalar) uniform P {
   uint64_t x, w, y, gate;
   uint n, offset;
@@ -12,18 +13,57 @@ layout(push_constant, scalar) uniform P {
 shared float red[8];
 void main() {
   uint row = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
-  F32 x = F32(p.x + uint64_t(row) * p.n * 4), y = F32(p.y + uint64_t(row) * p.n * 4);
-  float s = 0;
-  for (uint i = tid; i < p.n; i += 256) { float a = x.v[i]; s += a * a; }
+  uint64_t xBase = p.x + uint64_t(row) * p.n * 4;
+  uint64_t yBase = p.y + uint64_t(row) * p.n * 4;
+  uint64_t gBase = p.gate != 0 ? (p.gate + uint64_t(row) * p.n * 4) : 0;
+
+  if ((p.n & 3u) == 0u) {
+    uint n4 = p.n >> 2u;
+    F4 X4 = F4(xBase), Y4 = F4(yBase);
+    float s = 0.0;
+    for (uint i = tid; i < n4; i += 256u) {
+      vec4 a = X4.v[i];
+      s += dot(a, a);
+    }
+    s = subgroupAdd(s);
+    if (subgroupElect()) red[gl_SubgroupID] = s;
+    barrier();
+    float t = subgroupAdd(gl_SubgroupInvocationID < 8u ? red[gl_SubgroupInvocationID] : 0.0);
+    float inv = inversesqrt(t / float(p.n) + p.eps);
+    float off = float(p.offset);
+    for (uint i = tid; i < n4; i += 256u) {
+      vec4 wv = vec4(1.0);
+      if (p.w != 0) {
+        if (F32_W != 0u) {
+          wv = F4(p.w).v[i];
+        } else {
+          uvec2 bw = V2U(p.w).v[i];
+          wv = vec4(uintBitsToFloat(bw.x << 16), uintBitsToFloat(bw.x & 0xFFFF0000u),
+                    uintBitsToFloat(bw.y << 16), uintBitsToFloat(bw.y & 0xFFFF0000u));
+        }
+      }
+      vec4 v = X4.v[i] * inv * (wv + vec4(off));
+      if (gBase != 0) {
+        vec4 g = F4(gBase).v[i];
+        v *= g / (vec4(1.0) + exp(-g));
+      }
+      Y4.v[i] = v;
+    }
+    return;
+  }
+
+  F32 x = F32(xBase), y = F32(yBase);
+  float s = 0.0;
+  for (uint i = tid; i < p.n; i += 256u) { float a = x.v[i]; s += a * a; }
   s = subgroupAdd(s);
   if (subgroupElect()) red[gl_SubgroupID] = s;
   barrier();
-  float t = 0;
-  for (uint i = 0; i < gl_NumSubgroups; ++i) t += red[i];
+  float t = subgroupAdd(gl_SubgroupInvocationID < 8u ? red[gl_SubgroupInvocationID] : 0.0);
   float inv = inversesqrt(t / float(p.n) + p.eps);
-  for (uint i = tid; i < p.n; i += 256) {
-    float v = x.v[i] * inv * (bf16_at(p.w, i) + float(p.offset));
-    if (p.gate != 0) v *= silu(F32(p.gate + uint64_t(row) * p.n * 4).v[i]);
+  for (uint i = tid; i < p.n; i += 256u) {
+    float wv = p.w == 0 ? 1.0 : ((F32_W != 0u) ? F32(p.w).v[i] : bf16_at(p.w, i));
+    float v = x.v[i] * inv * (wv + float(p.offset));
+    if (gBase != 0) v *= silu(F32(gBase).v[i]);
     y.v[i] = v;
   }
 }

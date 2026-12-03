@@ -3,7 +3,7 @@ CXXFLAGS ?= -O2 -g -std=c++20 -Wall -Wextra -Wshadow -Wno-missing-field-initiali
 WITH_HSA ?= 0
 BUILD := build
 SRC := src
-OBJS := $(BUILD)/vk.o $(BUILD)/checkpoint.o $(BUILD)/model.o $(BUILD)/prefill.o $(BUILD)/spec.o $(BUILD)/sampler.o $(BUILD)/serve.o $(BUILD)/main.o
+OBJS := $(BUILD)/vk.o $(BUILD)/checkpoint.o $(BUILD)/model.o $(BUILD)/prefill.o $(BUILD)/inkling.o $(BUILD)/dspark.o $(BUILD)/spec.o $(BUILD)/sampler.o $(BUILD)/serve.o $(BUILD)/main.o
 SHADERS := $(wildcard $(SRC)/shaders/*.comp) $(SRC)/shaders/common.glsl
 
 # ---- Optional native gfx1103 kernels (HIP via clang) on ROCr / ROCm ----
@@ -77,6 +77,9 @@ $(BUILD)/test_fit: hip/test_fit.cpp $(BUILD)/shi4_fit.o $(BUILD)/hsa_rt.o $(BUIL
 
 $(BUILD)/make_shi4: tools/make_shi4.cpp $(BUILD)/shi4_fit.o $(BUILD)/vk_fit.o $(BUILD)/vk.o $(BUILD)/hsa_rt.o $(BUILD)/hip/fit.hsaco $(BUILD)/spv/.stamp
 	$(CXX) $(CXXFLAGS) -Ithird_party $(HSA_INC) tools/make_shi4.cpp $(BUILD)/shi4_fit.o $(BUILD)/vk_fit.o $(BUILD)/vk.o $(BUILD)/hsa_rt.o -o $@ -lvulkan $(HSA_LINK)
+
+$(BUILD)/convert_inkling_shi4: tools/convert_inkling_shi4.cpp $(BUILD)/vk_fit.o $(BUILD)/vk.o $(BUILD)/spv/.stamp
+	$(CXX) $(CXXFLAGS) -Ithird_party tools/convert_inkling_shi4.cpp $(BUILD)/vk_fit.o $(BUILD)/vk.o -o $@ -lvulkan
 
 $(BUILD)/test_a4: hip/test_a4.cpp $(BUILD)/hsa_rt.o $(BUILD)/hip/a4.hsaco $(BUILD)/hip/gemm.hsaco
 	$(CXX) $(CXXFLAGS) hip/test_a4.cpp $(BUILD)/hsa_rt.o -o $@ $(HSA_LINK)

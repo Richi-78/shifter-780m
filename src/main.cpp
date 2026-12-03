@@ -67,8 +67,9 @@ int main(int argc, char **argv) try {
     else if (a == "--prefill") prefillMode = true;
     else if (a == "--check-decode") checkDecode = true;
     else if (a == "--mtp") o.mtp = true;
+    else if (a == "--draft") { o.draft = next(); o.mtp = true; }
     else if (a == "--spec-k") { o.specK = uint32_t(std::stoul(next())); if (o.specK) o.mtp = true; }
-    else if (a == "--mtp-vocab") o.mtpVocab = uint32_t(std::stoul(next()));
+    else if (a == "--mtp-vocab") { o.mtpVocab = uint32_t(std::stoul(next())); o.mtpVocabSet = true; }
     else if (a == "--check-mtp") { checkMtp = true; o.mtp = true; }
     else if (a == "--check-verify") { checkVerify = true; o.mtp = true; }
     else throw std::runtime_error("unknown argument " + a);
@@ -235,6 +236,56 @@ int main(int argc, char **argv) try {
       return (useShort && !sl.empty()) ? sl[idx] : idx;
     };
     uint32_t cur = argmax(m.current_logits());
+    if (m.dspark_enabled()) {
+      const uint32_t K = m.spec_k() ? std::min(7u, m.spec_k()) : 7u;
+      std::vector<uint32_t> mainToks{cur};
+      std::vector<std::vector<uint32_t>> props(ngen);
+      double msTot = 0;
+      std::map<std::string, double> dsAcc, stepAcc;
+      for (int g = 0; g < ngen; ++g) {
+        auto dt0 = std::chrono::steady_clock::now();
+        props[g] = m.dspark_draft_block(cur, K, nullptr, false);
+        msTot += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dt0).count();
+        if (o.timing)
+          for (auto &[k, v] : m.dspark_timing()) dsAcc[k] += v;
+        cur = argmax(m.step(cur));
+        if (o.timing)
+          for (auto &[k, v] : m.last_timing()) stepAcc[k] += v;
+        mainToks.push_back(cur);
+      }
+      int hit1 = 0;
+      std::vector<int> hits(K, 0);
+      double expAcc = 0;
+      int fullN = std::max(1, ngen - int(K) + 1);
+      for (int g = 0; g < fullN; ++g) {
+        bool ok = true;
+        double acc = 1.0;
+        for (uint32_t d = 0; d < K; ++d) {
+          ok = ok && (props[g][d] == mainToks[g + 1 + int(d)]);
+          if (ok) {
+            hits[d]++;
+            acc += 1.0;
+            if (d == 0) hit1++;
+          } else {
+            break;
+          }
+        }
+        expAcc += acc;
+      }
+      std::printf("check-dspark n=%d K=%u shortlist=%zu (%.2f ms/block): step1=%d/%d (%.1f%%)",
+                  fullN, K, sl.size(), msTot / ngen, hit1, fullN, 100.0 * hit1 / fullN);
+      for (uint32_t d = 1; d < K; ++d)
+        std::printf(" c%u=%.1f%%", d + 1, 100.0 * hits[d] / fullN);
+      std::printf(" avg_toks=%.2f\n", expAcc / fullN);
+      if (o.timing) {
+        std::fprintf(stderr, "dspark avg timing (%d blocks):\n", ngen);
+        for (auto &[k, v] : dsAcc)
+          std::fprintf(stderr, "   %-14s %8.3f ms\n", k.c_str(), v / ngen);
+        std::fprintf(stderr, "main step avg timing (%d steps, dspark.ctx=%.3f ms):\n",
+                     ngen, stepAcc["dspark.ctx"] / ngen);
+      }
+      return 0;
+    }
     std::vector<uint32_t> mainToks{cur};
     std::vector<uint32_t> d1Full, d1Short, d2Short, d3Short;
     double msFull = 0, msShort = 0;
@@ -279,11 +330,12 @@ int main(int argc, char **argv) try {
     return 0;
   }
   if (checkVerify) {
-    // Check verify_forward(T=2..5) + GDN rollback against sequential step().
-    if (ids.size() < 10)
-      throw std::runtime_error("check-verify needs at least 10 ids");
-    std::vector<uint32_t> prefix(ids.begin(), ids.end() - 6);
-    std::vector<uint32_t> tail(ids.end() - 6, ids.end()); // 5 verify + 1 post-rollback
+    // Check verify_forward(T=2..maxV) + state rollback against sequential step().
+    const uint32_t maxV = m.max_verify();
+    if (ids.size() < size_t(maxV) + 5)
+      throw std::runtime_error("check-verify needs at least " + std::to_string(maxV + 5) + " ids");
+    std::vector<uint32_t> prefix(ids.begin(), ids.end() - (maxV + 1));
+    std::vector<uint32_t> tail(ids.end() - (maxV + 1), ids.end()); // maxV verify + 1 post-rollback
     m.prefill(prefix);
     m.snapshot(0, true);
     auto lsm = [](const std::vector<float> &x) {
@@ -302,11 +354,11 @@ int main(int argc, char **argv) try {
     auto argmax = [](const std::vector<float> &x) {
       return size_t(std::max_element(x.begin(), x.end()) - x.begin());
     };
-    // Reference: 6 sequential step() calls.
-    std::vector<std::vector<float>> ref(6);
-    for (int i = 0; i < 6; ++i)
+    // Reference: (maxV + 1) sequential step() calls.
+    std::vector<std::vector<float>> ref(maxV + 1);
+    for (uint32_t i = 0; i < maxV + 1; ++i)
       ref[i] = m.step(tail[i]);
-    for (uint32_t T = 2; T <= eng::Model::MaxVerify; ++T) {
+    for (uint32_t T = 2; T <= maxV; ++T) {
       m.restore(0);
       std::vector<uint32_t> batch(tail.begin(), tail.begin() + T);
       std::vector<std::vector<float>> vlg;
@@ -372,7 +424,7 @@ int main(int argc, char **argv) try {
       uint32_t rem = uint32_t(gen - int(out.size()));
       uint32_t remCap = m.capacity() - m.position();
       uint32_t K = (m.position() > 0 && rem > 1 && remCap > 1)
-                       ? std::min({m.spec_k(), eng::Model::MaxVerify - 1, rem, remCap - 1})
+                       ? std::min({m.spec_k(), m.max_verify() - 1, rem, remCap - 1})
                        : 0u;
       if (K == 0) {
         auto lg = m.step(nextTok);
@@ -383,23 +435,28 @@ int main(int argc, char **argv) try {
       }
       std::vector<uint32_t> batch{nextTok};
       uint32_t cur = nextTok;
-      const auto specConf = eng::spec_conf_thresholds();
-      const bool useConf = specConf[0] > 0.f || specConf[1] > 0.f || specConf[2] > 0.f;
-      float cumConf = 1.0f;
-      for (uint32_t d = 0; d < K; ++d) {
-        auto dl = m.mtp_draft(cur, m.position() - 1 + d, d > 0, useShort);
-        uint32_t idx = argmax(dl);
-        uint32_t dtok = useShort ? sl[idx] : idx;
-        if (useConf) {
-          cumConf *= eng::draft_confidence(dl);
-          float dropThr = (d == 0) ? specConf[2] : specConf[1];
-          if (dropThr > 0.f && cumConf < dropThr) break;
-          batch.push_back(dtok);
-          cur = dtok;
-          if (specConf[0] > 0.f && cumConf < specConf[0]) break;
-        } else {
-          batch.push_back(dtok);
-          cur = dtok;
+      if (m.dspark_enabled()) {
+        auto props = m.dspark_draft_block(nextTok, K);
+        for (uint32_t p : props) batch.push_back(p);
+      } else {
+        const auto specConf = eng::spec_conf_thresholds();
+        const bool useConf = specConf[0] > 0.f || specConf[1] > 0.f || specConf[2] > 0.f;
+        float cumConf = 1.0f;
+        for (uint32_t d = 0; d < K; ++d) {
+          auto dl = m.mtp_draft(cur, m.position() - 1 + d, d > 0, useShort);
+          uint32_t idx = argmax(dl);
+          uint32_t dtok = useShort ? sl[idx] : idx;
+          if (useConf) {
+            cumConf *= eng::draft_confidence(dl);
+            float dropThr = (d == 0) ? specConf[2] : specConf[1];
+            if (dropThr > 0.f && cumConf < dropThr) break;
+            batch.push_back(dtok);
+            cur = dtok;
+            if (specConf[0] > 0.f && cumConf < specConf[0]) break;
+          } else {
+            batch.push_back(dtok);
+            cur = dtok;
+          }
         }
       }
       uint32_t drafted = uint32_t(batch.size() - 1);

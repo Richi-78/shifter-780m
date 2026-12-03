@@ -8,6 +8,7 @@
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x_id = 0) in;
 layout(constant_id = 1) const uint OUT_FP16 = 0;
+layout(constant_id = 2) const uint HAD_BLOCK = 512;
 
 layout(push_constant, scalar) uniform P {
   uint64_t x, signs, y;
@@ -17,43 +18,54 @@ layout(push_constant, scalar) uniform P {
 void main() {
   uint tok = gl_WorkGroupID.x;
   uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  const uint C = (HAD_BLOCK == 128u) ? 1u : 4u;
   F4 X4 = F4(p.x + uint64_t(tok) * p.K * 4);
   V2U S2 = V2U(p.signs);
-  const float norm = inversesqrt(512.0);
+  const float norm = inversesqrt(float(HAD_BLOCK));
   vec4 v[4];
-  [[unroll]] for (uint c = 0; c < 4; ++c) {
-    uint qidx = sg * 128 + c * 32 + lane;
+  [[unroll]] for (uint c = 0; c < C; ++c) {
+    uint qidx = sg * (32u * C) + c * 32u + lane;
     uvec2 s = S2.v[qidx];
     v[c] = X4.v[qidx] * vec4(uintBitsToFloat(s.x << 16), uintBitsToFloat(s.x & 0xFFFF0000u),
                              uintBitsToFloat(s.y << 16), uintBitsToFloat(s.y & 0xFFFF0000u));
   }
-  [[unroll]] for (uint c = 0; c < 4; ++c) {
+  [[unroll]] for (uint c = 0; c < C; ++c) {
     float a0 = v[c].x + v[c].y, a1 = v[c].x - v[c].y;
     float a2 = v[c].z + v[c].w, a3 = v[c].z - v[c].w;
     v[c] = vec4(a0 + a2, a1 + a3, a0 - a2, a1 - a3);
   }
   [[unroll]] for (uint mask = 1; mask <= 16; mask <<= 1) {
     bool hi = (lane & mask) != 0u;
-    [[unroll]] for (uint c = 0; c < 4; ++c) {
+    [[unroll]] for (uint c = 0; c < C; ++c) {
       vec4 p4 = subgroupShuffleXor(v[c], mask);
       v[c] = hi ? (p4 - v[c]) : (v[c] + p4);
     }
   }
-  vec4 t0 = v[0] + v[1], t1 = v[0] - v[1];
-  vec4 t2 = v[2] + v[3], t3 = v[2] - v[3];
-  vec4 r0 = (t0 + t2) * norm, r1 = (t1 + t3) * norm;
-  vec4 r2 = (t0 - t2) * norm, r3 = (t1 - t3) * norm;
-  if (OUT_FP16 != 0u) {
-    V2U Y2 = V2U(p.y + uint64_t(tok) * p.K * 2);
-    Y2.v[sg * 128 + 0 * 32 + lane] = uvec2(packHalf2x16(r0.xy), packHalf2x16(r0.zw));
-    Y2.v[sg * 128 + 1 * 32 + lane] = uvec2(packHalf2x16(r1.xy), packHalf2x16(r1.zw));
-    Y2.v[sg * 128 + 2 * 32 + lane] = uvec2(packHalf2x16(r2.xy), packHalf2x16(r2.zw));
-    Y2.v[sg * 128 + 3 * 32 + lane] = uvec2(packHalf2x16(r3.xy), packHalf2x16(r3.zw));
+  if (HAD_BLOCK == 128u) {
+    vec4 r0 = v[0] * norm;
+    uint qidx = sg * 32u + lane;
+    if (OUT_FP16 != 0u) {
+      V2U(p.y + uint64_t(tok) * p.K * 2).v[qidx] = uvec2(packHalf2x16(r0.xy), packHalf2x16(r0.zw));
+    } else {
+      F4(p.y + uint64_t(tok) * p.K * 4).v[qidx] = r0;
+    }
   } else {
-    F4 Y4 = F4(p.y + uint64_t(tok) * p.K * 4);
-    Y4.v[sg * 128 + 0 * 32 + lane] = r0;
-    Y4.v[sg * 128 + 1 * 32 + lane] = r1;
-    Y4.v[sg * 128 + 2 * 32 + lane] = r2;
-    Y4.v[sg * 128 + 3 * 32 + lane] = r3;
+    vec4 t0 = v[0] + v[1], t1 = v[0] - v[1];
+    vec4 t2 = v[2] + v[3], t3 = v[2] - v[3];
+    vec4 r0 = (t0 + t2) * norm, r1 = (t1 + t3) * norm;
+    vec4 r2 = (t0 - t2) * norm, r3 = (t1 - t3) * norm;
+    if (OUT_FP16 != 0u) {
+      V2U Y2 = V2U(p.y + uint64_t(tok) * p.K * 2);
+      Y2.v[sg * 128 + 0 * 32 + lane] = uvec2(packHalf2x16(r0.xy), packHalf2x16(r0.zw));
+      Y2.v[sg * 128 + 1 * 32 + lane] = uvec2(packHalf2x16(r1.xy), packHalf2x16(r1.zw));
+      Y2.v[sg * 128 + 2 * 32 + lane] = uvec2(packHalf2x16(r2.xy), packHalf2x16(r2.zw));
+      Y2.v[sg * 128 + 3 * 32 + lane] = uvec2(packHalf2x16(r3.xy), packHalf2x16(r3.zw));
+    } else {
+      F4 Y4 = F4(p.y + uint64_t(tok) * p.K * 4);
+      Y4.v[sg * 128 + 0 * 32 + lane] = r0;
+      Y4.v[sg * 128 + 1 * 32 + lane] = r1;
+      Y4.v[sg * 128 + 2 * 32 + lane] = r2;
+      Y4.v[sg * 128 + 3 * 32 + lane] = r3;
+    }
   }
 }

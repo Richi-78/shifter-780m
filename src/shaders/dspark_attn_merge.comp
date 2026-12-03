@@ -1,0 +1,36 @@
+#version 460
+// Merge split-K partials from dspark_attn into [T, nh, 128] FP32 output.
+// Grid: (nh, T), local_size_x = 128.
+#include "common.glsl"
+layout(local_size_x = 128) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t part, out_;
+  uint nh, T, chunks;
+} p;
+
+void main() {
+  uint qh = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  uint d = gl_LocalInvocationID.x;
+  uint rowBase = (t * p.nh + qh) * p.chunks;
+
+  float mMax = -1e30;
+  for (uint c = 0u; c < p.chunks; ++c) {
+    float mc = F32(p.part + uint64_t(rowBase + c) * 130u * 4u).v[128u];
+    mMax = max(mMax, mc);
+  }
+  float acc = 0.0, denom = 0.0;
+  for (uint c = 0u; c < p.chunks; ++c) {
+    uint64_t pBase = p.part + uint64_t(rowBase + c) * 130u * 4u;
+    F32 P32 = F32(pBase);
+    float mc = P32.v[128u];
+    float lc = P32.v[129u];
+    if (lc > 0.0) {
+      float w = exp(mc - mMax);
+      acc += P32.v[d] * w;
+      denom += lc * w;
+    }
+  }
+  F32(p.out_ + ((uint64_t(t) * p.nh + qh) * 128u) * 4u).v[d] = (denom > 0.0) ? (acc / denom) : 0.0;
+}

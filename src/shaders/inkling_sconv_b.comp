@@ -1,0 +1,44 @@
+#version 460
+// Parallel token-batched causal 4-tap ShortConv (read-only on ring):
+//   out[t] = (cur[t] + sum_{lag=0..3} hist[lag]*w[lag] + sum dyn) * invDenom (+ add[t])
+// Grid: (C / 128, (T + 31) / 32), local_size_x = 128 (one thread per channel, tile = 32 tokens).
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t x, w, ring, dyn, add_, out_;
+  uint C, T, xStride, dynHeads;
+  float invDenom;
+} p;
+
+float load_hist(int idx, uint c) {
+  if (idx >= 0) return F32(p.x + uint64_t(idx) * p.xStride * 4u).v[c];
+  int ri = 3 + idx;
+  return (ri >= 0) ? F32(p.ring).v[uint(ri) * p.C + c] : 0.0;
+}
+
+void main() {
+  uint c = gl_GlobalInvocationID.x;
+  if (c >= p.C) return;
+  uint t0 = gl_WorkGroupID.y * 32u;
+  uint t1 = min(p.T, t0 + 32u);
+  vec4 w = F4(p.w + uint64_t(c) * 16u).v[0];
+  uint head = p.dyn != 0 ? (c / (p.C / p.dynHeads)) : 0u;
+
+  float r0 = load_hist(int(t0) - 3, c);
+  float r1 = load_hist(int(t0) - 2, c);
+  float r2 = load_hist(int(t0) - 1, c);
+  for (uint t = t0; t < t1; ++t) {
+    float cur = F32(p.x + uint64_t(t) * p.xStride * 4u).v[c];
+    float acc = r0 * w.x + r1 * w.y + r2 * w.z + cur * w.w;
+    if (p.dyn != 0) {
+      vec4 d = F4(p.dyn + (uint64_t(t) * p.dynHeads + head) * 16u).v[0];
+      acc += cur * d.x + r2 * d.y + r1 * d.z + r0 * d.w;
+    }
+    float res = (cur + acc) * p.invDenom;
+    if (p.add_ != 0) res += F32(p.add_ + uint64_t(t) * p.C * 4u).v[c];
+    F32(p.out_ + uint64_t(t) * p.C * 4u).v[c] = res;
+    r0 = r1;
+    r1 = r2;
+    r2 = cur;
+  }
+}

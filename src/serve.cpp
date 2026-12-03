@@ -147,7 +147,7 @@ int serve_stdio(Model &m) {
         uint32_t remCap = m.capacity() - m.position();
         uint32_t K = 0;
         if (m.spec_k() > 0 && m.position() > 0 && maxNew > 1 && remCap > 1)
-          K = std::min({m.spec_k(), Model::MaxVerify - 1, maxNew - 1, remCap - 1});
+          K = std::min({m.spec_k(), m.max_verify() - 1, maxNew - 1, remCap - 1});
         if (K == 0) {
           m.step(tok0);
           reply({{"toks", {tok0}}, {"consumed", {true}},
@@ -169,24 +169,36 @@ int serve_stdio(Model &m) {
         const auto specConf = spec_conf_thresholds();
         const bool useConf = specConf[0] > 0.f || specConf[1] > 0.f || specConf[2] > 0.f;
         float cumConf = 1.0f;
-        for (uint32_t d = 0; d < K; ++d) {
-          auto dl = m.mtp_draft(cur, m.position() - 1 + d, d > 0, useShort);
-          if (useConf) {
-            cumConf *= draft_confidence(dl);
-            float dropThr = (d == 0) ? specConf[2] : specConf[1];
-            if (dropThr > 0.f && cumConf < dropThr)
+        if (m.dspark_enabled()) {
+          auto props = m.dspark_draft_block(tok0, K);
+          for (uint32_t dtok : props) {
+            SparseDist q;
+            q.items.emplace_back(dtok, 1.0);
+            draftDists.push_back(std::move(q));
+            batch.push_back(dtok);
+            draftSeen.insert(dtok);
+            if (stop.count(dtok)) break;
+          }
+        } else {
+          for (uint32_t d = 0; d < K; ++d) {
+            auto dl = m.mtp_draft(cur, m.position() - 1 + d, d > 0, useShort);
+            if (useConf) {
+              cumConf *= draft_confidence(dl);
+              float dropThr = (d == 0) ? specConf[2] : specConf[1];
+              if (dropThr > 0.f && cumConf < dropThr)
+                break;
+            }
+            auto q = sample_dist(dl, idMap, sp, draftSeen);
+            uint32_t dtok = draw_dist(q, rng);
+            draftDists.push_back(std::move(q));
+            batch.push_back(dtok);
+            draftSeen.insert(dtok);
+            cur = dtok;
+            if (stop.count(dtok))
+              break;
+            if (useConf && specConf[0] > 0.f && cumConf < specConf[0])
               break;
           }
-          auto q = sample_dist(dl, idMap, sp, draftSeen);
-          uint32_t dtok = draw_dist(q, rng);
-          draftDists.push_back(std::move(q));
-          batch.push_back(dtok);
-          draftSeen.insert(dtok);
-          cur = dtok;
-          if (stop.count(dtok))
-            break;
-          if (useConf && specConf[0] > 0.f && cumConf < specConf[0])
-            break;
         }
         const uint32_t drafted = uint32_t(batch.size() - 1);
         if (drafted == 0) {

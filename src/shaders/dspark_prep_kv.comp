@@ -1,0 +1,81 @@
+#version 460
+// DSpark Q/K/V prep + NeoX Split-Half RoPE + FP16 store.
+// IS_CTX == 1: context KV projection [T, 2*kvDim] -> kCache[pos], vCache[pos] (pos = pos0 + t).
+// IS_CTX == 0: block QKV projection [T, qDim + 2*kvDim] -> qOut[t, nh, 128] & blkKV[nkv, T, 128].
+// Grid: (IS_CTX ? nkv : nh + nkv, T), local_size_x = 64 (each lane handles (d, d + 64) for D=128).
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint IS_CTX = 0;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t x, qNorm, kNorm, qOut, kOut, vOut;
+  uint nh, nkv, pos0, strideOut, xStride, T;
+  float eps, theta;
+} p;
+
+shared float red[2];
+
+void main() {
+  uint h = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  const uint D = 128u, HALF = 64u;
+  uint kvDim = p.nkv * D;
+  uint qDim = p.nh * D;
+
+  float x0, x1, w0, w1;
+  uint64_t rowBase = p.x + uint64_t(t) * p.xStride * 4u;
+  if (IS_CTX != 0u) {
+    F32 K = F32(rowBase + uint64_t(h) * D * 4u);
+    x0 = K.v[tid];
+    x1 = K.v[tid + HALF];
+    F32 W = F32(p.kNorm);
+    w0 = W.v[tid];
+    w1 = W.v[tid + HALF];
+  } else {
+    bool isQ = h < p.nh;
+    uint col0 = isQ ? (h * D) : (qDim + (h - p.nh) * D);
+    F32 X = F32(rowBase + uint64_t(col0) * 4u);
+    x0 = X.v[tid];
+    x1 = X.v[tid + HALF];
+    F32 W = F32(isQ ? p.qNorm : p.kNorm);
+    w0 = W.v[tid];
+    w1 = W.v[tid + HALF];
+  }
+
+  float ss = subgroupAdd(x0 * x0 + x1 * x1);
+  if (subgroupElect()) red[sg] = ss;
+  barrier();
+  float inv = inversesqrt((red[0] + red[1]) / float(D) + p.eps);
+  x0 *= inv * w0;
+  x1 *= inv * w1;
+
+  float invFreq = pow(p.theta, -2.0 * float(tid) / float(D));
+  float angle = float(p.pos0 + t) * invFreq;
+  float c = cos(angle), s = sin(angle);
+  float o0 = x0 * c - x1 * s;
+  float o1 = x1 * c + x0 * s;
+
+  if (IS_CTX != 0u) {
+    uint pos = p.pos0 + t;
+    uint64_t dstOff = (uint64_t(h) * p.strideOut + pos) * D * 2u;
+    F16(p.kOut + dstOff).v[tid] = float16_t(o0);
+    F16(p.kOut + dstOff).v[tid + HALF] = float16_t(o1);
+    F32 V = F32(rowBase + uint64_t(kvDim + h * D) * 4u);
+    F16(p.vOut + dstOff).v[tid] = float16_t(V.v[tid]);
+    F16(p.vOut + dstOff).v[tid + HALF] = float16_t(V.v[tid + HALF]);
+  } else if (h < p.nh) {
+    uint64_t qOff = (uint64_t(t) * p.nh + h) * D * 2u;
+    F16(p.qOut + qOff).v[tid] = float16_t(o0);
+    F16(p.qOut + qOff).v[tid + HALF] = float16_t(o1);
+  } else {
+    uint kvh = h - p.nh;
+    uint64_t kvOff = (uint64_t(kvh) * p.T + t) * D * 2u;
+    F16(p.kOut + kvOff).v[tid] = float16_t(o0);
+    F16(p.kOut + kvOff).v[tid + HALF] = float16_t(o1);
+    F32 V = F32(rowBase + uint64_t(qDim + kvDim + kvh * D) * 4u);
+    F16(p.vOut + kvOff).v[tid] = float16_t(V.v[tid]);
+    F16(p.vOut + kvOff).v[tid + HALF] = float16_t(V.v[tid + HALF]);
+  }
+}

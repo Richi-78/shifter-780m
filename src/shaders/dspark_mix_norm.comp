@@ -1,0 +1,47 @@
+#version 460
+// DSpark DFlare mix + RMSNorm:
+//   mixed[row] = sum_{k=0..3} alpha[k] * tap[k][row]
+//   out[row] = RMSNorm(mixed[row], weight, eps)
+// Grid: (T), local_size_x = 192. H % 4 == 0.
+#include "common.glsl"
+layout(local_size_x = 192) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t t0, t1, t2, t3, weight, out_;
+  uint H, srcOffFloats;
+  float a0, a1, a2, a3, eps;
+} p;
+
+shared float red[6];
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  uint n4 = p.H >> 2u;
+  uint64_t rOff = (uint64_t(row) * p.H + p.srcOffFloats) * 4u;
+  F4 T0 = F4(p.t0 + rOff);
+  F4 T1 = F4(p.t1 + rOff);
+  F4 T2 = F4(p.t2 + rOff);
+  F4 T3 = F4(p.t3 + rOff);
+  F4 W = F4(p.weight);
+  F4 O = F4(p.out_ + uint64_t(row) * p.H * 4u);
+
+  float ss = 0.0;
+  for (uint i = tid; i < n4; i += 192u) {
+    vec4 m = p.a0 * T0.v[i] + p.a1 * T1.v[i] + p.a2 * T2.v[i] + p.a3 * T3.v[i];
+    ss += dot(m, m);
+  }
+  ss = subgroupAdd(ss);
+  if (subgroupElect()) red[sg] = ss;
+  barrier();
+  if (sg == 0u) {
+    float tot = subgroupAdd(lane < 6u ? red[lane] : 0.0);
+    if (lane == 0u) red[0] = inversesqrt(tot / float(p.H) + p.eps);
+  }
+  barrier();
+  float inv = red[0];
+  for (uint i = tid; i < n4; i += 192u) {
+    vec4 m = p.a0 * T0.v[i] + p.a1 * T1.v[i] + p.a2 * T2.v[i] + p.a3 * T3.v[i];
+    O.v[i] = m * inv * W.v[i];
+  }
+}

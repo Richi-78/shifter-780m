@@ -10,7 +10,7 @@
 namespace eng {
 
 namespace {
-struct QuantPush { uint64_t x, signs, scaleIn, sel, scaleMap, tok, out; uint32_t K, xStride, rowBase, rowStride, outStride; };
+struct QuantPush { uint64_t x, signs, scaleIn, sel, scaleMap, tok, out; uint32_t K, xStride, rowBase, rowStride, outStride; float beta, lb; };
 struct GemvI8BPush { uint64_t w, a8, scaleOut, out; uint32_t K, rows, a8Stride, outStride; };
 struct GemvSqBPush { uint64_t w, a8, scaleOut, out, actExp, cntBuf, offBuf; uint32_t K, rowsPerExpert, a8Stride, outStride, T; };
 struct NormPush { uint64_t x, w, y, gate; uint32_t n, offset; float eps; };
@@ -215,9 +215,14 @@ void Model::verify_forward(const std::vector<uint32_t> &tokens,
                            std::vector<std::vector<float>> &outLogits) {
   if (!mtpEnabled_)
     throw sq::Error("verify_forward requires MTP enabled");
+  if (isInkling_) {
+    inkling_verify_forward(tokens, outLogits);
+    return;
+  }
   const uint32_t Tn = uint32_t(tokens.size());
-  if (Tn < 2 || Tn > MaxVerify)
-    throw sq::Error("verify_forward: tokens.size() must be in [2, MaxVerify]");
+  if (Tn < 2 || Tn > max_verify())
+    throw sq::Error("verify_forward: tokens.size()=" + std::to_string(Tn) +
+                    " must be in [2, " + std::to_string(max_verify()) + "]");
   const auto &c = ck_.config();
   if (pos_ + Tn > opt_.capacity)
     throw sq::Error("context capacity exhausted");
@@ -273,6 +278,10 @@ void Model::verify_forward(const std::vector<uint32_t> &tokens,
 
 void Model::verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
                           const std::vector<float> &finalLogits, bool mtpHasFirst) {
+  if (isInkling_) {
+    inkling_verify_commit(tokens, keep, finalLogits);
+    return;
+  }
   const uint32_t Tn = uint32_t(tokens.size());
   if (keep == 0 || keep > Tn)
     throw sq::Error("verify_commit: bad keep count");

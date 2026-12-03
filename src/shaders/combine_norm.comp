@@ -7,6 +7,7 @@
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint ADD_FP16 = 0;
+layout(constant_id = 1) const uint W_F32 = 0;
 layout(push_constant, scalar) uniform P {
   uint64_t x, add, w, y;
   uint n, offset;
@@ -74,6 +75,8 @@ void main() {
   float tot = red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7];
   float inv = inversesqrt(tot / float(p.n) + p.eps);
   float off = float(p.offset);
-  for (uint i = tid; i < n4; i += 256u)
-    Y4.v[i] = X4.v[i] * inv * (bf16x4(W2.v[i]) + off);
+  for (uint i = tid; i < n4; i += 256u) {
+    vec4 wt = (W_F32 != 0u) ? F4(p.w).v[i] : bf16x4(W2.v[i]);
+    Y4.v[i] = X4.v[i] * inv * (wt + off);
+  }
 }

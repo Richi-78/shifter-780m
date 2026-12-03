@@ -1,0 +1,125 @@
+#version 460
+// Small-batch / grouped SHI4-G8 (planar) projection against up to MAX_T A8
+// activation records. Decodes each 32-weight block ONCE into 8 packed INT8 quads
+// in registers and dots against all `cnt` active token records.
+//
+// Two modes:
+//   1. Grouped MoE (actExp != 0): gl_WorkGroupID.y indexes `actExp` (active
+//      expert id `e`), `cnt = cntBuf[e]` (1..MAX_T), `base = offBuf[e]`.
+//      A8 records at `a8 + (base + t) * a8Stride`; output at `out_ + (base + t) * outStride * elemBytes`.
+//   2. Dense batched (actExp == 0): `e = 0`, `cnt = p.T`, `base = 0`.
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint LANES = 8;
+layout(constant_id = 1) const uint MAX_T = 8;
+layout(constant_id = 2) const uint OUT_FP16 = 1;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t w, corr, a8, scaleOut, out_, actExp, cntBuf, offBuf;
+  uint K, rowsPerExpert, a8Stride, outStride, T;
+} p;
+
+uint spread(uint two) {
+  uint x = (two & 0xFFu) | ((two & 0xFF00u) << 8);
+  return (x | (x << 4)) & 0x0F0F0F0Fu;
+}
+uint splat_byte(uint b) {
+  uint x = b & 0xFFu;
+  x |= x << 8;
+  return x | (x << 16);
+}
+uint is8(uint u) { return ((u >> 3) & ~(u | (u >> 1) | (u >> 2))) & 0x01010101u; }
+uint shi4_bytes(uint u, uint rr, bool neg) {
+  uint v = (u << 4) & 0xF0F0F0F0u;
+  uint sum = ((v & 0x7F7F7F7Fu) + (rr & 0x7F7F7F7Fu)) ^ ((v ^ rr) & 0x80808080u);
+  if (neg) {
+    uint f = is8(u);
+    uint m = (f << 8) - f;
+    sum = (sum & ~m) | (0x80808080u & m);
+  }
+  return sum;
+}
+int weight_at(uint64_t row, uint c) {
+  uint q = (uint(U8(p.w + row * (p.K / 2u)).v[c / 2u]) >> (4u * (c % 2u))) & 15u;
+  uint r = (uint(U8(p.corr + row * (p.K / 16u)).v[c / 16u]) >> (4u * ((c / 8u) % 2u))) & 15u;
+  int qi = int(q) - (q >= 8u ? 16 : 0), ri = int(r) - (r >= 8u ? 16 : 0);
+  return clamp(16 * qi + ri, -128, 127);
+}
+
+void main() {
+  uint lane = gl_SubgroupInvocationID;
+  uint sub = lane / LANES, l = lane % LANES;
+  uint r = (gl_WorkGroupID.x * 4u + gl_SubgroupID) * (32u / LANES) + sub;
+  if (r >= p.rowsPerExpert) return;
+
+  uint expert = 0u, cnt = p.T, base = 0u;
+  if (p.actExp != 0u) {
+    expert = U32(p.actExp).v[gl_WorkGroupID.y];
+    cnt = U32(p.cntBuf).v[expert];
+    base = U32(p.offBuf).v[expert];
+  }
+  if (cnt == 0u) return;
+  cnt = min(cnt, MAX_T);
+
+  uint64_t g = uint64_t(expert) * p.rowsPerExpert + r;
+  uint blocks = p.K / 32u;
+  V4 C = V4(p.w + g * (p.K / 2u));
+  U16 R = U16(p.corr + g * (p.K / 16u));
+
+  int acc[MAX_T];
+  [[unroll]] for (uint t = 0u; t < MAX_T; ++t) acc[t] = 0;
+
+  for (uint b = l; b < blocks; b += LANES) {
+    uvec4 cw = C.v[b];
+    uint rr = uint(R.v[b]);
+    uint wb[8];
+    [[unroll]] for (uint gi = 0u; gi < 4u; ++gi) {
+      uint word = cw[gi];
+      uint rn = (rr >> (4u * gi)) & 15u;
+      bool neg = rn >= 8u;
+      uint rrep = splat_byte(rn | (neg ? 0xF0u : 0u));
+      wb[gi * 2u + 0u] = shi4_bytes(spread(word), rrep, neg);
+      wb[gi * 2u + 1u] = shi4_bytes(spread(word >> 16u), rrep, neg);
+    }
+    for (uint t = 0u; t < cnt; ++t) {
+      uint64_t a8 = p.a8 + uint64_t(base + t) * p.a8Stride + A8_CODES;
+      V4 X4 = V4(a8);
+      uvec4 x0 = X4.v[b * 2u + 0u];
+      uvec4 x1 = X4.v[b * 2u + 1u];
+      acc[t] += dotPacked4x8EXT(int(wb[0]), int(x0.x)) + dotPacked4x8EXT(int(wb[1]), int(x0.y)) +
+                dotPacked4x8EXT(int(wb[2]), int(x0.z)) + dotPacked4x8EXT(int(wb[3]), int(x0.w)) +
+                dotPacked4x8EXT(int(wb[4]), int(x1.x)) + dotPacked4x8EXT(int(wb[5]), int(x1.y)) +
+                dotPacked4x8EXT(int(wb[6]), int(x1.z)) + dotPacked4x8EXT(int(wb[7]), int(x1.w));
+    }
+  }
+
+  float so = bf16_at(p.scaleOut, uint(g));
+  for (uint t = 0u; t < cnt; ++t) {
+    int a = (LANES == 4u) ? subgroupClusteredAdd(acc[t], 4u)
+          : (LANES == 8u) ? subgroupClusteredAdd(acc[t], 8u)
+          : (LANES == 16u) ? subgroupClusteredAdd(acc[t], 16u)
+          : subgroupAdd(acc[t]);
+    uint64_t a8 = p.a8 + uint64_t(base + t) * p.a8Stride;
+    uint n = U32(a8).v[1];
+    float sparse = 0.0;
+    if (n != 0u) {
+      for (uint j = l; j < n; j += LANES)
+        sparse += float(weight_at(g, U32(a8).v[2u + j])) * F32(a8).v[34u + j];
+      sparse = (LANES == 4u) ? subgroupClusteredAdd(sparse, 4u)
+             : (LANES == 8u) ? subgroupClusteredAdd(sparse, 8u)
+             : (LANES == 16u) ? subgroupClusteredAdd(sparse, 16u)
+             : subgroupAdd(sparse);
+    }
+    if (l == 0u) {
+      float sc = F32(a8).v[0];
+      float val = (float(a) * sc + sparse) * so;
+      if (OUT_FP16 != 0u) {
+        F16(p.out_ + uint64_t(base + t) * p.outStride * 2u).v[r] = float16_t(val);
+      } else {
+        F32(p.out_ + uint64_t(base + t) * p.outStride * 4u).v[r] = val;
+      }
+    }
+  }
+}

@@ -15,7 +15,7 @@ public:
   VkFitter(vk::Gpu &gpu, const std::filesystem::path &spvDir);
   ~VkFitter();
   Result fit(const uint16_t *bf16, uint32_t M, uint32_t N, uint32_t K, const std::vector<float> &signs,
-             int iterations = 4);
+             int iterations = 4, uint32_t hadamardBlock = 512);
 
 private:
   vk::Buffer &buffer(int slot, std::size_t bytes);

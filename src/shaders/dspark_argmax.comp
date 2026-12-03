@@ -1,0 +1,107 @@
+#version 460
+// DSpark Pass-2 argmax + optional softmax peak probability + adaptive early-stop indirect cmds:
+// Grid: (1), local_size_x = 256.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t wgVal, wgSum, wgIdx, shortlist, draftOut, peaksOut, prevTokBuf, indBuf;
+  uint numWg, step, needPeak, adaptiveStop;
+} p;
+
+shared float sVal[8];
+shared uint sIdx[8];
+shared float sSum[8];
+shared float gMaxShared;
+
+void write_ind(uint gxStep, uint gxFold, uint gxArg) {
+  U32 ind = U32(p.indBuf);
+  ind.v[0] = gxStep; ind.v[1] = 1u; ind.v[2] = 1u;
+  ind.v[4] = gxFold; ind.v[5] = 1u; ind.v[6] = 1u;
+  ind.v[8] = gxArg;  ind.v[9] = 1u; ind.v[10] = 1u;
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+
+  float bestV = -1e30;
+  uint bestI = 0u;
+  F32 WVal = F32(p.wgVal);
+  U32 WIdx = U32(p.wgIdx);
+  for (uint i = tid; i < p.numWg; i += 256u) {
+    float v = WVal.v[i];
+    if (v > bestV) {
+      bestV = v;
+      bestI = WIdx.v[i];
+    }
+  }
+
+  float wMax = subgroupMax(bestV);
+  uvec4 m = subgroupBallot(bestV == wMax);
+  uint winLane = subgroupBallotFindLSB(m);
+  uint wIdx = subgroupBroadcast(bestI, winLane);
+  if (lane == 0u) {
+    sVal[sg] = wMax;
+    sIdx[sg] = wIdx;
+  }
+  barrier();
+
+  uint gIdx = 0u;
+  if (sg == 0u) {
+    float lv = (lane < 8u) ? sVal[lane] : -1e30;
+    uint li = (lane < 8u) ? sIdx[lane] : 0u;
+    float gMax = subgroupMax(lv);
+    uvec4 gm = subgroupBallot(lv == gMax);
+    uint gWin = subgroupBallotFindLSB(gm);
+    gIdx = subgroupBroadcast(li, gWin);
+    if (lane == 0u) gMaxShared = gMax;
+  }
+
+  if (p.needPeak == 0u) {
+    if (sg == 0u && lane == 0u) {
+      uint tok = (p.shortlist != 0u) ? U32(p.shortlist).v[gIdx] : gIdx;
+      U32(p.draftOut).v[p.step] = tok;
+      F32(p.peaksOut).v[p.step] = 0.0;
+      U32(p.prevTokBuf).v[0] = tok;
+    }
+    return;
+  }
+  barrier();
+
+  float gMax = gMaxShared;
+  float sumE = 0.0;
+  F32 WSum = F32(p.wgSum);
+  for (uint i = tid; i < p.numWg; i += 256u) {
+    float v = WVal.v[i];
+    if (v > -1e29) sumE += WSum.v[i] * exp(v - gMax);
+  }
+  float ws = subgroupAdd(sumE);
+  if (lane == 0u) sSum[sg] = ws;
+  barrier();
+
+  if (sg == 0u) {
+    float ls = (lane < 8u) ? sSum[lane] : 0.0;
+    float totS = subgroupAdd(ls);
+    if (lane == 0u) {
+      uint tok = (p.shortlist != 0u) ? U32(p.shortlist).v[gIdx] : gIdx;
+      float peak = (totS > 0.0) ? (1.0 / totS) : 0.0;
+      U32(p.draftOut).v[p.step] = tok;
+      F32(p.peaksOut).v[p.step] = peak;
+      U32(p.prevTokBuf).v[0] = tok;
+
+      if (p.step == 0u) {
+        bool cont = (p.adaptiveStop == 0u) || (peak >= 0.28);
+        write_ind(cont ? 1u : 0u, cont ? p.numWg : 0u, cont ? 1u : 0u);
+      } else if (p.adaptiveStop != 0u) {
+        if (p.step == 1u) {
+          float p01 = F32(p.peaksOut).v[0] * peak;
+          if (p01 < 0.25) write_ind(0u, 0u, 0u);
+        } else if (p.step == 2u) {
+          float p012 = F32(p.peaksOut).v[0] * F32(p.peaksOut).v[1] * peak;
+          if (p012 < 0.45) write_ind(0u, 0u, 0u);
+        }
+      }
+    }
+  }
+}

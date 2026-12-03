@@ -1,0 +1,104 @@
+#version 460
+// LDS-tiled batched INT8-per-channel GEMV for BT=2..8:
+//   LANES=16 (8 rows/WG, 2 rows/subgroup), 4 waves/WG (128 threads).
+//   Stages 512-B (32 uvec4) tiles of all BT A8 code vectors in 4 KB LDS so
+//   X is read from global memory ONCE per 8 rows instead of 8x per row
+//   (eliminates L1 thrashing at K=9216 and cuts 64-bit address ALU 8x).
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint BT = 8;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t w, a8, scaleOut, out_;
+  uint K, rows, a8Stride, outStride;
+} p;
+
+const uint TILE_W = 32u; // 512 B per token
+shared uvec4 sX[BT][TILE_W];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint lane = gl_SubgroupInvocationID;
+  uint sub = lane >> 4u, l = lane & 15u;
+  uint row = gl_WorkGroupID.x * 8u + gl_SubgroupID * 2u + sub;
+  bool alive = row < p.rows;
+
+  uint words = p.K >> 4u;
+  uint64_t wRow = p.w + uint64_t(row) * p.K;
+  V4 W = V4(wRow);
+
+  int acc[BT];
+  [[unroll]] for (uint t = 0u; t < BT; ++t) acc[t] = 0;
+
+  uint fullEnd = words & ~31u;
+  for (uint k0 = 0u; k0 < fullEnd; k0 += TILE_W) {
+    for (uint e = tid; e < BT * TILE_W; e += 128u) {
+      uint t = e >> 5u;
+      uint wi = e & 31u;
+      sX[t][wi] = V4(p.a8 + uint64_t(t) * p.a8Stride + A8_CODES).v[k0 + wi];
+    }
+    barrier();
+
+    if (alive) {
+      uvec4 w0 = W.v[k0 + l];
+      uvec4 w1 = W.v[k0 + l + 16u];
+      [[unroll]] for (uint t = 0u; t < BT; ++t) {
+        uvec4 x0 = sX[t][l];
+        uvec4 x1 = sX[t][l + 16u];
+        acc[t] += dotPacked4x8EXT(int(w0.x), int(x0.x)) + dotPacked4x8EXT(int(w0.y), int(x0.y)) +
+                  dotPacked4x8EXT(int(w0.z), int(x0.z)) + dotPacked4x8EXT(int(w0.w), int(x0.w));
+        acc[t] += dotPacked4x8EXT(int(w1.x), int(x1.x)) + dotPacked4x8EXT(int(w1.y), int(x1.y)) +
+                  dotPacked4x8EXT(int(w1.z), int(x1.z)) + dotPacked4x8EXT(int(w1.w), int(x1.w));
+      }
+    }
+    barrier();
+  }
+
+  uint rem = words - fullEnd;
+  if (rem > 0u) {
+    for (uint e = tid; e < BT * TILE_W; e += 128u) {
+      uint t = e >> 5u;
+      uint wi = e & 31u;
+      if (wi < rem) sX[t][wi] = V4(p.a8 + uint64_t(t) * p.a8Stride + A8_CODES).v[fullEnd + wi];
+    }
+    barrier();
+
+    if (alive) {
+      uvec4 w0 = (l < rem) ? W.v[fullEnd + l] : uvec4(0u);
+      uvec4 w1 = (l + 16u < rem) ? W.v[fullEnd + l + 16u] : uvec4(0u);
+      [[unroll]] for (uint t = 0u; t < BT; ++t) {
+        if (l < rem) {
+          uvec4 x0 = sX[t][l];
+          acc[t] += dotPacked4x8EXT(int(w0.x), int(x0.x)) + dotPacked4x8EXT(int(w0.y), int(x0.y)) +
+                    dotPacked4x8EXT(int(w0.z), int(x0.z)) + dotPacked4x8EXT(int(w0.w), int(x0.w));
+        }
+        if (l + 16u < rem) {
+          uvec4 x1 = sX[t][l + 16u];
+          acc[t] += dotPacked4x8EXT(int(w1.x), int(x1.x)) + dotPacked4x8EXT(int(w1.y), int(x1.y)) +
+                    dotPacked4x8EXT(int(w1.z), int(x1.z)) + dotPacked4x8EXT(int(w1.w), int(x1.w));
+        }
+      }
+    }
+  }
+
+  if (!alive) return;
+
+  float so = bf16_at(p.scaleOut, row);
+  [[unroll]] for (uint t = 0u; t < BT; ++t) {
+    int a = subgroupClusteredAdd(acc[t], 16u);
+    uint64_t a8 = p.a8 + uint64_t(t) * p.a8Stride;
+    uint n = U32(a8).v[1];
+    float sparse = 0.0;
+    for (uint k = l; k < n; k += 16u) {
+      uint c = U32(a8).v[2u + k];
+      sparse += float(I8(wRow).v[c]) * F32(a8).v[34u + k];
+    }
+    sparse = subgroupClusteredAdd(sparse, 16u);
+    if (l == 0u) {
+      float s = F32(a8).v[0];
+      F32(p.out_ + uint64_t(t) * p.outStride * 4u).v[row] = (float(a) * s + sparse) * so;
+    }
+  }
+}

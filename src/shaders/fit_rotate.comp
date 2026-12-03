@@ -1,16 +1,17 @@
 #version 460
 // SHI4 fitting (Vulkan port of hip/fit.hip): rows of BF16 W -> FP32
-// W*diag(signs) then normalized H512 on each 512 block. Workgroup per row.
+// W*diag(signs) then normalized Hadamard on each H-element block (H in {128,256,512}).
+// Workgroup per row.
 #include "common.glsl"
 layout(local_size_x = 256) in;
-layout(push_constant, scalar) uniform P { uint64_t src, signs, dst; uint K, rowOffset; } p;
+layout(push_constant, scalar) uniform P { uint64_t src, signs, dst; uint K, rowOffset, H; } p;
 shared float v[4096];
 void main() {
   uint row = gl_WorkGroupID.x + p.rowOffset, tid = gl_LocalInvocationID.x, K = p.K;
   for (uint k = tid; k < K; k += 256)
     v[k] = bf16(U16(p.src + uint64_t(row) * K * 2).v[k]) * F32(p.signs).v[k];
   barrier();
-  for (uint h = 1; h < 512; h <<= 1) {
+  for (uint h = 1; h < p.H; h <<= 1) {
     for (uint j = tid; j < K / 2; j += 256) {
       uint i = (j / h) * 2 * h + (j % h);
       float a = v[i], b = v[i + h];
@@ -19,5 +20,6 @@ void main() {
     }
     barrier();
   }
-  for (uint k = tid; k < K; k += 256) F32(p.dst + uint64_t(row) * K * 4).v[k] = v[k] * 0.044194173824159216;
+  float norm = inversesqrt(float(p.H));
+  for (uint k = tid; k < K; k += 256) F32(p.dst + uint64_t(row) * K * 4).v[k] = v[k] * norm;
 }

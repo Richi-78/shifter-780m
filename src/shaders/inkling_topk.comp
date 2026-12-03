@@ -1,0 +1,50 @@
+#version 460
+// Inkling MoE router: sigmoid(logits) + exp_bias for selection, top-K (K <= 8),
+// renormalize sigmoid(logits) over selected K and multiply by routeScale.
+// One 32-lane subgroup per token (E = 128, 4 logits per lane).
+#include "common.glsl"
+layout(local_size_x = 32) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t logits, bias, sel, wts;
+  uint E, K;
+  float routeScale;
+} p;
+void main() {
+  uint lane = gl_SubgroupInvocationID, tok = gl_WorkGroupID.x;
+  F32 L = F32(p.logits + uint64_t(tok) * p.E * 4);
+  F32 B = F32(p.bias);
+  U32 SEL = U32(p.sel + uint64_t(tok) * p.K * 4);
+  F32 WTS = F32(p.wts + uint64_t(tok) * p.K * 4);
+  float pr[4], sc[4];
+  for (uint i = 0; i < 4; ++i) {
+    uint idx = i * 32u + lane;
+    float p0 = sigmoid(L.v[idx]);
+    pr[i] = p0;
+    sc[i] = p0 + B.v[idx];
+  }
+  float z = 1e-20, picked[8];
+  uint ids[8];
+  for (uint k = 0; k < p.K; ++k) {
+    float best = -1e30;
+    uint bi = 0xFFFFFFFFu;
+    for (uint i = 0; i < 4; ++i)
+      if (sc[i] > best) { best = sc[i]; bi = i * 32u + lane; }
+    float g = subgroupMax(best);
+    uint id = subgroupMin(best == g ? bi : 0xFFFFFFFFu);
+    float w_sel = 0.0;
+    for (uint i = 0; i < 4; ++i) {
+      if (i * 32u + lane == id) {
+        w_sel = pr[i];
+        sc[i] = -1e30;
+      }
+    }
+    w_sel = subgroupAdd(w_sel);
+    picked[k] = w_sel;
+    ids[k] = id;
+    z += w_sel;
+  }
+  if (lane < p.K) {
+    SEL.v[lane] = ids[lane];
+    WTS.v[lane] = (picked[lane] / z) * p.routeScale;
+  }
+}

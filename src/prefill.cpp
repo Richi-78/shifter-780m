@@ -16,7 +16,7 @@
 namespace eng {
 
 namespace {
-struct QuantPush { uint64_t x, signs, scaleIn, sel, scaleMap, tok, out; uint32_t K, xStride, rowBase, rowStride, outStride; };
+struct QuantPush { uint64_t x, signs, scaleIn, sel, scaleMap, tok, out; uint32_t K, xStride, rowBase, rowStride, outStride; float beta, lb; };
 struct GemmPush { uint64_t w, a8, scaleOut, y, cnt, off, corr, tiles; uint32_t K, rows, rowsPerExpert, rowBase, T, ldy, yCol, wuStride, wuRow0; };
 struct NormPush { uint64_t x, w, y, gate; uint32_t n, offset; float eps; };
 struct Bf16Push { uint64_t w, x, y; uint32_t K, rows; };
@@ -519,6 +519,10 @@ uint32_t Model::fa_splits(uint32_t Tn, uint32_t pos0, uint32_t &kbPer) const {
 
 // Consume `ids` from position(); the logits of the last one become current.
 void Model::prefill(const std::vector<uint32_t> &ids) {
+  if (isInkling_) {
+    inkling_prefill(ids);
+    return;
+  }
   const auto &c = ck_.config();
   const uint32_t H = c.hidden;
   if (pos_ + ids.size() > opt_.capacity)
@@ -539,7 +543,7 @@ void Model::prefill(const std::vector<uint32_t> &ids) {
   // small-batch verify path: batched GEMVs and split-K decode attention instead
   // of 128-row prefill tiles that are mostly padding. Same state, KV, MTP KV
   // and logits as the batched prefill (`--check-verify`).
-  if (mtpEnabled_ && !lpTargets_ && ids.size() <= MaxVerify && !std::getenv("ENGINE_NO_VERIFY_FEED")) {
+  if (mtpEnabled_ && !lpTargets_ && ids.size() <= max_verify() && !std::getenv("ENGINE_NO_VERIFY_FEED")) {
     for (uint32_t token : ids)
       if (token >= c.vocab)
         throw sq::Error("token id out of range");

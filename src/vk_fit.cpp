@@ -7,7 +7,7 @@
 namespace fit {
 
 namespace {
-struct RotPush { uint64_t src, signs, dst; uint32_t K, rowOffset; };
+struct RotPush { uint64_t src, signs, dst; uint32_t K, rowOffset, H; };
 struct RowsPush { uint64_t w, ci, q, r, co, loss; uint32_t N, K, rowOffset; };
 struct StatsPush { uint64_t w, q, r, co, num, den; uint32_t N, K, M, idxOffset; };
 constexpr uint64_t RowsPerSubmit = 4096;
@@ -42,9 +42,10 @@ vk::Buffer &VkFitter::buffer(int slot, std::size_t bytes) {
 }
 
 Result VkFitter::fit(const uint16_t *bf16, uint32_t M, uint32_t N, uint32_t K, const std::vector<float> &signs,
-                     int iterations) {
-  if (K % 512 || K > 4096 || signs.size() != K)
-    throw vk::Error("fit: K must be a multiple of 512, at most 4096");
+                     int iterations, uint32_t hadamardBlock) {
+  if ((hadamardBlock != 128 && hadamardBlock != 256 && hadamardBlock != 512) || K % hadamardBlock ||
+      K > 4096 || signs.size() != K)
+    throw vk::Error("fit: K must be a multiple of hadamardBlock (128/256/512), at most 4096");
   const uint64_t rows = uint64_t(M) * N, G = K / 8;
   auto &src = buffer(0, rows * K * 2), &w = buffer(1, rows * K * 4), &sg = buffer(2, K * 4);
   auto &ci = buffer(3, uint64_t(M) * K * 4), &q = buffer(4, rows * G * 4), &r = buffer(5, rows * G);
@@ -54,7 +55,7 @@ Result VkFitter::fit(const uint16_t *bf16, uint32_t M, uint32_t N, uint32_t K, c
   gpu_.upload(sg, 0, signs.data(), K * 4);
   for (uint64_t r0 = 0; r0 < rows; r0 += 32768) {
     gpu_.begin();
-    RotPush rp{src.address, sg.address, w.address, K, uint32_t(r0)};
+    RotPush rp{src.address, sg.address, w.address, K, uint32_t(r0), hadamardBlock};
     gpu_.dispatch(rotate_, rp, uint32_t(std::min<uint64_t>(32768, rows - r0)));
     gpu_.submit_wait();
   }

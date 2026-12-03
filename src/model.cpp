@@ -12,7 +12,7 @@ namespace eng {
 
 namespace {
 // Push-constant blocks; field order and types mirror the shaders (scalar layout).
-struct QuantPush { uint64_t x, signs, scaleIn, sel, scaleMap, tok, out; uint32_t K, xStride, rowBase, rowStride, outStride; };
+struct QuantPush { uint64_t x, signs, scaleIn, sel, scaleMap, tok, out; uint32_t K, xStride, rowBase, rowStride, outStride; float beta, lb; };
 struct GemvI8Push { uint64_t w, a8, scaleOut, out, sel; uint32_t K, rows, a8Stride, outStride; };
 struct GemvSqPush { uint64_t w, a8, scaleOut, out, sel; uint32_t K, rowsPerExpert, a8Stride, outStride; };
 struct GemvShi4Push { uint64_t w, corr, a8, scaleOut, out, sel; uint32_t K, rowsPerExpert, a8Stride, outStride; };
@@ -49,10 +49,19 @@ std::string T(uint32_t i) { return "text.layers." + std::to_string(i) + "."; }
 } // namespace
 
 Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv, Options o)
-    : ck_(gguf), opt_(o), gpu_(o.verbose) {
+    : ck_(gguf), modelPath_(gguf), opt_(o), gpu_(o.verbose) {
   if (opt_.chunk > opt_.capacity)
     opt_.chunk = opt_.capacity;
   const auto &c = ck_.config();
+  isInkling_ = (c.modelType == "inkling2_loop_text");
+  if (isInkling_) {
+    if (opt_.draft.empty() && (opt_.mtp || opt_.specK > 0)) {
+      auto cand = gguf.parent_path() / "Inkling-2-Mini-DSpark.gguf";
+      if (std::filesystem::exists(cand)) opt_.draft = cand;
+    }
+    inkling_init(spv);
+    return;
+  }
   auto mk = [&](const char *name, uint32_t push, std::vector<uint32_t> spec = {}) {
     return gpu_.pipeline(spv / (std::string(name) + ".spv"), push, std::move(spec));
   };
@@ -71,7 +80,7 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
           mk("gemv_sq", sizeof(GemvSqPush), {bits, lanes, 0u});
   pipe_["sq6_32_idx"] = mk("gemv_sq", sizeof(GemvSqPush), {6u, 32u, 1u});
   pipe_["mtp_prep"] = mk("mtp_prep", sizeof(MtpPrepPush));
-  for (uint32_t bt = 2; bt <= MaxVerify; ++bt) {
+  for (uint32_t bt = 2; bt <= 5; ++bt) {
     pipe_["gemv_i8_b" + std::to_string(bt)] = mk("gemv_i8_b", sizeof(GemvI8BPush), {bt});
     pipe_["attn_dec_b" + std::to_string(bt)] = mk("attn_dec_b", sizeof(AttnPush), {bt});
   }
@@ -245,6 +254,7 @@ Model::~Model() {
   gpu_.free(specGdnQkv_);
   gpu_.free(specGdnAb_);
   gpu_.free(specHiddens_);
+  gpu_.free(specTaps_);
 }
 
 void Model::upload_weights() {
@@ -414,9 +424,9 @@ void Model::ensure_kv(uint32_t needPositions) {
     target = opt_.capacity;
   if (target <= kvCommitted_)
     return;
-  uint64_t sliceStride = uint64_t(opt_.capacity) * 256 * 2;
+  uint64_t sliceStride = uint64_t(opt_.capacity) * kvElemBytes_;
   gpu_.bind_sparse_slices(kv_, kv_slice_count(), sliceStride,
-                          uint64_t(kvCommitted_) * 512, uint64_t(target) * 512, "kv slab");
+                          uint64_t(kvCommitted_) * kvElemBytes_, uint64_t(target) * kvElemBytes_, "kv slab");
   kvCommitted_ = target;
 }
 
@@ -426,8 +436,8 @@ void Model::reset() {
   gpu_.fill_zero(state_);
   if (kv_.sparse) {
     if (kvCommitted_ > 0)
-      gpu_.fill_zero_slices(kv_, kv_slice_count(), uint64_t(opt_.capacity) * 512,
-                            uint64_t(kvCommitted_) * 512);
+      gpu_.fill_zero_slices(kv_, kv_slice_count(), uint64_t(opt_.capacity) * kvElemBytes_,
+                            uint64_t(kvCommitted_) * kvElemBytes_);
   } else {
     gpu_.fill_zero(kv_);
   }
@@ -731,6 +741,8 @@ std::vector<float> Model::layer_once(uint32_t layer, const std::vector<float> &x
 
 uint32_t Model::kv_slice_count() const {
   const auto &c = ck_.config();
+  if (isInkling_)
+    return inkSlots_ * 2 * c.kvHeads;
   uint32_t attnLayers = 0;
   for (bool full : c.fullAttention)
     attnLayers += full;
@@ -890,8 +902,8 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
   if (!sn.state.buffer)
     sn.state = gpu_.alloc(state_.size, "snapshot");
   const uint32_t nSlices = kv_slice_count();
-  const uint64_t sliceStride = uint64_t(opt_.capacity) * 256 * 2;
-  const uint64_t sliceBytes = uint64_t(pos_) * 256 * 2;
+  const uint64_t sliceStride = uint64_t(opt_.capacity) * kvElemBytes_;
+  const uint64_t sliceBytes = uint64_t(pos_) * kvElemBytes_;
   if (saveKv && pos_ > 0) {
     uint64_t need = uint64_t(nSlices) * sliceBytes;
     if (sn.kv.size < need) {
@@ -914,7 +926,9 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
   sn.pos = pos_;
   sn.hasKv = saveKv && pos_ > 0;
   sn.logits = lastLogits_;
-  if (mtpEnabled_ && pos_ > 0) {
+  if (dspark_ && pos_ > 0) {
+    dspark_->save_last_taps(sn.lastHidden);
+  } else if (mtpEnabled_ && pos_ > 0 && !isInkling_) {
     sn.lastHidden.resize(H);
     std::memcpy(sn.lastHidden.data(), io_.map, H * 4);
   } else {
@@ -928,12 +942,12 @@ bool Model::restore(uint32_t slot) {
     return false;
   auto &sn = snapshots_[slot];
   const uint32_t nSlices = kv_slice_count();
-  const uint64_t sliceStride = uint64_t(opt_.capacity) * 256 * 2;
-  const uint64_t sliceBytes = uint64_t(sn.pos) * 256 * 2;
+  const uint64_t sliceStride = uint64_t(opt_.capacity) * kvElemBytes_;
+  const uint64_t sliceBytes = uint64_t(sn.pos) * kvElemBytes_;
   const uint32_t H = ck_.config().hidden;
   if (sn.hasKv && sn.pos > 0)
     ensure_kv(sn.pos);
-  if (mtpEnabled_ && sn.lastHidden.size() == H)
+  if (!dspark_ && mtpEnabled_ && !isInkling_ && sn.lastHidden.size() == H)
     std::memcpy(io_.map, sn.lastHidden.data(), H * 4);
   gpu_.begin();
   gpu_.copy(sn.state, 0, state_, 0, state_.size);
@@ -941,9 +955,11 @@ bool Model::restore(uint32_t slot) {
     for (uint32_t s = 0; s < nSlices; ++s)
       gpu_.copy(sn.kv, uint64_t(s) * sliceBytes, kv_, uint64_t(s) * sliceStride, sliceBytes);
   }
-  if (mtpEnabled_ && sn.lastHidden.size() == H)
+  if (!dspark_ && mtpEnabled_ && !isInkling_ && sn.lastHidden.size() == H)
     gpu_.copy(io_, 0, scratch_, off_["mtp_last_h"], H * 4);
   gpu_.submit_wait();
+  if (dspark_ && !sn.lastHidden.empty())
+    dspark_->load_last_taps(sn.lastHidden);
   // KV entries at positions >= sn.pos are stale but never read: attention
   // only covers [0, pos] and each step overwrites its own position.
   pos_ = sn.pos;
@@ -971,7 +987,7 @@ bool Model::save_snapshot(uint32_t slot, const std::filesystem::path &path) {
     return false;
   auto &sn = snapshots_[slot];
   const uint32_t nSlices = kv_slice_count();
-  const uint64_t kvBytes = uint64_t(nSlices) * sn.pos * 256 * 2;
+  const uint64_t kvBytes = uint64_t(nSlices) * sn.pos * kvElemBytes_;
   if (sn.kv.size < kvBytes)
     return false;
 
@@ -1049,7 +1065,7 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
   const uint32_t needHidden = mtpEnabled_ ? c.hidden : 0u;
   if (hdr.modelSize != ck_.file_size() || hdr.stateBytes != state_.size ||
       hdr.nSlices != nSlices || hdr.pos == 0 || hdr.pos >= opt_.capacity ||
-      hdr.kvBytes != uint64_t(nSlices) * hdr.pos * 256 * 2 ||
+      hdr.kvBytes != uint64_t(nSlices) * hdr.pos * kvElemBytes_ ||
       (hdr.logitsCount != 0 && hdr.logitsCount != c.vocab) ||
       hdr.hiddenCount != needHidden)
     return false;
@@ -1111,6 +1127,8 @@ void Model::U32Set(uint32_t expert) {
 }
 
 std::vector<float> Model::step(uint32_t token, int stopAfter) {
+  if (isInkling_)
+    return inkling_step(token, stopAfter);
   const auto &c = ck_.config();
   if (pos_ >= opt_.capacity)
     throw sq::Error("context capacity exhausted");

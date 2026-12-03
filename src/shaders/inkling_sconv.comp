@@ -1,0 +1,37 @@
+#version 460
+// Causal 4-tap ShortConv with optional dynamic per-head taps and optional residual add:
+//   out[t] = (cur[t] + sum_{lag=0..3} hist[lag]*w[lag] + sum dyn) * invDenom (+ add[t])
+// One thread per channel c (local_size_x = 128), loops sequentially over T tokens.
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t x, w, ring, dyn, add_, out_;
+  uint C, T, xStride, dynHeads;
+  float invDenom;
+} p;
+void main() {
+  uint c = gl_GlobalInvocationID.x;
+  if (c >= p.C) return;
+  vec4 w = F4(p.w + uint64_t(c) * 16u).v[0];
+  float r0 = F32(p.ring).v[0u * p.C + c];
+  float r1 = F32(p.ring).v[1u * p.C + c];
+  float r2 = F32(p.ring).v[2u * p.C + c];
+  uint head = p.dyn != 0 ? (c / (p.C / p.dynHeads)) : 0u;
+  for (uint t = 0; t < p.T; ++t) {
+    float cur = F32(p.x + uint64_t(t) * p.xStride * 4).v[c];
+    float acc = r0 * w.x + r1 * w.y + r2 * w.z + cur * w.w;
+    if (p.dyn != 0) {
+      vec4 d = F4(p.dyn + (uint64_t(t) * p.dynHeads + head) * 16u).v[0];
+      acc += cur * d.x + r2 * d.y + r1 * d.z + r0 * d.w;
+    }
+    float res = (cur + acc) * p.invDenom;
+    if (p.add_ != 0) res += F32(p.add_ + uint64_t(t) * p.C * 4).v[c];
+    F32(p.out_ + uint64_t(t) * p.C * 4).v[c] = res;
+    r0 = r1;
+    r1 = r2;
+    r2 = cur;
+  }
+  F32(p.ring).v[0u * p.C + c] = r0;
+  F32(p.ring).v[1u * p.C + c] = r1;
+  F32(p.ring).v[2u * p.C + c] = r2;
+}

@@ -1,0 +1,27 @@
+#version 460
+// Merge Inkling split-K attention partials with exact zero-sink logit and sigmoid gate.
+// Grid: (nh, T), local_size_x = 128 (one thread per head dimension).
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t part, gate, out_;
+  uint chunks, nh, hd;
+} p;
+void main() {
+  uint h = gl_WorkGroupID.x, d = gl_LocalInvocationID.x, t = gl_WorkGroupID.y;
+  F32 part = F32(p.part + (uint64_t(t) * p.nh + h) * uint64_t(p.chunks) * 130u * 4u);
+  float m = 0.0; // zero sink logit
+  for (uint c = 0; c < p.chunks; ++c) m = max(m, part.v[c * 130u]);
+  float l = exp(-m), o = 0.0;
+  for (uint c = 0; c < p.chunks; ++c) {
+    float mc = part.v[c * 130u];
+    float lc = part.v[c * 130u + 1u];
+    if (lc > 0.0) {
+      float f = exp(mc - m);
+      l += lc * f;
+      o = fma(part.v[c * 130u + 2u + d], f, o);
+    }
+  }
+  uint idx = uint(t) * p.nh * p.hd + h * p.hd + d;
+  F32(p.out_).v[idx] = (o / l) * sigmoid(F32(p.gate).v[idx]);
+}

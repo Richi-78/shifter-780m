@@ -1,0 +1,30 @@
+#version 460
+// Inkling MoE weighted sum (vectorized 4-wide, optional FP16 yd input):
+//   out[t][d4] = sum_{j=0..K-1} wts[t][j] * yd[slot][d4]
+// Grid: ((n/4 + 255) / 256, T), local_size_x = 256. n % 4 == 0.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint IN_FP16 = 0;
+layout(push_constant, scalar) uniform P {
+  uint64_t yd, wts, pos, out_;
+  uint n, K;
+} p;
+void main() {
+  uint d4 = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+  uint n4 = p.n >> 2u;
+  if (d4 >= n4) return;
+  F32 w = F32(p.wts + uint64_t(t) * p.K * 4u);
+  vec4 acc = vec4(0.0);
+  for (uint j = 0; j < p.K; ++j) {
+    uint r = p.pos != 0 ? U32(p.pos).v[t * p.K + j] : (t * p.K + j);
+    vec4 v;
+    if (IN_FP16 != 0u) {
+      uvec2 hv = V2U(p.yd + uint64_t(r) * p.n * 2u).v[d4];
+      v = vec4(unpackHalf2x16(hv.x), unpackHalf2x16(hv.y));
+    } else {
+      v = F4(p.yd + uint64_t(r) * p.n * 4u).v[d4];
+    }
+    acc = fma(vec4(w.v[j]), v, acc);
+  }
+  F4(p.out_ + uint64_t(t) * p.n * 4u).v[d4] = acc;
+}

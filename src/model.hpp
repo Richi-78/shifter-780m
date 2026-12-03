@@ -2,6 +2,7 @@
 #pragma once
 
 #include "checkpoint.hpp"
+#include "dspark.hpp"
 #ifdef WITH_HSA
 #include "hsa_rt.hpp"
 #endif
@@ -24,9 +25,11 @@ struct Options {
   std::filesystem::path hipDir; // a4.hsaco, gemm.hsaco (default: spv/../hip)
   uint32_t chunk = 4096; // prefill tokens per batch
   uint32_t layersPerSubmit = 2; // prefill layers per GPU submission
-  bool mtp = false;             // load MTP layer weights and maintain MTP KV cache
+  bool mtp = false;             // load MTP/DSpark weights and maintain draft KV cache
   uint32_t specK = 0;           // speculative draft tokens per step (0 = off; >0 enables mtp)
   uint32_t mtpVocab = 32768;    // MTP draft shortlist size (0 = full vocab)
+  bool mtpVocabSet = false;
+  std::filesystem::path draft;  // optional DSpark draft GGUF for Inkling-2-Mini
 };
 
 class Model {
@@ -52,8 +55,14 @@ public:
   bool restore(uint32_t slot);
   const std::vector<float> &current_logits() const { return lastLogits_; }
   bool mtp_enabled() const { return mtpEnabled_; }
+  bool dspark_enabled() const { return dspark_ != nullptr; }
   uint32_t spec_k() const { return mtpEnabled_ ? opt_.specK : 0u; }
-  const std::vector<uint32_t> &mtp_shortlist() const { return mtpVocabIds_; }
+  const std::vector<uint32_t> &mtp_shortlist() const {
+    return dspark_ ? dspark_->shortlist() : mtpVocabIds_;
+  }
+  std::vector<uint32_t> dspark_draft_block(uint32_t anchorTok, uint32_t K,
+                                           std::vector<std::vector<float>> *outLogits = nullptr,
+                                           bool adaptive = true);
   // Run one MTP draft step at MTP position `mtpPos` given `token` and hidden
   // state (either `useChainHidden == false` -> main model's last hidden state,
   // or `true` -> previous MTP step's output hidden state). Writes draft logits
@@ -64,7 +73,9 @@ public:
   // Small-batch speculative verification (2 <= tokens.size() <= MaxVerify):
   // snapshots GDN state, runs all tokens in one GPU submission, returns all T
   // full-vocab logit vectors without advancing pos_. Follow with verify_commit.
-  static constexpr uint32_t MaxVerify = 5;
+  static constexpr uint32_t MaxVerify = 8;
+  uint32_t max_verify() const { return isInkling_ ? 8u : 5u; }
+  bool is_inkling() const { return isInkling_; }
   void verify_forward(const std::vector<uint32_t> &tokens,
                       std::vector<std::vector<float>> &outLogits);
   // Commit the first `keep` tokens (1 <= keep <= tokens.size()) from the last
@@ -84,6 +95,7 @@ public:
   std::vector<float> step(uint32_t token, int stopAfter = -1);
   // GPU time of the last step in ms, by stage, when Options::timing is set.
   std::map<std::string, double> last_timing() const { return timing_; }
+  std::map<std::string, double> dspark_timing() const;
   const std::vector<float> &last_trace() const { return trace_; }
 
 private:
@@ -142,6 +154,26 @@ private:
                      uint32_t ldy, uint32_t split = 0, uint64_t y2 = 0, uint32_t ldy2 = 0,
                      bool swiglu = false, uint32_t xStride = 0);
   void verify_layer(uint32_t layer, uint32_t tokens, uint32_t pos0, uint32_t gdnIdx, uint32_t attnIdx);
+  void inkling_init(const std::filesystem::path &spv);
+  void inkling_upload_weights();
+  void inkling_alloc_batch();
+  void inkling_layer(uint32_t slot, uint32_t phys, uint32_t T, uint32_t pos0, uint64_t xAddr,
+                     std::vector<uint64_t> &blocks, uint64_t msgAddr, bool batchMode,
+                     bool verifyMode = false, uint64_t specRingBase = 0, uint64_t specRingStride = 0);
+  void inkling_head(uint64_t xAddr, const std::vector<uint64_t> &blocks, uint64_t outLogits,
+                    const vk::Buffer *tapBuf = nullptr, uint64_t tap48Off = 0);
+  void inkling_head_batch(uint32_t T, uint64_t xAddr, const std::vector<uint64_t> &blocks,
+                          uint64_t outLogits, uint64_t tap48Addr);
+  void inkling_verify_forward(const std::vector<uint32_t> &tokens,
+                              std::vector<std::vector<float>> &outLogits);
+  void inkling_verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
+                             const std::vector<float> &finalLogits);
+  std::vector<float> inkling_step(uint32_t token, int stopAfter);
+  void inkling_prefill(const std::vector<uint32_t> &ids);
+  void inkling_dense_proj(const std::string &weight, uint64_t in, uint32_t T, uint64_t y,
+                          bool useGemm, uint32_t K, uint32_t N, bool f32W);
+  void inkling_quant_linear(const std::string &weight, uint64_t in, uint32_t T, uint64_t y,
+                            bool batchMode);
   void U32Set(uint32_t expert);
   const vk::Pipeline &sq_pipe(const sq::Weight &w);
   const vk::Pipeline &quant_pipe(uint32_t K, bool swiglu = false, bool inFp16 = false);
@@ -149,6 +181,7 @@ private:
                           uint32_t E);
 
   sq::Checkpoint ck_;
+  std::filesystem::path modelPath_;
   Options opt_;
   vk::Gpu gpu_;
   std::map<std::string, vk::Pipeline> pipe_;
@@ -168,8 +201,13 @@ private:
   std::map<std::string, vk::Buffer> scaleMaps_; // expert -> input-scale row
   vk::Buffer scratch_, state_, kv_, io_, batch_;
   vk::Buffer mtpShortlist_;
-  vk::Buffer specState_, specGdnQkv_, specGdnAb_, specHiddens_;
+  vk::Buffer specState_, specGdnQkv_, specGdnAb_, specHiddens_, specTaps_;
+  uint32_t lastVerifyT_ = 0;
   std::vector<uint32_t> mtpVocabIds_;
+  std::unique_ptr<DsparkEngine> dspark_;
+  bool isInkling_ = false;
+  uint32_t inkSlots_ = 0;
+  uint32_t kvElemBytes_ = 512;
   bool mtpEnabled_ = false;
   uint32_t mtpKvLayer_ = 0;
   uint32_t gdnLayers_ = 0;

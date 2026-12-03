@@ -130,17 +130,22 @@ def sq_decode(blocks, bits):
     return v.astype(np.int8).reshape(-1)
 
 
-def hadamard512(x):
-    """Normalized Sylvester Hadamard on consecutive 512 blocks of the last axis."""
+def hadamard(x, block=512):
+    """Normalized Sylvester Hadamard on consecutive `block` chunks of the last axis."""
     shape = x.shape
-    v = x.reshape(-1, 512).copy()
+    v = x.reshape(-1, block).copy()
     h = 1
-    while h < 512:
-        v = v.reshape(-1, 512 // (2 * h), 2, h)
+    while h < block:
+        v = v.reshape(-1, block // (2 * h), 2, h)
         a, b = v[:, :, 0, :].copy(), v[:, :, 1, :].copy()
         v[:, :, 0, :], v[:, :, 1, :] = a + b, a - b
         h *= 2
-    return (v.reshape(shape) / np.sqrt(512.0))
+    return (v.reshape(shape) / np.sqrt(float(block)))
+
+
+def hadamard512(x):
+    """Normalized Sylvester Hadamard on consecutive 512 blocks of the last axis."""
+    return hadamard(x, 512)
 
 
 def protected_a8(x):
@@ -175,9 +180,11 @@ class Projection:
         self.scale_in = g.bf16(rec["input_scale"]).reshape(nseg, self.k)
         self.segments = [(s["begin"], s["end"], s["scale_index"]) for s in rec["input_scale_segments"]]
         self.signs = g.bf16(rec["signs"]) if "signs" in rec else None
+        self.hadamard_block = 512
         if "rotation" in rec:
-            assert rec["rotation"]["block"] == 512
+            assert rec["rotation"]["block"] in (128, 256, 512)
             assert rec["rotation"]["order"] == "signs_then_hadamard_then_input_scale"
+            self.hadamard_block = rec["rotation"]["block"]
         if self.codec == SHI4P:
             self.corr = rec["corrections"]
         if self.codec in SQ_BITS:
@@ -224,7 +231,7 @@ class Projection:
             a, z = max(b, r0), min(e, r1)
             v = x
             if self.signs is not None:
-                v = hadamard512(v * self.signs)
+                v = hadamard(v * self.signs, self.hadamard_block)
             v = v * self.scale_in[si]
             P = self.rows(a, z)
             if mode == "float":

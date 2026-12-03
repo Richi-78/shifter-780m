@@ -1,0 +1,35 @@
+#version 460
+// Shift/save last 3 raw x tokens into ShortConv ring buffer (ring[0..2]).
+// Grid: (C / 128), local_size_x = 128.
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t x, ring, histOut;
+  uint C, T, xStride, histStride;
+} p;
+void main() {
+  uint c = gl_GlobalInvocationID.x;
+  if (c >= p.C) return;
+  F32 Ring = F32(p.ring);
+  float r0 = Ring.v[0u * p.C + c], r1 = Ring.v[1u * p.C + c], r2 = Ring.v[2u * p.C + c];
+  if (p.histOut != 0u) {
+    for (uint t = 0u; t < p.T; ++t) {
+      float cur = F32(p.x + uint64_t(t) * p.xStride * 4u).v[c];
+      r0 = r1;
+      r1 = r2;
+      r2 = cur;
+      F32 Dst = F32(p.histOut + uint64_t(t) * p.histStride);
+      Dst.v[0u * p.C + c] = r0;
+      Dst.v[1u * p.C + c] = r1;
+      Dst.v[2u * p.C + c] = r2;
+    }
+    return;
+  }
+  int i0 = int(p.T) - 3, i1 = int(p.T) - 2, i2 = int(p.T) - 1;
+  float n0 = i0 >= 0 ? F32(p.x + uint64_t(i0) * p.xStride * 4u).v[c] : (i0 == -1 ? r2 : i0 == -2 ? r1 : r0);
+  float n1 = i1 >= 0 ? F32(p.x + uint64_t(i1) * p.xStride * 4u).v[c] : (i1 == -1 ? r2 : i1 == -2 ? r1 : r0);
+  float n2 = i2 >= 0 ? F32(p.x + uint64_t(i2) * p.xStride * 4u).v[c] : (i2 == -1 ? r2 : i2 == -2 ? r1 : r0);
+  Ring.v[0u * p.C + c] = n0;
+  Ring.v[1u * p.C + c] = n1;
+  Ring.v[2u * p.C + c] = n2;
+}

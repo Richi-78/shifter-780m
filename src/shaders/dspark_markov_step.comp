@@ -1,0 +1,137 @@
+#version 460
+// Single-WG DSpark Markov step (rank = 256, 768 outputs):
+//   1. Gather w1[prevTok], concat(state, w1) -> xDyn[512]
+//   2. Compute raw[768] = fixed[step] + rnn_proj[:, :512] @ xDyn
+//   3. Apply Markov gate -> update state[256], compute latent[256] = tanh(out)
+//   4. Quantize latent[256] into protected-A8 record at a8Out (K = 256)
+// Grid: (1), local_size_x = 256 (8 waves).
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t w1, rnnProj, rnnBias, fixedBuf, stateBuf, prevTokBuf, a8Out;
+  uint step, anchorTok, rank, rnnStride;
+} p;
+
+shared float xDyn[512];
+shared float raw[768];
+shared float red[8];
+shared uint redc[8];
+shared uint slots;
+shared uint ocol[32];
+shared float oval[32];
+shared int8_t qbytes[256];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  uint R = p.rank; // 256
+  uint prevTok = (p.step == 0u) ? p.anchorTok : U32(p.prevTokBuf).v[0];
+
+  float stOld = (p.step == 0u) ? 0.0 : F32(p.stateBuf).v[tid];
+  float w1Val = bf16_at(p.w1 + uint64_t(prevTok) * R * 2u, tid);
+  xDyn[tid] = stOld;
+  xDyn[R + tid] = w1Val;
+  barrier();
+
+  // Compute raw[768]: 8 waves iterate 4 rows at a time so loads clause cleanly.
+  uint c0 = lane * 16u;
+  [[unroll]] for (uint j = 0u; j < 16u; ++j) {} // keep xDyn indexed cleanly
+  float xLocal[16];
+  [[unroll]] for (uint j = 0u; j < 16u; ++j) xLocal[j] = xDyn[c0 + j];
+  F32 Fx = F32(p.fixedBuf + uint64_t(p.step) * 3u * R * 4u);
+  for (uint rBase = sg * 4u; rBase < 3u * R; rBase += 32u) {
+    uvec4 w0[4], w1[4];
+    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+      uint64_t wRow = p.rnnProj + uint64_t(rBase + k) * p.rnnStride * 2u;
+      V4U W4 = V4U(wRow);
+      w0[k] = W4.v[lane * 2u + 0u];
+      w1[k] = W4.v[lane * 2u + 1u];
+    }
+    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+      float s = 0.0;
+      uint w[8] = {w0[k].x, w0[k].y, w0[k].z, w0[k].w, w1[k].x, w1[k].y, w1[k].z, w1[k].w};
+      [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+        float a = uintBitsToFloat((w[j] & 0xFFFFu) << 16u);
+        float b = uintBitsToFloat(w[j] & 0xFFFF0000u);
+        s = fma(a, xLocal[j * 2u], fma(b, xLocal[j * 2u + 1u], s));
+      }
+      s = subgroupAdd(s);
+      if (lane == 0u) {
+        uint r = rBase + k;
+        float rb = (p.rnnBias != 0u) ? F32(p.rnnBias).v[r] : 0.0;
+        raw[r] = Fx.v[r] + rb + s;
+      }
+    }
+  }
+  barrier();
+
+  // Markov gate (r = tid in 0..255)
+  float g = sigmoid(raw[tid]);
+  float c = tanh(raw[tid + R]);
+  float o = tanh(raw[tid + 2u * R]);
+  F32(p.stateBuf).v[tid] = g * stOld + (1.0 - g) * c;
+
+  // Quantize `o` [256] into protected-A8 record at p.a8Out.
+  float e = subgroupAdd(o * o);
+  if (subgroupElect()) red[sg] = e;
+  if (tid == 0u) slots = 0u;
+  barrier();
+  float totE = 0.0;
+  for (uint i = 0u; i < 8u; ++i) totE += red[i];
+  float lthr = 6.0 * sqrt(totE / float(R));
+  float lscl = 1e-30;
+  uint totalOut = 0u;
+
+  float av = abs(o);
+  for (int it = 0; it < 32; ++it) {
+    if (it > 0) barrier();
+    bool isOut = av > lthr;
+    uint n = subgroupAdd(isOut ? 1u : 0u);
+    float pk = subgroupMax(isOut ? 0.0 : av);
+    if (subgroupElect()) { redc[sg] = n; red[sg] = pk; }
+    barrier();
+    n = 0u; pk = 0.0;
+    for (uint i = 0u; i < 8u; ++i) { n += redc[i]; pk = max(pk, red[i]); }
+    lscl = max(pk / 127.0, 1e-30);
+    totalOut = n;
+    if (n <= 32u) break;
+    lthr *= 2.0;
+  }
+
+  bool isOut = av > lthr;
+  int q = isOut ? 0 : int(clamp(roundEven(o / lscl), -127.0, 127.0));
+  qbytes[tid] = int8_t(q);
+  if (totalOut > 0u && isOut) {
+    uint s = atomicAdd(slots, 1u);
+    ocol[s] = tid;
+    oval[s] = o;
+  }
+  barrier();
+
+  if (tid < 64u) {
+    uint i0 = uint(qbytes[tid * 4u + 0u]) & 0xFFu;
+    uint i1 = uint(qbytes[tid * 4u + 1u]) & 0xFFu;
+    uint i2 = uint(qbytes[tid * 4u + 2u]) & 0xFFu;
+    uint i3 = uint(qbytes[tid * 4u + 3u]) & 0xFFu;
+    U32(p.a8Out + A8_CODES).v[tid] = i0 | (i1 << 8u) | (i2 << 16u) | (i3 << 24u);
+  }
+  if (tid == 0u) {
+    uint n = slots;
+    for (uint i = 1u; i < n; ++i) {
+      uint col = ocol[i];
+      float val = oval[i];
+      uint j = i;
+      while (j > 0u && ocol[j - 1u] > col) { ocol[j] = ocol[j - 1u]; oval[j] = oval[j - 1u]; --j; }
+      ocol[j] = col;
+      oval[j] = val;
+    }
+    F32(p.a8Out).v[0] = lscl;
+    U32(p.a8Out).v[1] = n;
+    for (uint i = 0u; i < n; ++i) {
+      U32(p.a8Out).v[2u + i] = ocol[i];
+      F32(p.a8Out).v[34u + i] = oval[i];
+    }
+  }
+}

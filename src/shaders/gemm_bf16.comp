@@ -9,6 +9,7 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint F32_W = 0;
 
 layout(push_constant, scalar) uniform P { uint64_t w, x, y; uint K, rows, T; } p;
 
@@ -37,22 +38,36 @@ void main() {
   bool aOk = r < nt;
 
   V4 W4 = V4(p.w + uint64_t(wRow) * p.K * 2);
+  F4 WF4 = F4(p.w + uint64_t(wRow) * p.K * 4);
   F4 X4 = F4(p.x + uint64_t(aTok) * p.K * 4);
 
   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[4];
   [[unroll]] for (uint i = 0; i < 4; ++i)
     acc[i] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
-  // Prefetch k0 = 0 (16 BF16 weights = 2 uvec4, 16 FP32 activations = 4 vec4).
-  uvec4 nw0 = W4.v[h * 2 + 0], nw1 = W4.v[h * 2 + 1];
+  // Prefetch k0 = 0 (16 weights, 16 FP32 activations).
+  uvec4 nw0 = uvec4(0), nw1 = uvec4(0);
+  vec4 fw0 = vec4(0), fw1 = vec4(0), fw2 = vec4(0), fw3 = vec4(0);
+  if (F32_W != 0u) {
+    fw0 = WF4.v[h * 4 + 0]; fw1 = WF4.v[h * 4 + 1]; fw2 = WF4.v[h * 4 + 2]; fw3 = WF4.v[h * 4 + 3];
+  } else {
+    nw0 = W4.v[h * 2 + 0]; nw1 = W4.v[h * 2 + 1];
+  }
   vec4 nx0 = X4.v[h * 4 + 0], nx1 = X4.v[h * 4 + 1], nx2 = X4.v[h * 4 + 2], nx3 = X4.v[h * 4 + 3];
 
   for (uint k0 = 0; k0 < p.K; k0 += KS) {
     barrier();
-    Wp[r * KP2 + h * 4 + 0] = wOk ? bf16_to_f16_pair(nw0.xy) : uvec2(0);
-    Wp[r * KP2 + h * 4 + 1] = wOk ? bf16_to_f16_pair(nw0.zw) : uvec2(0);
-    Wp[r * KP2 + h * 4 + 2] = wOk ? bf16_to_f16_pair(nw1.xy) : uvec2(0);
-    Wp[r * KP2 + h * 4 + 3] = wOk ? bf16_to_f16_pair(nw1.zw) : uvec2(0);
+    if (F32_W != 0u) {
+      Wp[r * KP2 + h * 4 + 0] = wOk ? uvec2(packHalf2x16(fw0.xy), packHalf2x16(fw0.zw)) : uvec2(0);
+      Wp[r * KP2 + h * 4 + 1] = wOk ? uvec2(packHalf2x16(fw1.xy), packHalf2x16(fw1.zw)) : uvec2(0);
+      Wp[r * KP2 + h * 4 + 2] = wOk ? uvec2(packHalf2x16(fw2.xy), packHalf2x16(fw2.zw)) : uvec2(0);
+      Wp[r * KP2 + h * 4 + 3] = wOk ? uvec2(packHalf2x16(fw3.xy), packHalf2x16(fw3.zw)) : uvec2(0);
+    } else {
+      Wp[r * KP2 + h * 4 + 0] = wOk ? bf16_to_f16_pair(nw0.xy) : uvec2(0);
+      Wp[r * KP2 + h * 4 + 1] = wOk ? bf16_to_f16_pair(nw0.zw) : uvec2(0);
+      Wp[r * KP2 + h * 4 + 2] = wOk ? bf16_to_f16_pair(nw1.xy) : uvec2(0);
+      Wp[r * KP2 + h * 4 + 3] = wOk ? bf16_to_f16_pair(nw1.zw) : uvec2(0);
+    }
     Ap[r * KP2 + h * 4 + 0] = aOk ? uvec2(packHalf2x16(nx0.xy), packHalf2x16(nx0.zw)) : uvec2(0);
     Ap[r * KP2 + h * 4 + 1] = aOk ? uvec2(packHalf2x16(nx1.xy), packHalf2x16(nx1.zw)) : uvec2(0);
     Ap[r * KP2 + h * 4 + 2] = aOk ? uvec2(packHalf2x16(nx2.xy), packHalf2x16(nx2.zw)) : uvec2(0);
@@ -62,7 +77,11 @@ void main() {
     uint kn = min(k0 + KS, p.K - KS);
     uint kw = kn / 8 + h * 2;  // uvec4 index (8 BF16s per uvec4)
     uint kx = kn / 4 + h * 4;  // vec4 index (4 FP32s per vec4)
-    nw0 = W4.v[kw + 0]; nw1 = W4.v[kw + 1];
+    if (F32_W != 0u) {
+      fw0 = WF4.v[kx + 0]; fw1 = WF4.v[kx + 1]; fw2 = WF4.v[kx + 2]; fw3 = WF4.v[kx + 3];
+    } else {
+      nw0 = W4.v[kw + 0]; nw1 = W4.v[kw + 1];
+    }
     nx0 = X4.v[kx + 0]; nx1 = X4.v[kx + 1]; nx2 = X4.v[kx + 2]; nx3 = X4.v[kx + 3];
 
     [[unroll]] for (uint kk = 0; kk < 2; ++kk) {

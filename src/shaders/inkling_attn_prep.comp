@@ -1,0 +1,69 @@
+#version 460
+// Inkling attention prep for token t (gl_WorkGroupID.y) at pos = pos0 + t:
+//   h in [0, nh)                 : Q = clip(q_in * q_clip, qkClip) * tau
+//   h in [nh, nh+nkv)            : K = clip(k_in, qkClip) -> FP16 kcache
+//   h in [nh+nkv, nh+2*nkv)      : V = rms_norm(v_in, eps) -> FP16 vcache
+//   h in [nh+2*nkv, 2*nh+2*nkv)  : R = clip(r_in * rel_clip, relClip) * tau
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint Q_FP16 = 0;
+layout(push_constant, scalar) uniform P {
+  uint64_t qIn, kIn, vIn, rIn, qClip, relClip, qOut, rOut, kcache, vcache;
+  uint nh, nkv, hd, dRel, pos0, capacity, qStride, kStride, vStride, rStride, useTau, logFloor;
+  float eps, qkClip, relClipThr, logAlpha;
+} p;
+shared float red[4];
+
+float block_sum(float v) {
+  v = subgroupAdd(v);
+  if (subgroupElect()) red[gl_SubgroupID] = v;
+  barrier();
+  float s = 0.0;
+  [[unroll]] for (uint i = 0; i < 4u; ++i) s += red[i];
+  barrier();
+  return s;
+}
+
+void main() {
+  uint h = gl_WorkGroupID.x, d = gl_LocalInvocationID.x, t = gl_WorkGroupID.y;
+  uint pos = p.pos0 + t;
+  float tau = p.useTau != 0u ? (1.0 + p.logAlpha * log(max(1.0, float(pos + 1u) / float(p.logFloor)))) : 1.0;
+
+  if (h < p.nh) {
+    float v = F32(p.qIn + (uint64_t(t) * p.qStride + h * p.hd) * 4).v[d] *
+              F32(p.qClip + uint64_t(h) * p.hd * 4).v[d];
+    float nrm = sqrt(block_sum(v * v));
+    float sc = (p.qkClip / max(nrm, p.qkClip)) * tau;
+    if (Q_FP16 != 0u)
+      F16(p.qOut + (uint64_t(t) * p.nh + h) * (p.hd * 2u)).v[d] = float16_t(v * sc);
+    else
+      F32(p.qOut + (uint64_t(t) * p.nh + h) * p.hd * 4).v[d] = v * sc;
+    return;
+  }
+  if (h < p.nh + p.nkv) {
+    uint kvh = h - p.nh;
+    float v = F32(p.kIn + (uint64_t(t) * p.kStride + kvh * p.hd) * 4).v[d];
+    float nrm = sqrt(block_sum(v * v));
+    float sc = p.qkClip / max(nrm, p.qkClip);
+    F16(p.kcache + (uint64_t(kvh) * p.capacity + pos) * (p.hd * 2u)).v[d] = float16_t(v * sc);
+    return;
+  }
+  if (h < p.nh + 2u * p.nkv) {
+    uint vh = h - p.nh - p.nkv;
+    float v = F32(p.vIn + (uint64_t(t) * p.vStride + vh * p.hd) * 4).v[d];
+    float inv = inversesqrt(block_sum(v * v) / float(p.hd) + p.eps);
+    F16(p.vcache + (uint64_t(vh) * p.capacity + pos) * (p.hd * 2u)).v[d] = float16_t(v * inv);
+    return;
+  }
+  uint rh = h - p.nh - 2u * p.nkv;
+  float v = (d < p.dRel)
+      ? F32(p.rIn + (uint64_t(t) * p.rStride + rh * p.dRel) * 4).v[d] *
+            F32(p.relClip + uint64_t(rh) * p.dRel * 4).v[d]
+      : 0.0;
+  float nrm = sqrt(block_sum(v * v));
+  if (d < p.dRel) {
+    float sc = (p.relClipThr / max(nrm, p.relClipThr)) * tau;
+    F32(p.rOut + (uint64_t(t) * p.nh + rh) * p.dRel * 4).v[d] = v * sc;
+  }
+}

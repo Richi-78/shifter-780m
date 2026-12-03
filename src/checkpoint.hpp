@@ -40,7 +40,8 @@ struct Weight {
   std::string core, inputScale, outputScale, signs; // tensor names ("" if absent)
   std::string corrections;                          // SHI4P group corrections
   std::vector<Segment> segments;
-  bool rotated = false; // signs -> normalized H512 -> input scale
+  bool rotated = false; // signs -> normalized Hadamard -> input scale
+  uint32_t hadamardBlock = 0;
 };
 
 // A logical parameter's row slice of one weight.
@@ -50,11 +51,16 @@ struct Slice {
 };
 
 struct Config {
+  std::string modelType;
   uint32_t hidden = 0, layers = 0, heads = 0, kvHeads = 0, headDim = 0, rotaryDim = 0;
   uint32_t linKeyHeads = 0, linValueHeads = 0, linKeyDim = 0, linValueDim = 0, convKernel = 0;
-  uint32_t experts = 0, topK = 0, expertFf = 0, sharedFf = 0, vocab = 0;
-  float eps = 0, ropeTheta = 0;
+  uint32_t experts = 0, topK = 0, expertFf = 0, sharedFf = 0, vocab = 0, unpaddedVocab = 0;
+  uint32_t swaWindow = 0, dRel = 0, relExtent = 0, attnResBlock = 0, logScaleFloor = 0;
+  uint32_t loopStart = 0, loopEnd = 0, loopPasses = 0, loopGateRank = 0;
+  float eps = 0, ropeTheta = 0, qkClip = 0, relClip = 0, logScaleAlpha = 0;
+  float situBeta = 0, situLinearBeta = 0, routeScale = 1.0f, logitSoftcap = 0;
   std::vector<bool> fullAttention; // per layer
+  std::vector<bool> isSwa;         // per layer (Inkling 2)
 };
 
 class Checkpoint {

@@ -1,0 +1,42 @@
+#version 460
+// Loop gate input prep: out[t][0..H) = rms_norm(cur[t]), out[t][H..2H) = rms_norm(msg[t]).
+// Vectorized F4 loads/stores + single barrier for both norms.
+// Workgroup per token t (local_size_x = 256). H % 4 == 0.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t cur, msg, out_;
+  uint H, msgQ, msgStride;
+  float eps;
+} p;
+shared float red[2][8];
+
+void main() {
+  uint t = gl_WorkGroupID.x, T = gl_NumWorkGroups.x, tid = gl_LocalInvocationID.x;
+  uint H4 = p.H >> 2u;
+  F4 Cur4 = F4(p.cur + uint64_t(t) * p.H * 4);
+  F4 Msg4 = F4(p.msg + (uint64_t(p.msgQ) * T + t) * p.H * 4);
+  F4 Out4 = F4(p.out_ + uint64_t(t) * 2u * p.H * 4);
+
+  float ss0 = 0.0, ss1 = 0.0;
+  for (uint i = tid; i < H4; i += 256u) {
+    vec4 a = Cur4.v[i], b = Msg4.v[i];
+    ss0 += dot(a, a);
+    ss1 += dot(b, b);
+  }
+  ss0 = subgroupAdd(ss0);
+  ss1 = subgroupAdd(ss1);
+  if (subgroupElect()) {
+    red[0][gl_SubgroupID] = ss0;
+    red[1][gl_SubgroupID] = ss1;
+  }
+  barrier();
+  float tot0 = subgroupAdd(gl_SubgroupInvocationID < 8u ? red[0][gl_SubgroupInvocationID] : 0.0);
+  float tot1 = subgroupAdd(gl_SubgroupInvocationID < 8u ? red[1][gl_SubgroupInvocationID] : 0.0);
+  float inv0 = inversesqrt(tot0 / float(p.H) + p.eps);
+  float inv1 = inversesqrt(tot1 / float(p.H) + p.eps);
+  for (uint i = tid; i < H4; i += 256u) {
+    Out4.v[i] = Cur4.v[i] * inv0;
+    Out4.v[H4 + i] = Msg4.v[i] * inv1;
+  }
+}
