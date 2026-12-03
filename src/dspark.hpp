@@ -52,6 +52,7 @@ class DsparkEngine {
 
   void save_last_taps(std::vector<float> &out) const;
   void load_last_taps(const std::vector<float> &in);
+  void ensure_kv(uint32_t needPositions);
   uint64_t kv_snapshot_bytes(uint32_t pos) const;
   void record_snapshot_kv(uint32_t pos, const vk::Buffer &dst) const;
   void record_restore_kv(uint32_t pos, const vk::Buffer &src);
@@ -91,6 +92,7 @@ class DsparkEngine {
   std::vector<const char *> stamps_;
   std::map<std::string, double> lastTiming_;
   uint32_t capacity_ = 0;
+  uint32_t kvCommitted_ = 0;
   uint32_t vocabRows_ = 0; // active draft head row count (shortlist size or unpaddedVocab)
   uint64_t targetTokNormAddr_ = 0;
 

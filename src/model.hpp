@@ -16,7 +16,7 @@
 namespace eng {
 
 struct Options {
-  uint32_t capacity = 8192; // KV positions
+  uint32_t capacity = 204800; // KV positions (200K sparse paged by default)
   bool verbose = false;
   bool timing = false; // per-stage GPU timestamps
   bool trace = false;  // keep the residual after every layer (last_trace)

@@ -444,6 +444,7 @@ uint64_t Model::scale_map(const sq::Weight &w) {
 
 
 void Model::ensure_kv(uint32_t needPositions) {
+  if (dspark_) dspark_->ensure_kv(needPositions);
   if (!kv_.sparse || needPositions <= kvCommitted_)
     return;
   constexpr uint32_t SlabTokens = 1024;

@@ -304,7 +304,24 @@ DsparkEngine::DsparkEngine(const std::filesystem::path &ggufPath, const std::fil
   const uint32_t kvDim = cfg_.kvHeads * cfg_.headDim;
   const uint32_t maxChunks = (capacity_ + B + AttnChunk - 1u) / AttnChunk;
 
-  kvCache_ = gpu_.alloc(uint64_t(cfg_.layers) * 2ull * cfg_.kvHeads * capacity_ * cfg_.headDim * 2ull, "dspark kv");
+  const uint64_t kvTotalBytes = uint64_t(cfg_.layers) * 2ull * cfg_.kvHeads * capacity_ * cfg_.headDim * 2ull;
+  const uint64_t sliceStride = uint64_t(capacity_) * cfg_.headDim * 2ull;
+  const uint64_t slabBytes = 1024ull * cfg_.headDim * 2ull;
+  if (gpu_.info().sparseBuffer && !std::getenv("ENGINE_EAGER_KV")) {
+    vk::Buffer sp = gpu_.alloc_sparse(kvTotalBytes, "dspark kv");
+    if (sp.sparseAlign > 0 && (sliceStride % sp.sparseAlign) == 0 &&
+        (slabBytes % sp.sparseAlign) == 0) {
+      kvCache_ = std::move(sp);
+      kvCommitted_ = 0;
+    } else {
+      gpu_.free(sp);
+      kvCache_ = gpu_.alloc(kvTotalBytes, "dspark kv");
+      kvCommitted_ = capacity_;
+    }
+  } else {
+    kvCache_ = gpu_.alloc(kvTotalBytes, "dspark kv");
+    kvCommitted_ = capacity_;
+  }
   lastTaps_ = gpu_.alloc(4ull * H * 4ull, "dspark last taps");
   stepTaps_ = gpu_.alloc(4ull * H * 4ull, "dspark step taps");
   prefillTaps_ = gpu_.alloc(4ull * std::max<uint32_t>(maxPrefillChunk, B) * H * 4ull, "dspark prefill taps");
@@ -349,9 +366,10 @@ DsparkEngine::DsparkEngine(const std::filesystem::path &ggufPath, const std::fil
                             "dspark host io");
 
   if (verbose)
-    std::fprintf(stderr, "dspark: %u layers, block=%u, rank=%u, vocab=%u%s, kv=%.1f MiB\n",
+    std::fprintf(stderr, "dspark: %u layers, block=%u, rank=%u, vocab=%u%s, kv=%.1f MiB (%u pos%s)\n",
                  cfg_.layers, cfg_.blockSize, cfg_.markovRank, vocabRows_,
-                 useShort ? " (shortlist)" : " (full)", kvCache_.size / 1048576.0);
+                 useShort ? " (shortlist)" : " (full)", kvCache_.size / 1048576.0, capacity_,
+                 kvCache_.sparse ? ", sparse paged" : "");
 }
 
 DsparkEngine::~DsparkEngine() {
@@ -390,6 +408,21 @@ void DsparkEngine::load_last_taps(const std::vector<float> &in) {
 
 uint64_t DsparkEngine::kv_snapshot_bytes(uint32_t pos) const {
   return uint64_t(cfg_.layers) * 2ull * cfg_.kvHeads * pos * cfg_.headDim * 2ull;
+}
+
+void DsparkEngine::ensure_kv(uint32_t needPositions) {
+  if (!kvCache_.sparse || needPositions <= kvCommitted_) return;
+  constexpr uint32_t SlabTokens = 1024;
+  uint32_t target = ((needPositions + SlabTokens - 1u) / SlabTokens) * SlabTokens;
+  if (target > capacity_) target = capacity_;
+  if (target <= kvCommitted_) return;
+  const uint32_t elemBytes = cfg_.headDim * 2u;
+  const uint32_t nSlices = cfg_.layers * 2u * cfg_.kvHeads;
+  const uint64_t sliceStride = uint64_t(capacity_) * elemBytes;
+  gpu_.bind_sparse_slices(kvCache_, nSlices, sliceStride,
+                          uint64_t(kvCommitted_) * elemBytes, uint64_t(target) * elemBytes,
+                          "dspark kv slab");
+  kvCommitted_ = target;
 }
 
 void DsparkEngine::record_snapshot_kv(uint32_t pos, const vk::Buffer &dst) const {
@@ -450,7 +483,10 @@ void DsparkEngine::store_context_kv(uint32_t T, uint32_t pos0, const vk::Buffer 
   const uint64_t W = work_.address;
   const uint64_t kvLayerBytes = 2ull * cfg_.kvHeads * capacity_ * cfg_.headDim * 2ull;
 
-  if (submitNow) gpu_.begin();
+  if (submitNow) {
+    ensure_kv(pos0 + T);
+    gpu_.begin();
+  }
 
   // Save the last committed token's 4 taps into lastTaps_ for Markov f_rnn.
   for (uint32_t k = 0; k < 4u; ++k) {
@@ -511,6 +547,7 @@ std::vector<uint32_t> DsparkEngine::draft_block(uint32_t anchorTok, const float 
   if (K == 0 || K >= B) throw sq::Error("dspark draft K must be in [1, 7]");
   if (pos0 == 0) throw sq::Error("dspark requires pos0 > 0");
 
+  ensure_kv(pos0);
   std::memcpy(hostIo_.map, anchorEmb, uint64_t(H) * 4ull);
   const uint64_t W = work_.address;
   const uint64_t kvLayerBytes = 2ull * cfg_.kvHeads * capacity_ * cfg_.headDim * 2ull;

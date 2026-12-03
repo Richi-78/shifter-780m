@@ -16,7 +16,7 @@ dependencies. Supports two model architectures through one unified binary and se
 | **Architecture** | Hybrid GDN linear-attn + GQA MoE (`40` layers) | Looped MoE (`24` physical / `48` virtual layers) + `situ` + sparse conv + DFlare |
 | **Target format** | SQ4/SQ5/SQ6 routed experts + INT8 dense (`~21.77 GiB` resident @ 65K MTP) | SHI4 (`4.5 bpw`) dense/MoE (`~16.70 GiB` resident) |
 | **Drafter** | Built-in `mtp.layers.0` (`--spec-k 3`, `--mtp-vocab 65536` packed shortlist) | Separate `DSpark` (`--draft`, `405.5 MiB` GGUF, `96 MiB` KV, `--spec-k 7`, full `200,058` vocab) |
-| **Context / KV** | Sparse paged Vulkan KV (`204,800` default virtual capacity) | Sparse paged Vulkan KV (`8,192+` capacity) |
+| **Context / KV** | Sparse paged Vulkan KV (`204,800` default virtual capacity) | Sparse paged Vulkan KV (`204,800` default virtual capacity, `192+12 MiB` physical per 1K tokens) |
 | **Thinking control** | Binary on/off (`enable_thinking`) | Continuous `reasoning_effort` (`0.0–0.99` + named presets + hard-off when no tools) |
 | **Best suited for** | Highest speed & quality across general coding, long context (`100K+`), and OpenCode agents | Smaller footprint (`~17 GiB`), high-accept greedy/code drafting (`up to 6.38 tok/round`) |
 
@@ -94,7 +94,7 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
 .venv/bin/python serve.py \
   --model models/inkling2/Inkling-2-Mini-SHI4.gguf \
   --draft models/inkling2/Inkling-2-Mini-DSpark.gguf \
-  --port 8000 --capacity 8192
+  --port 8000
 ```
 
 `serve.py` auto-detects the model architecture (`qwen35` vs `inkling2_loop`), tokenizer, Jinja chat template, EOS tokens, and tool-call / reasoning-tag parsers. By default it sets `--spec-k 3 --mtp-vocab 65536` for Qwen3.6 and `--spec-k 7 --mtp-vocab 0` when `--draft` is passed (disable speculative decoding with `--spec-k 0`). The four-tier prefix cache (`--cache-dir`) preserves prior-turn thinking by default (`preserve_thinking=True`, disable with `--no-preserve-thinking`) and runs utility title prompts ephemerally without clobbering live state. One request runs at a time.
