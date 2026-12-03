@@ -1,75 +1,114 @@
 # shifter-780m
 
 A fast, self-contained pure-Vulkan inference engine and OpenAI-compatible server
-for **Qwen3.6-35B-A3B** in [Shifter](https://github.com/yufenghuang/shifter)'s
-SQ4 format ([`hif1000/Qwen3.6-35B-A3B-SQ4-GGUF`](https://huggingface.co/hif1000/Qwen3.6-35B-A3B-SQ4-GGUF))
 on the **AMD Radeon 780M (gfx1103)** integrated GPU — zero ROCm or CUDA build
-dependencies.
+dependencies. Supports two model architectures through one unified binary and server:
 
-## Headline Performance (Radeon 780M, Ryzen 7 8745HS, DDR5-5600, RADV)
+1. **Qwen3.6-35B-A3B (SQ4 + built-in MTP)** — [`hif1000/Qwen3.6-35B-A3B-SQ4-GGUF`](https://huggingface.co/hif1000/Qwen3.6-35B-A3B-SQ4-GGUF)
+2. **Inkling-2-Mini (SHI4 + DSpark drafter)** — looped-MoE (`24` physical / `48` virtual layers) + `DSpark` 3-layer block/Markov drafter
 
-Same machine, same model vs. `llama.cpp` Vulkan (`llama-bench -ngl 99 -fa 1`,
-unsloth `Qwen3.6-35B-A3B-UD-Q4_K_M`, 20.6 GiB). Full breakdown and accuracy
-gates in [`PERFORMANCE.md`](PERFORMANCE.md).
+---
+
+## Model Choice
+
+| | Qwen3.6-35B-A3B (SQ4) | Inkling-2-Mini (SHI4 + DSpark) |
+|---|---|---|
+| **Architecture** | Hybrid GDN linear-attn + GQA MoE (`40` layers) | Looped MoE (`24` physical / `48` virtual layers) + `situ` + sparse conv + DFlare |
+| **Target format** | SQ4/SQ5/SQ6 routed experts + INT8 dense (`~21.77 GiB` resident @ 65K MTP) | SHI4 (`4.5 bpw`) dense/MoE (`~16.70 GiB` resident) |
+| **Drafter** | Built-in `mtp.layers.0` (`--spec-k 3`, `--mtp-vocab 65536` packed shortlist) | Separate `DSpark` (`--draft`, `405.5 MiB` GGUF, `96 MiB` KV, `--spec-k 7`, full `200,058` vocab) |
+| **Context / KV** | Sparse paged Vulkan KV (`204,800` default virtual capacity) | Sparse paged Vulkan KV (`8,192+` capacity) |
+| **Thinking control** | Binary on/off (`enable_thinking`) | Continuous `reasoning_effort` (`0.0–0.99` + named presets + hard-off when no tools) |
+| **Best suited for** | Highest speed & quality across general coding, long context (`100K+`), and OpenCode agents | Smaller footprint (`~17 GiB`), high-accept greedy/code drafting (`up to 6.38 tok/round`) |
+
+---
+
+## Performance: Qwen3.6-35B-A3B (SQ4 + Built-in MTP)
+
+Same machine (**Radeon 780M, Ryzen 7 8745HS, DDR5-5600, RADV**) vs. `llama.cpp` Vulkan (`llama-bench -ngl 99 -fa 1`, unsloth `Qwen3.6-35B-A3B-UD-Q4_K_M`, 20.6 GiB). Full breakdown and accuracy gates in [`PERFORMANCE.md`](PERFORMANCE.md).
 
 | Workload | `llama.cpp` Vulkan (Q4_K_M) | `shifter-780m` Vulkan (SQ4) | Speedup |
 |---|---:|---:|---:|
 | **Prefill, 1,000 tokens** | 435 tok/s | **1,002 tok/s** (`1.00 s`) | **2.30×** |
-| **Prefill, 4,000 tokens** | 427 tok/s | **1,205 tok/s** (`3.32 s`) | **2.82×** |
+| **Prefill, 4,000 tokens** | 427 tok/s | **1,202 – 1,205 tok/s** (`3.32 s`) | **2.82×** |
 | **Prefill, 8,000 tokens** | 342 tok/s | **1,168 tok/s** (`6.85 s`) | **3.42×** |
 | **Decode, short context (1-tok)** | 24.6 tok/s | **27.4 tok/s** (`36.4 ms`) | **1.11×** |
-| **Decode, 8K context (1-tok)** | 20.1 tok/s | **25.8 tok/s** (`38.8 ms`) | **1.28×** |
+| **Decode, 8,000-token context (1-tok)** | 20.1 tok/s | **25.8 tok/s** (`38.8 ms`) | **1.28×** |
 | **Decode + lossless MTP (`K=3`), coding / 1K** | 24.6 tok/s | **49.7 – 54.9 tok/s** | **2.02 – 2.23×** |
+| **Decode + lossless MTP (`K=3`), `pos=4000` (`ids4000`)** | — | **43.3 tok/s** (`2.80 tok/rnd`, 72.2% accept) | — |
 | **Decode + lossless MTP (`K=3`), 8K – 10K** | 20.1 tok/s | **36.4 – 47.1 tok/s** | **1.81 – 2.34×** |
 
+- **MTP drafter breakdown:** With contiguous packed shortlist weights (`mtpHeadCore_`/`mtpHeadScale_`), GPU 2-pass `argmax + softmax` (`8` B readback), and LDS-staged Q in `attn_dec.comp` (`VGPRs: 128 → 80`, `12` waves/SIMD), 1 draft token takes **`2.31 ms` GPU / `2.74 ms` wall** at `pos=4000` (`vocab=65536`, `mtp.head = 1.295 ms` @ `~81 GB/s`, `mtp.attn_core = 0.140 ms`, `mtp.argmax = 0.013 ms`), **`1.62 ms` GPU / `1.91 ms` wall** at `pos=32` (`vocab=32768`), and `5.98 ms` GPU / `6.38 ms` wall on full `248,320` vocab.
+- **Verification:** Small-batch `T=2..5` verify with barrier-free FP16 WMMA attention (`attn_dec_b.comp`) runs in `48.0 – 61.8 ms` (`maxKL <= 3.15e-3`, 100% `argmax` match) with parallel 30-layer GDN rollback (`2.6 – 3.1 ms`).
+
+---
+
+## Performance: Inkling-2-Mini (SHI4 + DSpark)
+
+Measured on the same **Radeon 780M (Ryzen 7 8745HS, DDR5-5600, RADV)** with `Inkling-2-Mini-SHI4.gguf` (`16.70 GiB` resident) and full-vocab `Inkling-2-Mini-DSpark.gguf` (`405.5 MiB`, adaptive `K=7` confidence gating):
+
+| Workload | Baseline (1-tok decode) | With DSpark (`K=7`, full vocab) | Speedup |
+|---|---:|---:|---:|
+| **Prefill, 4,000 tokens** | 612.4 tok/s (`6.53 s`) | **613.8 tok/s** (`6.52 s`) | **1.00×** |
+| **Code (`255 tokens`, short ctx)** | 18.9 tok/s (`52.9 ms/tok`) | **41.7 tok/s** (`6.38 tok/rnd`, 78.5% accept) | **2.21×** |
+| **Math (`255 tokens`, short ctx)** | — | **34.2 tok/s** (`4.55 tok/rnd`, 58.5% accept) | **1.81×** |
+| **Prose (`255 tokens`, short ctx)** | 18.9 tok/s (`53.0 ms/tok`) | **21.2 tok/s** (`2.30 tok/rnd`, 38.2% accept) | **1.12×** |
+| **Long context (`pos=4000`, `255 tokens`)** | 17.6 tok/s (`56.8 ms/tok`) | **21.2 tok/s** (`2.71 tok/rnd`, 43.9% accept) | **1.20×** |
+
+- **DSpark block drafter breakdown (`--check-mtp --timing`, full 7 steps forced):** **`15.44 ms` GPU / `15.89 ms/block`** at `pos=49` and **`16.02 ms` GPU / `16.63 ms/block`** at `pos=4000`:
+  - `head.base` (`200,058 × 2,304` `gemv_i8_b_tile`): `5.80–5.81 ms` (`~79.3 GB/s` DRAM peak)
+  - `markov.fold` (`7 × 200,058 × 256` `dspark_fold_argmax`): `5.10–5.13 ms` when all `7` steps run; steps `s = 1..6` are skipped on GPU via `vkCmdDispatchIndirect` when `confidence_width` exits early, and `s >= 3` skip `tanh`/Pass-2 softmax when logits are not requested
+  - `blk.attn` (two-phase barrier-free FP16 WMMA `dspark_attn.comp`): **`0.035 ms`** (`pos=49`) / **`0.407 ms`** (`pos=4000`, down from `1.089 ms` scalar)
+  - `markov.ctx` (batched `gemv_bf16_b`): **`0.108–0.111 ms`** (down from `0.624 ms`)
+  - Target verify (`T=2..8` `gemv_shi4_b.comp`): `68.2–113.9 ms` (`maxKL <= 8.63e-3`, 100% `argmax` match), with zero-replay `sconv` ring-snapshot rollback in `0.61–2.75 ms`.
+
+---
+
 ### Why it's fast
-- **RDNA3 cooperative-matrix Vulkan shaders:** 256-thread `128×128` INT8 and SQ4/5/6 WMMA GEMMs with conflict-free 72-byte LDS, branchless global prefetch, compacted 1D MoE tile dispatch, coalesced 16-lane sparse outlier preload + 4-way MLP epilogues, row-local transposed `outlier_gather`, overlapped 2-segment `moe.shared.gate`, coalesced `packHalf2x16` FP16 stores, and biased SWAR SQ4/5/6 decoding.
+- **RDNA3 cooperative-matrix Vulkan shaders:** 256-thread `128×128` INT8, SQ4/5/6, and SHI4 WMMA GEMMs with conflict-free 72-byte LDS, branchless global prefetch, compacted 1D MoE tile dispatch, coalesced 16-lane sparse outlier preload + 4-way MLP epilogues, row-local transposed `outlier_gather`, overlapped 2-segment `moe.shared.gate`, coalesced `packHalf2x16` FP16 stores, and biased SWAR SQ4/5/6 decoding.
 - **Transposed Flash Attention & Chunkwise WMMA GDN:** Zero-spill 8-wave transposed `BN=64` Flash Attention (`S^T = K @ Q^T`, `O^T = V^T @ P^T` with 100% in-register online softmax, zero manual `V` transpose, `7.3–7.8 TFLOPS`), `B=32` parallel GDN recurrence with VGPR-resident FP32 state, zero-spill decode GDN kernels, and end-to-end FP16 prefill intermediates (keeping residual `x`, conv rings, and GDN state in exact FP32).
-- **Lossless MTP speculative decoding:** Uses the checkpoint's built-in `mtp.layers.0` (`blk.40`) and frequency-ranked 65K shortlist with two-phase barrier-free FP16 WMMA `T=2..5` verify attention (`3–4×` faster than scalar), parallel 30-layer GDN rollback (2 barriers vs 60), and lossless cumulative-confidence adaptive draft early-exit (`ENGINE_SPEC_CONF`, `0` disables) — bit-exact at `temperature = 0` and exact rejection sampling at `temperature > 0`.
-- **Sparse paged KV & four-tier prefix cache:** Vulkan sparse virtual paged KV (`VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT`) commits 22 MiB physical slabs per 1,024 tokens on demand (~21.9 GiB resident at startup even at 128K–256K virtual context), paired with a four-tier prefix cache (`live` > `active` GPU snapshots > GPU-pinned system+tools snapshots > disk-persisted caches in `~/.cache/shifter-780m/`).
+- **Speculative verification & drafting:** Barrier-free FP16 WMMA decode/verify attention (`attn_dec_b.comp` and `dspark_attn.comp`), parallel 30-layer GDN rollback and zero-replay `sconv` ring rollback, packed shortlist heads with GPU `argmax + softmax`, and GPU indirect confidence early-exit.
+- **Sparse paged KV & four-tier prefix cache:** Vulkan sparse virtual paged KV (`VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT`) commits physical slabs on demand (`~21.77 GiB` resident on Qwen3.6 even at 200K virtual context), paired with a four-tier prefix cache (`live` > `active` GPU snapshots > GPU-pinned system+tools snapshots > disk-persisted caches in `~/.cache/shifter-780m/`, including DSpark KV and taps).
 
 ## Build and run
 
 Requirements: a C++20 compiler, `glslc`, `libvulkan` (Mesa RADV on Linux), and Python 3 for `serve.py`.
 
-Download [`Qwen3.6-35B-A3B-SQ4.gguf`](https://huggingface.co/hif1000/Qwen3.6-35B-A3B-SQ4-GGUF)
-into `models/`, then build and serve:
-
 ```sh
 make                                   # pure Vulkan: build/engine + build/spv/*.spv
 uv venv .venv && uv pip install --python .venv/bin/python numpy tokenizers jinja2
-.venv/bin/python serve.py --port 8000  # OpenAI-compatible API (200K default capacity)
+```
+
+**Serve Qwen3.6-35B-A3B (SQ4):**
+Download [`Qwen3.6-35B-A3B-SQ4.gguf`](https://huggingface.co/hif1000/Qwen3.6-35B-A3B-SQ4-GGUF) into `models/`, then run:
+
+```sh
+.venv/bin/python serve.py --model models/Qwen3.6-35B-A3B-SQ4.gguf --port 8000
 
 curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"messages":[{"role":"user","content":"What is the capital of France?"}],
        "enable_thinking":false,"max_tokens":48,"temperature":0}'
 ```
 
-The model loads in ~2.7 s (~20.8 GiB resident at startup without MTP, ~22.1 GiB
-with MTP at the default 200K (`204800`) virtual context using Vulkan sparse paged KV, committing 22 MiB
-per 1,024 tokens on demand; pass `ENGINE_EAGER_KV=1` to pre-commit eagerly). `serve.py` enables lossless
-MTP speculative decoding by default (`--spec-k 3 --mtp-vocab 65536`; pass
-`--spec-k 0` to disable) and maintains the four-tier prefix cache (configurable
-via `--cache-dir`). Multi-turn thinking traces are preserved by default
-(`preserve_thinking=True`, disable with `--no-preserve-thinking`) so follow-up
-turns reuse the live KV cache, while one-shot utility prompts (such as
-OpenCode's session-naming requests) run ephemerally without clobbering the
-active session. Tool calls (Qwen XML format) come back as OpenAI `tool_calls`
-(with multi-turn JSON-string arguments normalized automatically); thinking text
-comes back as `reasoning_content`. One request at a time.
+**Serve Inkling-2-Mini (SHI4 + DSpark):**
+```sh
+.venv/bin/python serve.py \
+  --model models/inkling2/Inkling-2-Mini-SHI4.gguf \
+  --draft models/inkling2/Inkling-2-Mini-DSpark.gguf \
+  --port 8000 --capacity 8192
+```
+
+`serve.py` auto-detects the model architecture (`qwen35` vs `inkling2_loop`), tokenizer, Jinja chat template, EOS tokens, and tool-call / reasoning-tag parsers. By default it sets `--spec-k 3 --mtp-vocab 65536` for Qwen3.6 and `--spec-k 7 --mtp-vocab 0` when `--draft` is passed (disable speculative decoding with `--spec-k 0`). The four-tier prefix cache (`--cache-dir`) preserves prior-turn thinking by default (`preserve_thinking=True`, disable with `--no-preserve-thinking`) and runs utility title prompts ephemerally without clobbering live state. One request runs at a time.
 
 ### Thinking and sampling parameters
 
-Qwen3.6-35B-A3B uses a **binary thinking toggle** (on by default; no separate low/medium/high thinking levels in the model's chat template). On `POST /v1/chat/completions`, thinking and sampling can be controlled per request:
-
-- **Thinking on/off** (precedence order):
+- **Qwen3.6-35B-A3B** uses a **binary thinking toggle** (on by default):
   1. `chat_template_kwargs.enable_thinking` (`true` / `false`)
   2. Top-level `enable_thinking` (`true` / `false`)
   3. OpenAI-style `reasoning_effort` (top-level, `chat_template_kwargs.reasoning_effort`, or `reasoning.effort`): `"none"` / `"off"` / `"disabled"` disables thinking; `"minimal"` / `"low"` / `"medium"` / `"high"` / `"xhigh"` / `"max"` enables it
-  4. Ephemeral background utility requests (e.g. session titling) automatically default to `enable_thinking: false` unless explicitly overridden
-  5. `--no-thinking` CLI flag on `serve.py` defaults thinking off server-wide when omitted by the request
+  4. Ephemeral background utility requests default to off unless overridden; `--no-thinking` defaults thinking off server-wide
+- **Inkling-2-Mini** supports both continuous **`reasoning_effort`** (`0.0–0.99`, or presets `"none"`=`0`, `"minimal"`=`0.1`, `"low"`=`0.2`, `"medium"`=`0.7`, `"high"`=`0.9` default, `"xhigh"`/`"max"`=`0.99`, via `reasoning_effort`, `reasoning.effort`, `chat_template_kwargs`, or `enable_thinking`) and a hard no-think prefill when thinking is turned off without `tools`.
 - **Multi-turn thinking preservation:** `preserve_thinking` (top-level or in `chat_template_kwargs`, defaults to `true`; disable globally with `--no-preserve-thinking`).
-- **Sampling parameters** (supported on `/v1/chat/completions` and `/v1/completions`, all lossless with MTP speculative decoding):
+- **Sampling parameters** (supported on `/v1/chat/completions` and `/v1/completions`, lossless with speculative decoding):
   - `temperature` (default `0.6`, `<= 0` for greedy), `top_p` (default `0.95`), `top_k` (default `20`), `min_p` (default `0.0`), `presence_penalty` (default `0.0`), `repetition_penalty` (default `1.0`, applied over generated tokens), and `seed`.
 
 Recommended Qwen3.6-35B-A3B presets from Hugging Face:
@@ -82,7 +121,7 @@ Recommended Qwen3.6-35B-A3B presets from Hugging Face:
 
 ### OpenCode configuration
 
-For **OpenCode** (v2.4+), put sampling parameters and `enable_thinking` under `"body"` (not `"settings"`, which `@ai-sdk/openai-compatible` drops from the HTTP payload) and set `"compatibility": {"reasoningField": "reasoning_content"}` so prior `<think>` blocks are sent back on follow-up turns and hit the live KV cache. Example `~/.config/opencode/opencode.json` with switchable presets (`#coding`, `#general`, `#no-thinking`):
+For **OpenCode** (v2.4+), put sampling parameters and `enable_thinking` / `reasoning_effort` under `"body"` (not `"settings"`, which `@ai-sdk/openai-compatible` drops from the HTTP payload) and set `"compatibility": {"reasoningField": "reasoning_content"}` so prior thinking blocks are sent back on follow-up turns and hit the live KV cache. Example `~/.config/opencode/opencode.json` with switchable presets (`#coding`, `#general`, `#no-thinking`):
 
 ```json
 {
@@ -160,9 +199,10 @@ For **OpenCode** (v2.4+), put sampling parameters and `enable_thinking` under `"
 
 ```sh
 build/engine --model models/Qwen3.6-35B-A3B-SQ4.gguf --ids 760,6511,314,9338,369 --gen 32
+build/engine --model models/inkling2/Inkling-2-Mini-SHI4.gguf --draft models/inkling2/Inkling-2-Mini-DSpark.gguf --ids 760,6511,314,9338,369 --spec-k 7 --gen 64
 ```
 
-Flags: `[--prefill] [--gen N] [--spec-k K] [--mtp-vocab V] [--capacity N] [--chunk 4096] [--layers-per-submit 2] [--timing]`.
+Flags: `[--draft PATH] [--prefill] [--gen N] [--spec-k K] [--mtp-vocab V] [--capacity N] [--chunk 4096] [--layers-per-submit 2] [--timing]`.
 Verification gates: `--check-decode`, `--check-mtp`, `--check-verify`, `--trace`, `--layers`, `--probe`.
 
 By default the engine runs on a dedicated **async-compute** Vulkan queue at **`VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR`** (off the compositor's GFX ring, so the desktop stays responsive during prefill and decode; override with `ENGINE_GPU_QUEUE=gfx` or `ENGINE_GPU_PRIORITY=medium`). Prefill defaults to `--chunk 4096` (clamped to `--capacity`) and `--layers-per-submit 2`, keeping each GPU submission short without hurting throughput.
@@ -200,11 +240,17 @@ tooling documented in [`INT4.md`](INT4.md):
 - Norms: layer, q/k and final RMSNorm weights are zero-centred (`w + 1`); the
   GDN gated norm is plain. GDN value head h uses key head h // 2. Conv taps
   are `[tap][channel]`, tap 3 = current token.
+- Inkling-2-Mini SHI4 (`inkling2_loop`) and DSpark GGUF containers pack per-channel
+  `int8-channel` / `SHI4` tensors and pre-folded Markov logits (`markov.fold.*`)
+  via `tools/convert_inkling_shi4.cpp`, `tools/pack_inkling_shi4.py`, and
+  `tools/pack_dspark.py`.
 
 ## Tools
 
 - `tools/sqref.py` — numpy float64 reference (oracle), `--mode a8` emulates
   Shifter's arithmetic. `"The capital of France is"` -> `" Paris, a city renowned for"` (greedy).
+- `tools/inkling_ref.py`, `tools/dspark_ref.py` — float64 reference oracles for Inkling-2-Mini and DSpark.
+- `tools/convert_inkling_shi4.cpp`, `tools/pack_inkling_shi4.py`, `tools/pack_dspark.py`, `tools/verify_inkling_shi4.py` — Inkling SHI4 + DSpark GGUF conversion/packing/verification pipeline.
 - `tools/gguf_dump.py` — header and tensor table dump.
 
 ## Acknowledgments
@@ -217,7 +263,7 @@ and releasing the [`hif1000/Qwen3.6-35B-A3B-SQ4-GGUF`](https://huggingface.co/hi
 checkpoint. Shifter's protected-A8 and SQ4/5/6 representation is what makes
 these integer WMMA prefill speeds possible on RDNA3.
 
-Thanks also to the Qwen team for [`Qwen/Qwen3.6-35B-A3B`](https://huggingface.co/Qwen/Qwen3.6-35B-A3B), and to **Ashley Hart** ([`ashhart/TensorFold`](https://github.com/ashhart/TensorFold), `vulkan_tf`) for inspiring the RDNA3 transposed register-softmax FlashAttention layout, `VK_KHR_pipeline_executable_properties` spill inspection, and Vulkan sparse virtual paged KV approach.
+Thanks also to the Qwen team for [`Qwen/Qwen3.6-35B-A3B`](https://huggingface.co/Qwen/Qwen3.6-35B-A3B), Intuit for **Inkling-2-Mini** and **DSpark**, and to **Ashley Hart** ([`ashhart/TensorFold`](https://github.com/ashhart/TensorFold), `vulkan_tf`) for inspiring the RDNA3 transposed register-softmax FlashAttention layout, `VK_KHR_pipeline_executable_properties` spill inspection, and Vulkan sparse virtual paged KV approach.
 
 ## License
 
