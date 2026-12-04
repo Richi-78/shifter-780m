@@ -19,8 +19,9 @@ layout(push_constant, scalar) uniform P {
   float beta, lb;
 } p;
 
-shared float red[32];
-shared uint redc[32];
+shared float redE[32];
+shared float redP[2][32];
+shared uint redc[2][32];
 shared uint slots;
 shared uint ocol[32];
 shared float oval[32];
@@ -125,10 +126,10 @@ void main() {
 
   e = subgroupAdd(e);
   if (WAVES > 1) {
-    if (subgroupElect()) red[sg] = e;
+    if (subgroupElect()) redE[sg] = e;
     if (tid == 0) slots = 0u;
     barrier();
-    e = subgroupAdd(lane < WAVES ? red[lane] : 0.0);
+    e = subgroupAdd(lane < WAVES ? redE[lane] : 0.0);
   } else {
     if (lane == 0) slots = 0u;
   }
@@ -137,7 +138,7 @@ void main() {
   uint totalOut = 0u;
 
   for (int it = 0; it < 32; ++it) {
-    if (WAVES > 1 && it > 0) barrier();
+    uint buf = uint(it) & 1u;
     uint n = 0u;
     float peak = 0.0;
     [[unroll]] for (uint c = 0; c < C; ++c) {
@@ -150,10 +151,10 @@ void main() {
     n = subgroupAdd(n);
     peak = subgroupMax(peak);
     if (WAVES > 1) {
-      if (subgroupElect()) { redc[sg] = n; red[sg] = peak; }
+      if (subgroupElect()) { redc[buf][sg] = n; redP[buf][sg] = peak; }
       barrier();
-      n = subgroupAdd(lane < WAVES ? redc[lane] : 0u);
-      peak = subgroupMax(lane < WAVES ? red[lane] : 0.0);
+      n = subgroupAdd(lane < WAVES ? redc[buf][lane] : 0u);
+      peak = subgroupMax(lane < WAVES ? redP[buf][lane] : 0.0);
     }
     lscl = max(peak / 127.0, 1e-30);
     totalOut = n;

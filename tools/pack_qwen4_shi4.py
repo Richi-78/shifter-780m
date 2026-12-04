@@ -17,6 +17,7 @@ import sys
 ALIGN = 32
 GGML_F32, GGML_F16, GGML_I8, GGML_BF16 = 0, 1, 24, 30
 GGML_U8 = 25
+GGML_SQ6 = 2130837510
 
 
 def gguf_name(name, layers):
@@ -241,6 +242,33 @@ def main():
                         "base_signed": True, "correction": "signed_additive",
                         "saturation": "int8", "drop_lsb_bits": 0, "layout": "planar",
                         "fit": "shifter_quant calibration-free (Vulkan VkFitter)",
+                    },
+                    "fit_rel_error": e["rel_error"],
+                })
+                parameters[wname] = {"parts": [{"tensor": wname, "range": [0, n * k]}]}
+            elif codec == "sq6-g8-a1s1-v1":
+                n, k = shape
+                hblk = e["hadamard_block"]
+                plan += [
+                    (wname + ".weight", wname + ".weight", GGML_SQ6, [k, n], ("file", base + ".sq6", os.path.getsize(base + ".sq6")), [n, k]),
+                    (wname + ".scale_in", wname + ".scale_in", GGML_BF16, [k, 1], ("file", base + ".si", os.path.getsize(base + ".si")), [1, k]),
+                    (wname + ".scale_out", wname + ".scale_out", GGML_BF16, [n], ("file", base + ".so", os.path.getsize(base + ".so")), [n]),
+                    (wname + ".signs", wname + ".signs", GGML_BF16, [k], ("file", base + ".signs", os.path.getsize(base + ".signs")), [k]),
+                ]
+                weights.append({
+                    "codec": "sq6-g8-a1s1-v1",
+                    "name": wname,
+                    "shape": [n, k],
+                    "core": wname + ".weight",
+                    "input_scale": wname + ".scale_in",
+                    "output_scale": wname + ".scale_out",
+                    "signs": wname + ".signs",
+                    "input_scale_segments": [{"begin": 0, "end": n, "scale_index": 0}],
+                    "rotation": {"block": hblk, "kind": "normalized_signed_hadamard", "order": "signs_then_hadamard_then_input_scale"},
+                    "quantization": {
+                        "bits": 6, "group": 8, "append_bits": 1, "shift_bits": 1,
+                        "base_signed": True, "correction": "unsigned_append",
+                        "order": "append_then_shift", "saturation": "none", "drop_lsb_bits": 0,
                     },
                     "fit_rel_error": e["rel_error"],
                 })

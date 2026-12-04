@@ -170,12 +170,26 @@ class Qwen4Ref:
         return (raw.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
 
     def linear_i8(self, name, x):
-        """Exact float64 matvec for int8-channel-v1 weight against x [..., K]."""
+        """Exact float64 matvec for int8-channel-v1 or sq6-g8-a1s1-v1 weight against x [..., K]."""
         w = self.wmap[name]
         N, K = w["shape"]
-        q = np.frombuffer(self.g.raw(w["core"]), dtype=np.int8).reshape(N, K).astype(np.float64)
         so = self.bf16_t(w["output_scale"])
         si = self.bf16_t(w["input_scale"]).reshape(-1, K)[0]
+        if w["codec"] == "sq6-g8-a1s1-v1":
+            xr = x
+            if "rotation" in w:
+                sg = self.bf16_t(w["signs"])
+                xr = hadamard_blocks(xr * sg, int(w["rotation"]["block"]))
+            xr = xr * si
+            raw = self.g.raw(w["core"]).reshape(N, K // 32, 25)
+            out = np.empty(N, dtype=np.float64)
+            chunk = 16384
+            for r0 in range(0, N, chunk):
+                r1 = min(N, r0 + chunk)
+                q = sqref.sq_decode(raw[r0:r1].reshape(-1, 25), 6).reshape(r1 - r0, K).astype(np.float64)
+                out[r0:r1] = (q @ xr) * so[r0:r1]
+            return out
+        q = np.frombuffer(self.g.raw(w["core"]), dtype=np.int8).reshape(N, K).astype(np.float64)
         return ((x * si) @ q.T) * so
 
     def embed(self, tok):

@@ -1,0 +1,95 @@
+#version 460
+// Qwen4 prefill tiled 4-row HC inject projection (rows = 4, K = 8192):
+//   out_[t, r] = (scale[t] * sum_k W[r, k] * code[t, k] + sum_outliers W[r, c] * v_c) * scaleOut[r] * invHc
+// Each 32-lane subgroup computes all 4 rows for 4 tokens (16 tokens/WG -> 16x fewer WGs
+// and 16x less weight L2 traffic than gemv_i8(1, T), with ZERO LDS and ZERO barriers!).
+// Grid = ((T + 15) / 16), local_size_x = 128.
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t w, a8, scaleOut, out_;
+  uint K, T, a8Stride;
+  float invHc;
+} p;
+
+void main() {
+  uint sg = gl_SubgroupID;
+  uint l = gl_SubgroupInvocationID;
+  uint t0 = gl_WorkGroupID.x * 16u + sg * 4u;
+  if (t0 >= p.T) return;
+  uint cnt = min(4u, p.T - t0);
+
+  uint64_t aBase[4];
+  [[unroll]] for (uint b = 0u; b < 4u; ++b)
+    aBase[b] = p.a8 + uint64_t(t0 + min(b, cnt - 1u)) * p.a8Stride;
+
+  uint words = p.K >> 4;
+  V4 W0 = V4(p.w + uint64_t(0u) * p.K);
+  V4 W1 = V4(p.w + uint64_t(1u) * p.K);
+  V4 W2 = V4(p.w + uint64_t(2u) * p.K);
+  V4 W3 = V4(p.w + uint64_t(3u) * p.K);
+
+  int acc0[4] = int[4](0, 0, 0, 0);
+  int acc1[4] = int[4](0, 0, 0, 0);
+  int acc2[4] = int[4](0, 0, 0, 0);
+  int acc3[4] = int[4](0, 0, 0, 0);
+
+  for (uint i = l; i < words; i += 32u) {
+    uvec4 w0 = W0.v[i];
+    uvec4 w1 = W1.v[i];
+    uvec4 w2 = W2.v[i];
+    uvec4 w3 = W3.v[i];
+    [[unroll]] for (uint b = 0u; b < 4u; ++b) {
+      if (b < cnt) {
+        uvec4 x = V4(aBase[b] + A8_CODES).v[i];
+        acc0[b] += dotPacked4x8EXT(int(w0.x), int(x.x)) + dotPacked4x8EXT(int(w0.y), int(x.y)) +
+                   dotPacked4x8EXT(int(w0.z), int(x.z)) + dotPacked4x8EXT(int(w0.w), int(x.w));
+        acc1[b] += dotPacked4x8EXT(int(w1.x), int(x.x)) + dotPacked4x8EXT(int(w1.y), int(x.y)) +
+                   dotPacked4x8EXT(int(w1.z), int(x.z)) + dotPacked4x8EXT(int(w1.w), int(x.w));
+        acc2[b] += dotPacked4x8EXT(int(w2.x), int(x.x)) + dotPacked4x8EXT(int(w2.y), int(x.y)) +
+                   dotPacked4x8EXT(int(w2.z), int(x.z)) + dotPacked4x8EXT(int(w2.w), int(x.w));
+        acc3[b] += dotPacked4x8EXT(int(w3.x), int(x.x)) + dotPacked4x8EXT(int(w3.y), int(x.y)) +
+                   dotPacked4x8EXT(int(w3.z), int(x.z)) + dotPacked4x8EXT(int(w3.w), int(x.w));
+      }
+    }
+  }
+
+  float so0 = bf16_at(p.scaleOut, 0u) * p.invHc;
+  float so1 = bf16_at(p.scaleOut, 1u) * p.invHc;
+  float so2 = bf16_at(p.scaleOut, 2u) * p.invHc;
+  float so3 = bf16_at(p.scaleOut, 3u) * p.invHc;
+
+  [[unroll]] for (uint b = 0u; b < 4u; ++b) {
+    if (b >= cnt) break;
+    int s0 = subgroupAdd(acc0[b]);
+    int s1 = subgroupAdd(acc1[b]);
+    int s2 = subgroupAdd(acc2[b]);
+    int s3 = subgroupAdd(acc3[b]);
+    uint n = U32(aBase[b]).v[1];
+    float sp0 = 0.0, sp1 = 0.0, sp2 = 0.0, sp3 = 0.0;
+    if (n != 0u) {
+      if (l < n) {
+        uint c = U32(aBase[b]).v[2u + l];
+        float v = F32(aBase[b]).v[34u + l];
+        sp0 = float(I8(p.w + uint64_t(0u) * p.K).v[c]) * v;
+        sp1 = float(I8(p.w + uint64_t(1u) * p.K).v[c]) * v;
+        sp2 = float(I8(p.w + uint64_t(2u) * p.K).v[c]) * v;
+        sp3 = float(I8(p.w + uint64_t(3u) * p.K).v[c]) * v;
+      }
+      sp0 = subgroupAdd(sp0);
+      sp1 = subgroupAdd(sp1);
+      sp2 = subgroupAdd(sp2);
+      sp3 = subgroupAdd(sp3);
+    }
+    if (l == 0u) {
+      float sc = F32(aBase[b]).v[0];
+      F4(p.out_ + uint64_t(t0 + b) * 16u).v[0] = vec4(
+          (float(s0) * sc + sp0) * so0,
+          (float(s1) * sc + sp1) * so1,
+          (float(s2) * sc + sp2) * so2,
+          (float(s3) * sc + sp3) * so3);
+    }
+  }
+}

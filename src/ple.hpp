@@ -286,6 +286,12 @@ public:
     }
 
     const size_t nUniq = uniqRows.size();
+    // Sort unique rows by ascending file offset for better NVMe/page-cache locality.
+    std::vector<uint32_t> order(nUniq);
+    for (size_t u = 0; u < nUniq; ++u) order[u] = uint32_t(u);
+    std::sort(order.begin(), order.end(),
+              [&](uint32_t a, uint32_t b) { return uniqRows[a] < uniqRows[b]; });
+
     std::vector<float> uniqFloats(nUniq * headDim_);
     const uint32_t nThreads = std::min<uint32_t>(16u, std::max<uint32_t>(1u, uint32_t(nUniq / 64u)));
     std::vector<std::thread> pool;
@@ -295,10 +301,11 @@ public:
       size_t end = (nUniq * (th + 1)) / nThreads;
       pool.emplace_back([&, beg, end]() {
         uint8_t raw[256];
-        for (size_t u = beg; u < end; ++u) {
+        for (size_t idx = beg; idx < end; ++idx) {
+          uint32_t u = order[idx];
           uint64_t row = uint64_t(uniqRows[u]);
           detail::pread_exact(fd_, raw, rowBytes_, dataOffset_ + row * rowBytes_);
-          detail::dequant_row(type_, raw, headDim_, &uniqFloats[u * headDim_]);
+          detail::dequant_row(type_, raw, headDim_, &uniqFloats[uint64_t(u) * headDim_]);
         }
       });
     }

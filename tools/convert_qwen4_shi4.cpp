@@ -27,6 +27,7 @@
 #include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -339,6 +340,213 @@ void encode_i8_rows(uint64_t N, uint64_t K,
   std::fflush(stdout);
 }
 
+void fwht_blocks(float *x, uint64_t K, uint32_t blk) {
+  const float invSqrt = 1.0f / std::sqrt(float(blk));
+  for (uint64_t off = 0; off < K; off += blk) {
+    float *v = x + off;
+    for (uint32_t h = 1; h < blk; h <<= 1) {
+      for (uint32_t i = 0; i < blk; i += 2 * h) {
+        for (uint32_t j = 0; j < h; ++j) {
+          float a = v[i + j], b = v[i + j + h];
+          v[i + j] = a + b;
+          v[i + j + h] = a - b;
+        }
+      }
+    }
+    for (uint32_t i = 0; i < blk; ++i) v[i] *= invSqrt;
+  }
+}
+
+void encode_sq6_tensor(const MultiGgufReader &gguf, const std::string &srcName,
+                       const std::string &outName, uint32_t hadamardBlock,
+                       uint32_t nThreads, const fs::path &outDir, json &manifest) {
+  if (manifest.contains(outName)) return;
+  auto t0 = std::chrono::steady_clock::now();
+  const auto &info = gguf.info(srcName);
+  const uint64_t K = info.ne[0], N = info.ne[1];
+  if ((K % 32) != 0 || (K % hadamardBlock) != 0)
+    throw std::runtime_error("encode_sq6_tensor: K not divisible by 32/hadamardBlock");
+  const uint8_t *src = gguf.ptr(info);
+  const std::size_t rb = row_byte_size(info.type, K);
+  const uint64_t rowBytesSq6 = (K / 32) * 25;
+
+  auto signs = signs_for(uint32_t(K), 1);
+  std::vector<uint8_t> codes(N * rowBytesSq6);
+  std::vector<uint16_t> so(N), si(K, f32_to_bf16(1.0f)), sg(K);
+  for (uint64_t k = 0; k < K; ++k) sg[k] = f32_to_bf16(signs[k]);
+
+  nThreads = std::max(1u, nThreads);
+  std::vector<double> thLoss(nThreads, 0.0), thNorm(nThreads, 0.0);
+  std::vector<std::thread> pool;
+  pool.reserve(nThreads);
+
+  for (uint32_t th = 0; th < nThreads; ++th) {
+    uint64_t rBeg = (N * th) / nThreads;
+    uint64_t rEnd = (N * (th + 1)) / nThreads;
+    pool.emplace_back([&, th, rBeg, rEnd]() {
+      std::vector<float> row(K);
+      std::vector<int8_t> bestQ(K), curQ(K);
+      std::vector<uint8_t> bestSt(K / 8), curSt(K / 8);
+      const uint64_t nGroups = K / 8;
+      const uint64_t nBlocks = K / 32;
+      double loss = 0.0, norm = 0.0;
+
+      auto eval_scale = [&](float s, int8_t *outQ, uint8_t *outSt, double &sumWP, double &sumPP) -> double {
+        const float invS = 1.0f / s;
+        double mse = 0.0;
+        sumWP = 0.0;
+        sumPP = 0.0;
+        for (uint64_t g = 0; g < nGroups; ++g) {
+          const float *wg = &row[g * 8];
+          double bestErr = 1e300;
+          uint8_t bst = 0;
+          int8_t bq[8] = {};
+          double bWP = 0.0, bPP = 0.0;
+          for (uint8_t st = 0; st < 4; ++st) {
+            const int a = st & 1;
+            const int sh = st >> 1;
+            const float invStep = sh ? 0.25f : 0.5f;
+            const float off = float(a << sh);
+            double err = 0.0, gWP = 0.0, gPP = 0.0;
+            int8_t tq[8];
+            for (int j = 0; j < 8; ++j) {
+              float x = wg[j] * invS;
+              int q = int(std::lrintf((x - off) * invStep));
+              q = std::clamp(q, -32, 31);
+              int P = (2 * q + a) << sh;
+              float d = wg[j] - s * float(P);
+              err += double(d) * double(d);
+              gWP += double(wg[j]) * double(P);
+              gPP += double(P) * double(P);
+              tq[j] = int8_t(q);
+            }
+            if (err < bestErr) {
+              bestErr = err;
+              bst = st;
+              bWP = gWP;
+              bPP = gPP;
+              std::memcpy(bq, tq, 8);
+            }
+          }
+          mse += bestErr;
+          sumWP += bWP;
+          sumPP += bPP;
+          outSt[g] = bst;
+          std::memcpy(&outQ[g * 8], bq, 8);
+        }
+        return mse;
+      };
+
+      static const float kAlphas[] = {0.56f, 0.64f, 0.72f, 0.80f, 0.88f, 0.96f, 1.04f};
+      for (uint64_t r = rBeg; r < rEnd; ++r) {
+        dequant_row(info.type, src + r * rb, K, row.data());
+        for (uint64_t k = 0; k < K; ++k) row[k] *= signs[k];
+        fwht_blocks(row.data(), K, hadamardBlock);
+
+        float amax = 0.0f;
+        double rNorm = 0.0;
+        for (uint64_t k = 0; k < K; ++k) {
+          float v = row[k];
+          amax = std::max(amax, std::fabs(v));
+          rNorm += double(v) * double(v);
+        }
+        norm += rNorm;
+
+        uint8_t *dst = &codes[r * rowBytesSq6];
+        if (amax == 0.0f) {
+          std::memset(dst, 0, rowBytesSq6);
+          so[r] = f32_to_bf16(1e-30f);
+          continue;
+        }
+
+        const float baseS = amax / 126.0f;
+        double bestMse = 1e300, bestWP = 0.0, bestPP = 0.0;
+        float bestS = baseS;
+        for (float alpha : kAlphas) {
+          float s = std::max(baseS * alpha, 1e-30f);
+          double wp = 0.0, pp = 0.0;
+          double mse = eval_scale(s, curQ.data(), curSt.data(), wp, pp);
+          if (mse < bestMse) {
+            bestMse = mse;
+            bestS = s;
+            bestWP = wp;
+            bestPP = pp;
+          }
+        }
+        // Two alternating least-squares refinements
+        for (int iter = 0; iter < 2; ++iter) {
+          if (bestPP <= 0.0) break;
+          float sNew = float(bestWP / bestPP);
+          if (!(sNew > 0.0f)) break;
+          double wp = 0.0, pp = 0.0;
+          double mse = eval_scale(sNew, curQ.data(), curSt.data(), wp, pp);
+          if (mse < bestMse) {
+            bestMse = mse;
+            bestS = sNew;
+            bestWP = wp;
+            bestPP = pp;
+          } else {
+            break;
+          }
+        }
+        // Final quantization with exact stored BF16 scale
+        uint16_t sBf = f32_to_bf16(std::max(bestS, 1e-30f));
+        float sExact = bf16_to_f32(sBf);
+        double wp = 0.0, pp = 0.0;
+        double finalMse = eval_scale(sExact, bestQ.data(), bestSt.data(), wp, pp);
+        so[r] = sBf;
+        loss += finalMse;
+
+        for (uint64_t b = 0; b < nBlocks; ++b) {
+          uint8_t *blk = dst + b * 25;
+          for (uint64_t quad = 0; quad < 8; ++quad) {
+            uint64_t idx = b * 32 + quad * 4;
+            uint32_t u0 = uint32_t(bestQ[idx + 0]) & 63u;
+            uint32_t u1 = uint32_t(bestQ[idx + 1]) & 63u;
+            uint32_t u2 = uint32_t(bestQ[idx + 2]) & 63u;
+            uint32_t u3 = uint32_t(bestQ[idx + 3]) & 63u;
+            uint32_t v = u0 | (u1 << 6) | (u2 << 12) | (u3 << 18);
+            blk[quad * 3 + 0] = uint8_t(v & 0xFFu);
+            blk[quad * 3 + 1] = uint8_t((v >> 8) & 0xFFu);
+            blk[quad * 3 + 2] = uint8_t((v >> 16) & 0xFFu);
+          }
+          uint64_t g0 = b * 4;
+          blk[24] = uint8_t(bestSt[g0 + 0] | (bestSt[g0 + 1] << 2) |
+                            (bestSt[g0 + 2] << 4) | (bestSt[g0 + 3] << 6));
+        }
+      }
+      thLoss[th] = loss;
+      thNorm[th] = norm;
+    });
+  }
+  for (auto &t : pool) t.join();
+
+  double lossAll = 0.0, normAll = 0.0;
+  for (uint32_t th = 0; th < nThreads; ++th) {
+    lossAll += thLoss[th];
+    normAll += thNorm[th];
+  }
+
+  write_file(outDir / (outName + ".sq6"), codes.data(), codes.size());
+  write_file(outDir / (outName + ".so"), so.data(), so.size() * 2);
+  write_file(outDir / (outName + ".si"), si.data(), si.size() * 2);
+  write_file(outDir / (outName + ".signs"), sg.data(), sg.size() * 2);
+
+  double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  double rel = std::sqrt(lossAll / std::max(normAll, 1e-30));
+  manifest[outName] = {
+      {"shape", {N, K}},
+      {"codec", "sq6-g8-a1s1-v1"},
+      {"hadamard_block", hadamardBlock},
+      {"rel_error", rel},
+      {"src", srcName},
+      {"seconds", sec},
+  };
+  std::printf("%-42s %6llu x %4llu  [SQ6 H%u] rel err %.4f  %.2f s\n", outName.c_str(),
+              (unsigned long long)N, (unsigned long long)K, hadamardBlock, rel, sec);
+  std::fflush(stdout);
+}
+
 void encode_i8_tensor(const MultiGgufReader &gguf, const std::string &srcName,
                       const std::string &outName, const fs::path &outDir, json &manifest) {
   if (manifest.contains(outName)) return;
@@ -459,15 +667,21 @@ int main(int argc, char **argv) try {
   std::vector<fs::path> ggufPaths;
   fs::path outDir = "models/qwen4/shi4-parts", spvDir = "build/spv";
   uint32_t hadamardBlock = 512;
+  uint32_t nThreads = std::min(8u, std::max(1u, std::thread::hardware_concurrency()));
   int l0 = 0, l1 = -1;
   bool onlyExperts = false;
+  bool onlyHead = false;
+  bool sq6Head = false;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--gguf") ggufPaths.push_back(argv[++i]);
     else if (a == "--out") outDir = argv[++i];
     else if (a == "--spv") spvDir = argv[++i];
     else if (a == "--hadamard") hadamardBlock = uint32_t(std::stoul(argv[++i]));
+    else if (a == "--threads") nThreads = uint32_t(std::stoul(argv[++i]));
     else if (a == "--only-experts") onlyExperts = true;
+    else if (a == "--only-head") onlyHead = true;
+    else if (a == "--sq6-head") sq6Head = true;
     else if (a == "--layers") {
       std::string s = argv[++i];
       auto d = s.find('-');
@@ -489,13 +703,22 @@ int main(int argc, char **argv) try {
               trunkLayers, gguf.nextn_layers(), gguf.hidden(), gguf.experts(),
               gguf.expert_ff(), hadamardBlock);
 
-  vk::Gpu gpu(false);
-  fit::VkFitter fitter(gpu, spvDir);
-
   json manifest = json::object();
   if (fs::exists(outDir / "manifest.json"))
     manifest = json::parse(std::ifstream(outDir / "manifest.json"));
   auto save_manifest = [&]() { std::ofstream(outDir / "manifest.json") << manifest.dump(1); };
+
+  if (onlyHead) {
+    if (sq6Head)
+      encode_sq6_tensor(gguf, "output.weight", "text.output_head", hadamardBlock, nThreads, outDir, manifest);
+    else
+      encode_i8_tensor(gguf, "output.weight", "text.output_head", outDir, manifest);
+    save_manifest();
+    return 0;
+  }
+
+  vk::Gpu gpu(false);
+  fit::VkFitter fitter(gpu, spvDir);
 
   const uint32_t H = gguf.hidden();
   const uint32_t nh = gguf.heads(), nkv = gguf.kv_heads(), hd = gguf.head_dim();
@@ -503,7 +726,10 @@ int main(int argc, char **argv) try {
   if (!onlyExperts) {
     encode_i8_tensor(gguf, "token_embd.weight", "text.token_embedding", outDir, manifest);
     save_manifest();
-    encode_i8_tensor(gguf, "output.weight", "text.output_head", outDir, manifest);
+    if (sq6Head)
+      encode_sq6_tensor(gguf, "output.weight", "text.output_head", hadamardBlock, nThreads, outDir, manifest);
+    else
+      encode_i8_tensor(gguf, "output.weight", "text.output_head", outDir, manifest);
     save_manifest();
     encode_i8_tensor(gguf, "output_hc_down.weight", "text.hc_head.down", outDir, manifest);
     save_manifest();
