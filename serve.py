@@ -6,7 +6,7 @@
   .venv/bin/python serve.py --model models/inkling2/Inkling-2-Mini-SHI4.gguf \
                             --draft models/inkling2/Inkling-2-Mini-DSpark.gguf
 
-Endpoints: GET /v1/models, POST /v1/chat/completions (stream or not),
+Endpoints: GET /v1/models (max_model_len gives --capacity), POST /v1/chat/completions (stream or not),
 POST /v1/completions (raw prompt). The tokenizer and chat template are the
 ones embedded in the checkpoint. One request runs at a time; the engine keeps
 the last prompt's state, so a follow-up turn only prefills its new tokens.
@@ -93,6 +93,74 @@ class Engine:
         if self.cache_dir:
             self._load_disk_cache()
 
+    def _start_progress(self, prompt_tokens, cached_tokens, cache_label, progress_cb=None):
+        """Initialize per-prefill progress state across one or more `feed` calls."""
+        now = time.monotonic()
+        self._progress_ctx = {
+            "base": 0,
+            "total": max(0, prompt_tokens - cached_tokens),
+            "prompt_tokens": prompt_tokens,
+            "cached_tokens": cached_tokens,
+            "cache": cache_label,
+            "t0": now,
+            "max_done": 0,
+            "emitted": False,
+            "last_stderr": now - 1.0,
+            "cb": progress_cb,
+        }
+
+    def _emit_progress_info(self, done, total, elapsed, force_stderr=False):
+        ctx = self._progress_ctx
+        if total > 0:
+            done = min(max(0, done), total)
+            pct = 100.0 * done / total
+        else:
+            done = 0
+            pct = 100.0
+        if ctx is not None:
+            done = max(ctx["max_done"], done)
+            ctx["max_done"] = done
+            if total > 0:
+                pct = 100.0 * done / total
+        tok_s = (done / elapsed) if elapsed > 0.0 else 0.0
+        eta = ((total - done) / tok_s) if (tok_s > 0.0 and total > done) else 0.0
+        now = time.monotonic()
+        if ctx is None or force_stderr or (now - ctx["last_stderr"]) >= 0.95:
+            sys.stderr.write(
+                f"prefill: {done}/{total} tokens ({pct:.0f}%, {tok_s:.0f} tok/s, {elapsed:.1f}s, ETA {eta:.1f}s)\n"
+            )
+            sys.stderr.flush()
+            if ctx is not None:
+                ctx["last_stderr"] = now
+        if ctx is not None:
+            ctx["emitted"] = True
+            cb = ctx.get("cb")
+            if cb is not None:
+                try:
+                    cb({
+                        "done": done,
+                        "total": total,
+                        "prompt_tokens": ctx["prompt_tokens"],
+                        "cached_tokens": ctx["cached_tokens"],
+                        "cache": ctx["cache"],
+                        "percent": round(pct, 1),
+                        "tok_s": round(tok_s, 1),
+                        "elapsed_s": round(elapsed, 2),
+                        "eta_s": round(eta, 2),
+                    })
+                except OSError:
+                    # Client closed the HTTP stream early; disable further SSE writes
+                    # while continuing to drain engine stdout until `feed` finishes.
+                    ctx["cb"] = None
+
+    def _finish_progress(self, completed=True):
+        ctx = self._progress_ctx
+        if (ctx is not None and completed and ctx["emitted"]
+                and ctx["total"] > 0 and ctx["max_done"] < ctx["total"]):
+            elapsed = max(1e-3, time.monotonic() - ctx["t0"])
+            self._emit_progress_info(ctx["total"], ctx["total"], elapsed, force_stderr=True)
+        self._progress_ctx = None
+
     def _on_progress(self, msg):
         ctx = self._progress_ctx
         done = int(msg.get("done", 0))
@@ -103,13 +171,7 @@ class Engine:
             elapsed = max(1e-3, time.monotonic() - ctx["t0"])
         else:
             elapsed = max(1e-3, float(msg.get("seconds", 0.0)))
-        pct = (100.0 * done / total) if total > 0 else 0.0
-        tok_s = done / elapsed
-        eta = ((total - done) / tok_s) if (tok_s > 0.0 and total >= done) else 0.0
-        sys.stderr.write(
-            f"prefill: {done}/{total} tokens ({pct:.0f}%, {tok_s:.0f} tok/s, {elapsed:.1f}s, ETA {eta:.1f}s)\n"
-        )
-        sys.stderr.flush()
+        self._emit_progress_info(done, total, elapsed)
 
     def read(self):
         while True:
@@ -233,7 +295,7 @@ class Engine:
             else:
                 self.disk_pins.pop(key, None)
 
-    def prepare(self, prompt, split=None, sys_split=None, query_split=None):
+    def prepare(self, prompt, split=None, sys_split=None, query_split=None, progress_cb=None):
         """Bring the engine to the state after `prompt`; return tokens prefilled.
 
         Uses four cache tiers:
@@ -326,7 +388,8 @@ class Engine:
             checkpoints[split] = "active_split"
 
         fed = 0
-        self._progress_ctx = {"base": 0, "total": max(0, len(prompt) - done), "t0": time.monotonic()}
+        completed = False
+        self._start_progress(len(prompt), done, self.last_cache, progress_cb=progress_cb)
         try:
             for pos in sorted(checkpoints):
                 kind = checkpoints[pos]
@@ -355,12 +418,13 @@ class Engine:
             if done < len(prompt):
                 self.call(op="feed", ids=prompt[done:])
                 fed += len(prompt) - done
+            completed = True
         finally:
-            self._progress_ctx = None
+            self._finish_progress(completed=completed)
         self.tokens = list(prompt)
         return fed
 
-    def run_ephemeral(self, prompt, max_tokens, sampling, allow_spec=True):
+    def run_ephemeral(self, prompt, max_tokens, sampling, allow_spec=True, progress_cb=None):
         """Run a one-shot utility request (e.g. session title) without caching it
         or clobbering the active conversation or pinned system prompts."""
         if len(prompt) >= self.capacity:
@@ -375,11 +439,13 @@ class Engine:
         try:
             self.call(op="reset")
             self.last_cache = "ephemeral"
-            self._progress_ctx = {"base": 0, "total": len(prompt), "t0": time.monotonic()}
+            completed = False
+            self._start_progress(len(prompt), 0, self.last_cache, progress_cb=progress_cb)
             try:
                 self.call(op="feed", ids=prompt)
+                completed = True
             finally:
-                self._progress_ctx = None
+                self._finish_progress(completed=completed)
             self.call(op="begin", stop=list(self.eos), **sampling)
             if self.spec_k > 0 and allow_spec:
                 emitted = rounds = accepted = drafted = 0
@@ -955,7 +1021,7 @@ class Model:
         return split, sys_split, query_split
 
     def run(self, prompt_ids, body, split=None, sys_split=None, query_split=None, ephemeral=False,
-            skip_special_tokens=None):
+            skip_special_tokens=None, on_progress=None):
         """Yield (delta_text, finish) pieces; holds the engine lock throughout."""
         if skip_special_tokens is None:
             skip_special_tokens = not (self.is_inkling or self.is_qwen4)
@@ -969,10 +1035,12 @@ class Model:
             limit = min(max_tokens, e.capacity - len(prompt_ids) - 1)
             if ephemeral:
                 fed = len(prompt_ids)
-                gen = e.run_ephemeral(prompt_ids, limit, self.sampling(body), allow_spec=not stops)
+                gen = e.run_ephemeral(prompt_ids, limit, self.sampling(body),
+                                      allow_spec=not stops, progress_cb=on_progress)
                 t1 = None
             else:
-                fed = e.prepare(prompt_ids, split=split, sys_split=sys_split, query_split=query_split)
+                fed = e.prepare(prompt_ids, split=split, sys_split=sys_split,
+                                query_split=query_split, progress_cb=on_progress)
                 t1 = time.time()
                 gen = e.generate(limit, self.sampling(body), allow_spec=not stops)
             out, text, finish = [], "", "length"
@@ -1033,8 +1101,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.rstrip("/") == "/v1/models":
+            # max_model_len (as vLLM gives it): the longest conversation the
+            # server takes, its --capacity, so a client can size its own limit.
             self.send_json(200, {"object": "list", "data": [
-                {"id": self.model.name, "object": "model", "owned_by": "local"}]})
+                {"id": self.model.name, "object": "model", "owned_by": "local",
+                 "max_model_len": self.model.engine.capacity}]})
         elif self.path.rstrip("/") in ("/health", ""):
             self.send_json(200, {"status": "ok"})
         else:
@@ -1080,9 +1151,19 @@ class Handler(BaseHTTPRequestHandler):
         cid, created = "chatcmpl-" + uuid.uuid4().hex, int(time.time())
         base = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": m.name}
         stream = bool(body.get("stream"))
+        stream_opts = body.get("stream_options") if isinstance(body.get("stream_options"), dict) else {}
+        send_prefill = (
+            stream
+            and body.get("prefill_progress") is not False
+            and stream_opts.get("include_prefill") is not False
+        )
         if stream:
             self.start_stream()
             self.sse(dict(base, choices=[{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]))
+        on_progress = (
+            (lambda info: self.sse(dict(base, choices=[{"index": 0, "delta": {}, "finish_reason": None}], prefill=info)))
+            if send_prefill else None
+        )
         text, in_think, held, sent_content, finish = "", thinking, "", "", None
         if ephemeral:
             split = sys_split = query_split = None
@@ -1091,7 +1172,8 @@ class Handler(BaseHTTPRequestHandler):
         if m.is_inkling:
             init_mode = "text" if prompt.endswith("<|message_model|><|content_text|>") else "idle"
             ip = InklingParser(initial_mode=init_mode)
-            for delta, fin in m.run(ids, body, split=split, sys_split=sys_split, query_split=query_split, ephemeral=ephemeral):
+            for delta, fin in m.run(ids, body, split=split, sys_split=sys_split,
+                                    query_split=query_split, ephemeral=ephemeral, on_progress=on_progress):
                 if fin:
                     finish = fin
                 if delta:
@@ -1127,7 +1209,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, {"id": cid, "object": "chat.completion", "created": created, "model": m.name,
                                  "choices": [{"index": 0, "message": msg, "finish_reason": finish}], "usage": usage})
             return
-        for delta, fin in m.run(ids, body, split=split, sys_split=sys_split, query_split=query_split, ephemeral=ephemeral):
+        for delta, fin in m.run(ids, body, split=split, sys_split=sys_split,
+                                query_split=query_split, ephemeral=ephemeral, on_progress=on_progress):
             text += delta
             if fin:
                 finish = fin

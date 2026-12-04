@@ -3,7 +3,11 @@
 # Extra flags (e.g. --port 8001, --no-thinking) are forwarded to serve.py.
 set -e
 cd "$(dirname "$0")/.."
-MODEL=models/qwen4/Qwen4-35B-A3B-SHI4.gguf
+if [ -f models/qwen4/Qwen4-35B-A3B-SHI4-SQ6Head.gguf ]; then
+  MODEL=models/qwen4/Qwen4-35B-A3B-SHI4-SQ6Head.gguf
+else
+  MODEL=models/qwen4/Qwen4-35B-A3B-SHI4.gguf
+fi
 ENGRAM=models/qwen4/Qwen4-35B-A3B-engram-Q8_0.gguf_file
 if [ ! -f "$MODEL" ]; then
   echo "error: $MODEL does not exist yet (still downloading/converting?)" >&2

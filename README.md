@@ -156,6 +156,58 @@ Recommended Qwen3.6-35B-A3B presets from Hugging Face:
 | **General reasoning** | on | `1.0` | `0.95` | `20` | `0.0` | `1.5` | `1.0` |
 | **Non-thinking / instruct** | off (`enable_thinking: false`) | `0.7` | `0.8` | `20` | `0.0` | `1.5` | `1.0` |
 
+### Prefill progress streaming (OpenAI SSE extension)
+
+When calling `POST /v1/chat/completions` with `"stream": true`, `serve.py` sends the initial `{"role": "assistant"}` chunk immediately and then emits periodic **prefill progress chunks** roughly every **`0.5` seconds** while prompt tokens are being prefilled (before the first generated token arrives).
+
+Each progress event is a valid OpenAI `chat.completion.chunk` SSE packet (`data: {...}\n\n`) with an empty `delta: {}`, `finish_reason: null`, and a top-level `"prefill"` object:
+
+```json
+{
+  "id": "chatcmpl-0123456789abcdef0123456789abcdef",
+  "object": "chat.completion.chunk",
+  "created": 1733338000,
+  "model": "qwen4-35b-a3b-shi4",
+  "choices": [
+    {
+      "index": 0,
+      "delta": {},
+      "finish_reason": null
+    }
+  ],
+  "prefill": {
+    "done": 4096,
+    "total": 12288,
+    "prompt_tokens": 24576,
+    "cached_tokens": 12288,
+    "cache": "live@12288",
+    "percent": 33.3,
+    "tok_s": 910.2,
+    "elapsed_s": 4.5,
+    "eta_s": 9.0
+  }
+}
+```
+
+Field reference:
+
+| Field | Type | Description |
+|---|---|---|
+| `done` | int | Uncached prompt tokens prefilled so far (`0..total`, monotonically non-decreasing) |
+| `total` | int | Uncached prompt tokens requiring prefill (`prompt_tokens - cached_tokens`) |
+| `prompt_tokens` | int | Total tokenized prompt length |
+| `cached_tokens` | int | Prefix tokens reused from KV/state cache before prefilling started |
+| `cache` | string | Prefix cache source (`"miss"`, `"live@N"`, `"snap@N"`, `"pinned@N"`, `"disk@N"`, or `"ephemeral"`) |
+| `percent` | float | Completion percentage (`0.0`–`100.0`) |
+| `tok_s` | float | Average prefill throughput so far (`done / elapsed_s`) |
+| `elapsed_s` | float | Wall seconds elapsed since prefill started |
+| `eta_s` | float | Estimated seconds remaining (`(total - done) / tok_s`, or `0.0` when complete / unknown) |
+
+Client notes:
+- **Backwards-compatible:** Standard OpenAI clients ignore `prefill` and treat `delta: {}` + `finish_reason: null` as a no-op heartbeat (which also prevents client TTFT timeouts on large prompts).
+- **Completion signal:** If a request's prefill lasts long enough (`>= 0.5 s`) to emit progress chunks, one final chunk with `done == total`, `percent == 100.0`, and `eta_s == 0.0` is emitted before token generation begins. Short/fully-cached prompts under `0.5 s` emit no extra chunks.
+- **Opt-out:** Set `"prefill_progress": false` or `"stream_options": {"include_prefill": false}` in the request JSON to suppress `prefill` chunks.
+
 ### OpenCode configuration
 
 For **OpenCode** (v2.4+), put sampling parameters and `enable_thinking` / `reasoning_effort` under `"body"` (not `"settings"`, which `@ai-sdk/openai-compatible` drops from the HTTP payload) and set `"compatibility": {"reasoningField": "reasoning_content"}` so prior thinking blocks are sent back on follow-up turns and hit the live KV cache. Example `~/.config/opencode/opencode.json` covering both served model IDs (`qwen3.6-35b-a3b-sq4` and `inkling-2-mini`) with switchable presets and thinking variants:
