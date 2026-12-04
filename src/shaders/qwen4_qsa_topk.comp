@@ -82,18 +82,30 @@ void main() {
 
   uint thresh = sPrefix;
 
-  // Pass 5a: emit all pools strictly greater than threshold
-  for (uint idx = tid; idx < realPools; idx += 512u) {
-    uint key = score_key(SC, idx);
-    if (key > thresh) {
-      uint pos = atomicAdd(sOutCnt, 1u);
-      OUT.v[pos] = idx;
+  // Pass 5a: emit all pools strictly greater than threshold in deterministic ascending ID order
+  uint outBase = 0u;
+  for (uint base = 0u; base < realPools; base += 512u) {
+    uint idx = base + tid;
+    bool gt = (idx < realPools) && (score_key(SC, idx) > thresh);
+    uvec4 bal = subgroupBallot(gt);
+    uint wCnt = subgroupBallotBitCount(bal);
+    uint wRank = subgroupBallotExclusiveBitCount(bal);
+    if (lane == 0u) sWcnt[sg] = wCnt;
+    barrier();
+    uint wOff = 0u;
+    [[unroll]] for (uint w = 0u; w < 16u; ++w) {
+      if (w < sg) wOff += sWcnt[w];
     }
+    uint blockTot = 0u;
+    [[unroll]] for (uint w = 0u; w < 16u; ++w) blockTot += sWcnt[w];
+    if (gt) {
+      OUT.v[outBase + wOff + wRank] = idx;
+    }
+    outBase += blockTot;
+    barrier();
   }
-  barrier();
 
   // Pass 5b: emit smallest-ID pools equal to threshold in deterministic ascending order
-  uint outBase = sOutCnt;
   uint need = (K > outBase) ? (K - outBase) : 0u;
   uint emitted = 0u;
   for (uint base = 0u; base < realPools && emitted < need; base += 512u) {

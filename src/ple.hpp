@@ -4,13 +4,18 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <fcntl.h>
 #include <filesystem>
+#include <functional>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
@@ -221,9 +226,11 @@ public:
     }
     fileSize_ = uint64_t(st.st_size);
     parse_gguf_header();
+    start_pool();
   }
 
   ~EngramTable() {
+    stop_pool();
     if (fd_ >= 0) ::close(fd_);
   }
   EngramTable(const EngramTable &) = delete;
@@ -234,6 +241,35 @@ public:
   uint32_t head_dim() const { return headDim_; }
   size_t row_bytes() const { return rowBytes_; }
 
+  // Prefetch a single token's PLE embedding into the small ring cache using the persistent
+  // parallel I/O pool (ideal for overlapping behind GPU MTP draft steps).
+  void prefetch(uint32_t token, const int32_t prev2[2]) const {
+    const uint32_t nHeads = uint32_t(params_.head_count());
+    const uint32_t H = nHeads * headDim_;
+    if (nHeads == 0 || H == 0) return;
+    std::lock_guard<std::mutex> lk(callMtx_);
+    for (const auto &e : cache_) {
+      if (e.valid && e.tok == int32_t(token) && e.p0 == prev2[0] && e.p1 == prev2[1])
+        return;
+    }
+    int32_t rowIds[max_heads];
+    if (!compute_rows(params_, int32_t(token), prev2, rowIds))
+      throw std::runtime_error("PLE compute_rows failed");
+    auto &slot = cache_[cacheNext_++ & (kCacheSize - 1u)];
+    slot.vec.resize(H);
+    parallel_for_locked(nHeads, [&](size_t h) {
+      uint8_t raw[256];
+      uint64_t row = uint64_t(rowIds[h]);
+      if (row >= rows_) throw std::runtime_error("PLE row out of range");
+      detail::pread_exact(fd_, raw, rowBytes_, dataOffset_ + row * rowBytes_);
+      detail::dequant_row(type_, raw, headDim_, slot.vec.data() + h * headDim_);
+    });
+    slot.tok = int32_t(token);
+    slot.p0 = prev2[0];
+    slot.p1 = prev2[1];
+    slot.valid = true;
+  }
+
   // Gather T tokens' PLE embeddings into dst [T, nHeads * headDim] FP32.
   // prev2[0] = token at pos0 - 2 (or missing_token), prev2[1] = token at pos0 - 1 (or missing_token).
   void gather(const uint32_t *tokens, uint32_t T, const int32_t prev2[2], float *dst) const {
@@ -241,29 +277,68 @@ public:
     const uint32_t H = nHeads * headDim_;
     if (T == 0) return;
 
+    std::lock_guard<std::mutex> lk(callMtx_);
+
     if (T <= 8) {
-      // Fast single-threaded path for decode / speculative verify (16..128 rows)
-      uint8_t raw[256];
+      // Fast parallel path for decode (T=1) / speculative verify (T=2..5):
+      // check ring cache first, then issue all remaining unique rows concurrently via the pool.
+      struct Job { uint32_t t, h; uint64_t row; };
+      Job jobs[8u * max_heads];
+      uint32_t nJobs = 0;
       int32_t rowIds[max_heads];
+      bool missed[8] = {};
+      int32_t prevHist[8][2];
+
       for (uint32_t t = 0; t < T; ++t) {
         int32_t prev[2] = {
             (t >= 2) ? int32_t(tokens[t - 2]) : (t == 1 ? prev2[1] : prev2[0]),
             (t >= 1) ? int32_t(tokens[t - 1]) : prev2[1]};
+        prevHist[t][0] = prev[0];
+        prevHist[t][1] = prev[1];
+        float *out = dst + uint64_t(t) * H;
+        bool hit = false;
+        for (const auto &e : cache_) {
+          if (e.valid && e.tok == int32_t(tokens[t]) && e.p0 == prev[0] && e.p1 == prev[1]) {
+            std::memcpy(out, e.vec.data(), size_t(H) * 4u);
+            hit = true;
+            break;
+          }
+        }
+        if (hit) continue;
+        missed[t] = true;
         if (!compute_rows(params_, int32_t(tokens[t]), prev, rowIds))
           throw std::runtime_error("PLE compute_rows failed");
-        float *out = dst + uint64_t(t) * H;
         for (uint32_t h = 0; h < nHeads; ++h) {
           uint64_t row = uint64_t(rowIds[h]);
           if (row >= rows_) throw std::runtime_error("PLE row out of range");
-          detail::pread_exact(fd_, raw, rowBytes_, dataOffset_ + row * rowBytes_);
-          detail::dequant_row(type_, raw, headDim_, out + uint64_t(h) * headDim_);
+          jobs[nJobs++] = {t, h, row};
+        }
+      }
+      if (nJobs > 0) {
+        std::sort(jobs, jobs + nJobs,
+                  [](const Job &a, const Job &b) { return a.row < b.row; });
+        parallel_for_locked(nJobs, [&](size_t idx) {
+          uint8_t raw[256];
+          const Job &j = jobs[idx];
+          detail::pread_exact(fd_, raw, rowBytes_, dataOffset_ + j.row * rowBytes_);
+          detail::dequant_row(type_, raw, headDim_,
+                              dst + uint64_t(j.t) * H + uint64_t(j.h) * headDim_);
+        });
+        for (uint32_t t = 0; t < T; ++t) {
+          if (!missed[t]) continue;
+          auto &slot = cache_[cacheNext_++ & (kCacheSize - 1u)];
+          slot.vec.assign(dst + uint64_t(t) * H, dst + uint64_t(t + 1u) * H);
+          slot.tok = int32_t(tokens[t]);
+          slot.p0 = prevHist[t][0];
+          slot.p1 = prevHist[t][1];
+          slot.valid = true;
         }
       }
       return;
     }
 
     // Batched prefill path: compute all row IDs, deduplicate unique rows,
-    // pread unique rows concurrently across NVMe queues, then scatter-dequant.
+    // pread unique rows concurrently across NVMe queues via persistent pool, then scatter-dequant.
     std::vector<int32_t> allRows(uint64_t(T) * nHeads);
     for (uint32_t t = 0; t < T; ++t) {
       int32_t prev[2] = {
@@ -293,23 +368,14 @@ public:
               [&](uint32_t a, uint32_t b) { return uniqRows[a] < uniqRows[b]; });
 
     std::vector<float> uniqFloats(nUniq * headDim_);
-    const uint32_t nThreads = std::min<uint32_t>(16u, std::max<uint32_t>(1u, uint32_t(nUniq / 64u)));
-    std::vector<std::thread> pool;
-    pool.reserve(nThreads);
-    for (uint32_t th = 0; th < nThreads; ++th) {
-      size_t beg = (nUniq * th) / nThreads;
-      size_t end = (nUniq * (th + 1)) / nThreads;
-      pool.emplace_back([&, beg, end]() {
-        uint8_t raw[256];
-        for (size_t idx = beg; idx < end; ++idx) {
-          uint32_t u = order[idx];
-          uint64_t row = uint64_t(uniqRows[u]);
-          detail::pread_exact(fd_, raw, rowBytes_, dataOffset_ + row * rowBytes_);
-          detail::dequant_row(type_, raw, headDim_, &uniqFloats[uint64_t(u) * headDim_]);
-        }
-      });
-    }
-    for (auto &th : pool) th.join();
+    parallel_for_locked(nUniq, [&](size_t idx) {
+      uint8_t raw[256];
+      uint32_t u = order[idx];
+      uint64_t row = uint64_t(uniqRows[u]);
+      if (row >= rows_) throw std::runtime_error("PLE row out of range");
+      detail::pread_exact(fd_, raw, rowBytes_, dataOffset_ + row * rowBytes_);
+      detail::dequant_row(type_, raw, headDim_, &uniqFloats[uint64_t(u) * headDim_]);
+    });
 
     for (uint32_t t = 0; t < T; ++t) {
       float *out = dst + uint64_t(t) * H;
@@ -396,6 +462,97 @@ private:
       throw std::runtime_error("engram file truncated");
   }
 
+  void start_pool() {
+    workers_.reserve(kWorkers);
+    for (uint32_t w = 0; w < kWorkers; ++w) {
+      workers_.emplace_back([this, w]() {
+        uint64_t seenGen = 0;
+        for (;;) {
+          {
+            std::unique_lock<std::mutex> lk(poolMtx_);
+            cvWork_.wait(lk, [&] { return stop_ || (gen_ != seenGen && w < activeWorkers_); });
+            if (stop_) return;
+            seenGen = gen_;
+          }
+          try {
+            for (;;) {
+              size_t idx = nextIdx_.fetch_add(1, std::memory_order_relaxed);
+              if (idx >= jobCount_) break;
+              jobFn_(idx);
+            }
+          } catch (...) {
+            std::lock_guard<std::mutex> elk(errMtx_);
+            if (!jobErr_) jobErr_ = std::current_exception();
+          }
+          if (doneWorkers_.fetch_add(1, std::memory_order_acq_rel) + 1u == activeWorkers_) {
+            std::lock_guard<std::mutex> lk(poolMtx_);
+            cvDone_.notify_one();
+          }
+        }
+      });
+    }
+  }
+
+  void stop_pool() {
+    {
+      std::lock_guard<std::mutex> lk(poolMtx_);
+      stop_ = true;
+    }
+    cvWork_.notify_all();
+    for (auto &th : workers_)
+      if (th.joinable()) th.join();
+    workers_.clear();
+  }
+
+  void parallel_for_locked(size_t count, const std::function<void(size_t)> &fn) const {
+    if (count == 0) return;
+    if (count == 1 || workers_.empty()) {
+      for (size_t i = 0; i < count; ++i) fn(i);
+      return;
+    }
+    const uint32_t nw = uint32_t(std::min<size_t>(workers_.size(), count - 1u));
+    jobFn_ = fn;
+    jobCount_ = count;
+    jobErr_ = nullptr;
+    nextIdx_.store(0, std::memory_order_relaxed);
+    doneWorkers_.store(0, std::memory_order_relaxed);
+    {
+      std::lock_guard<std::mutex> lk(poolMtx_);
+      activeWorkers_ = nw;
+      ++gen_;
+    }
+    cvWork_.notify_all();
+    try {
+      for (;;) {
+        size_t idx = nextIdx_.fetch_add(1, std::memory_order_relaxed);
+        if (idx >= count) break;
+        fn(idx);
+      }
+    } catch (...) {
+      std::lock_guard<std::mutex> elk(errMtx_);
+      if (!jobErr_) jobErr_ = std::current_exception();
+    }
+    {
+      std::unique_lock<std::mutex> lk(poolMtx_);
+      cvDone_.wait(lk, [&] { return doneWorkers_.load(std::memory_order_acquire) == nw; });
+      activeWorkers_ = 0;
+    }
+    jobFn_ = nullptr;
+    if (jobErr_) {
+      auto err = jobErr_;
+      jobErr_ = nullptr;
+      std::rethrow_exception(err);
+    }
+  }
+
+  static constexpr uint32_t kWorkers = 15;
+  static constexpr uint32_t kCacheSize = 8;
+  struct CacheEntry {
+    bool valid = false;
+    int32_t tok = -1, p0 = -1, p1 = -1;
+    std::vector<float> vec;
+  };
+
   Params params_;
   int fd_ = -1;
   uint64_t fileSize_ = 0;
@@ -404,6 +561,24 @@ private:
   uint32_t headDim_ = 0;
   uint32_t type_ = 0;
   size_t rowBytes_ = 0;
+
+  mutable std::mutex callMtx_;
+  mutable std::array<CacheEntry, kCacheSize> cache_;
+  mutable uint32_t cacheNext_ = 0;
+
+  std::vector<std::thread> workers_;
+  mutable std::mutex poolMtx_;
+  mutable std::mutex errMtx_;
+  mutable std::condition_variable cvWork_;
+  mutable std::condition_variable cvDone_;
+  mutable uint64_t gen_ = 0;
+  mutable uint32_t activeWorkers_ = 0;
+  mutable bool stop_ = false;
+  mutable std::atomic<size_t> nextIdx_{0};
+  mutable std::atomic<uint32_t> doneWorkers_{0};
+  mutable size_t jobCount_ = 0;
+  mutable std::function<void(size_t)> jobFn_;
+  mutable std::exception_ptr jobErr_;
 };
 
 } // namespace ple

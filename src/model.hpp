@@ -258,6 +258,7 @@ private:
   uint32_t qsaLayers_ = 0;
   uint64_t pleRingOff_ = 0;
   int32_t pleTokenRing_[2] = {-1, -1};
+  int32_t mtpPleRing_[2] = {-1, -1};
   vk::Buffer qsaRawK_, qsaPooledK_, specPleNorm_;
   uint32_t qsaCommitted_ = 0;
   uint32_t kvElemBytes_ = 512;

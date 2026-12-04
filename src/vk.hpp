@@ -87,12 +87,17 @@ public:
 
   // Command recording into the single command buffer.
   void begin();
+  void begin_aux();  // start auxiliary cmdbuf (submitted without CPU wait via submit_aux)
+  void submit_aux(); // end & submit auxiliary cmdbuf without waiting; pair with begin_cont()
+  void begin_cont(); // resume recording in main cmdbuf after submit_aux() (keeps timestamps)
   void dispatch(const Pipeline &p, const void *push, uint32_t gx, uint32_t gy = 1,
                 uint32_t gz = 1);
   void dispatch_indirect(const Pipeline &p, const void *push, const Buffer &buf, std::size_t off);
   void barrier(); // compute -> compute/transfer memory barrier
   void host_barrier(); // make shader/transfer writes visible to host reads
   void copy(const Buffer &src, std::size_t so, const Buffer &dst, std::size_t dof, std::size_t n);
+  void submit();      // end & submit main cmdbuf with fence_ (caller must call wait())
+  void wait();        // wait & reset fence_ after submit()
   void submit_wait();
   // Timestamps (GPU ticks to ns), for profiling: write_ts(i) inside a recording.
   void write_ts(uint32_t index);
@@ -132,6 +137,8 @@ private:
   VkQueue queue_ = VK_NULL_HANDLE;
   uint32_t family_ = 0;
   VkCommandPool pool_ = VK_NULL_HANDLE;
+  VkCommandBuffer cmdMain_ = VK_NULL_HANDLE;
+  VkCommandBuffer cmdAux_ = VK_NULL_HANDLE;
   VkCommandBuffer cmd_ = VK_NULL_HANDLE;
   VkFence fence_ = VK_NULL_HANDLE;
   VkPipelineLayout layouts_[5] = {}; // by push size bucket

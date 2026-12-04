@@ -226,8 +226,12 @@ Gpu::Gpu(bool verbose) {
   VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
   cai.commandPool = pool_;
   cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-  cai.commandBufferCount = 1;
-  check(vkAllocateCommandBuffers(device_, &cai, &cmd_), "vkAllocateCommandBuffers");
+  cai.commandBufferCount = 2;
+  VkCommandBuffer cbs[2] = {};
+  check(vkAllocateCommandBuffers(device_, &cai, cbs), "vkAllocateCommandBuffers");
+  cmdMain_ = cbs[0];
+  cmdAux_ = cbs[1];
+  cmd_ = cmdMain_;
   VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
   check(vkCreateFence(device_, &fci, nullptr, &fence_), "vkCreateFence");
 
@@ -513,6 +517,7 @@ void Gpu::free(Buffer &b) {
 void Gpu::begin() {
   if (recording_)
     throw Error("begin() while recording");
+  cmd_ = cmdMain_;
   check(vkResetCommandBuffer(cmd_, 0), "vkResetCommandBuffer");
   VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -521,15 +526,56 @@ void Gpu::begin() {
   recording_ = true;
 }
 
-void Gpu::submit_wait() {
+void Gpu::begin_aux() {
+  if (recording_)
+    throw Error("begin_aux() while recording");
+  cmd_ = cmdAux_;
+  check(vkResetCommandBuffer(cmd_, 0), "vkResetCommandBuffer");
+  VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  check(vkBeginCommandBuffer(cmd_, &bi), "vkBeginCommandBuffer");
+  vkCmdResetQueryPool(cmd_, timestamps_, 0, maxTimestamps);
+  recording_ = true;
+}
+
+void Gpu::submit_aux() {
+  check(vkEndCommandBuffer(cmd_), "vkEndCommandBuffer");
+  recording_ = false;
+  VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+  si.commandBufferCount = 1;
+  si.pCommandBuffers = &cmd_;
+  check(vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE), "vkQueueSubmit(aux)");
+}
+
+void Gpu::begin_cont() {
+  if (recording_)
+    throw Error("begin_cont() while recording");
+  cmd_ = cmdMain_;
+  check(vkResetCommandBuffer(cmd_, 0), "vkResetCommandBuffer");
+  VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  check(vkBeginCommandBuffer(cmd_, &bi), "vkBeginCommandBuffer");
+  recording_ = true;
+  barrier();
+}
+
+void Gpu::submit() {
   check(vkEndCommandBuffer(cmd_), "vkEndCommandBuffer");
   recording_ = false;
   VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   si.commandBufferCount = 1;
   si.pCommandBuffers = &cmd_;
   check(vkQueueSubmit(queue_, 1, &si, fence_), "vkQueueSubmit");
+}
+
+void Gpu::wait() {
   check(vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences");
   check(vkResetFences(device_, 1, &fence_), "vkResetFences");
+}
+
+void Gpu::submit_wait() {
+  submit();
+  wait();
 }
 
 void Gpu::barrier() {

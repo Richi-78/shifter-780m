@@ -19,7 +19,7 @@ layout(constant_id = 1) const uint A8_REC_STRIDE = 768; // 512 header + 256 code
 layout(constant_id = 2) const uint SW = 4;
 
 layout(push_constant, scalar) uniform P {
-  uint64_t w, a8, scaleOut, xn, out_;
+  uint64_t w, a8, scaleOut, wu, xn, out_;
   uint H, T;
 } p;
 
@@ -117,8 +117,7 @@ void main() {
   uint wrB = wrA + 16u;
   float soA = bf16_at(p.scaleOut, wrA);
   float soB = bf16_at(p.scaleOut, wrB);
-  uint64_t wRowA = p.w + uint64_t(wrA) * 256u;
-  uint64_t wRowB = p.w + uint64_t(wrB) * 256u;
+  uint N = 4u * p.H;
 
   for (uint i = 0u; i < 4u; ++i) {
     uint tBase = sgM * 64u + i * 16u;
@@ -141,15 +140,16 @@ void main() {
           uint64_t a8 = p.a8 + uint64_t(tOk ? tokRec[t] : 0u) * A8_REC_STRIDE;
           for (uint q0 = 0u; q0 < maxNo; q0 += 16u) {
             bool qIn = tOk && (q0 + col < no);
-            uint myC = qIn ? U32(a8 + (2u + q0 + col) * 4u).v[0] : 0u;
+            uint myU = qIn ? U32(a8 + (66u + q0 + col) * 4u).v[0] : 0u;
             float myVl = qIn ? F32(a8 + (34u + q0 + col) * 4u).v[0] : 0.0;
             uint qEnd = min(16u, maxNo - q0);
             for (uint q = 0u; q < qEnd; ++q) {
-              uint c = subgroupShuffle(myC, halfBase + q);
+              uint ui = subgroupShuffle(myU, halfBase + q);
               float vl = subgroupShuffle(myVl, halfBase + q);
               if (tOk) {
-                spA = fma(float(I8(wRowA).v[c]), vl, spA);
-                spB = fma(float(I8(wRowB).v[c]), vl, spB);
+                uint64_t wuRow = p.wu + uint64_t(ui) * N;
+                spA = fma(float(I8(wuRow).v[wrA]), vl, spA);
+                spB = fma(float(I8(wuRow).v[wrB]), vl, spB);
               }
             }
           }

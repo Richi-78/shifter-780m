@@ -54,7 +54,7 @@ struct HcNormPush { uint64_t x, w, y, a8Out; uint32_t H, hc, a8Stride; float eps
 struct HcSiluPush { uint64_t in, lo, inject; uint32_t lr, hc, inStride; };
 struct HcSiluQuantPush { uint64_t in, inject, a8Out; uint32_t T, hc, inStride, a8Stride; };
 struct HcInjectPush { uint64_t w, a8, scaleOut, out; uint32_t K, T, a8Stride; float invHc; };
-struct HcUpMixGemmPush { uint64_t w, a8, scaleOut, xn, out; uint32_t H, T; };
+struct HcUpMixGemmPush { uint64_t w, a8, scaleOut, wu, xn, out; uint32_t H, T; };
 struct HcUpMixDecPush { uint64_t w, a8, scaleOut, xn, out; uint32_t H, pad_; };
 struct HcMixPush { uint64_t xn, gate, out; uint32_t H, hc; };
 struct HcCombinePush { uint64_t res, yd, ys, wts, pos, inject, nextNormW, nextXn, a8Out; uint32_t H, K, a8Stride; float eps; };
@@ -151,6 +151,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   pipe_["sqb6_32"] = mk("gemv_sq_b", sizeof(GemvSqBPush), {6u, 32u, 5u});
 
   // Prefill GEMMs (4K stride and 8K stride for HC down_inject)
+  pipe_["outlier_union_256"] = mk("outlier_union", 24, {Rec256});
   pipe_["outlier_union"] = mk("outlier_union", 24, {Rec4k});
   pipe_["outlier_union_8k"] = mk("outlier_union", 24, {Rec8k});
   pipe_["outlier_gather"] = mk("outlier_gather", 40);
@@ -201,7 +202,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   pipe_["q4_hc_silu"] = mk("qwen4_hc_silu", sizeof(HcSiluPush));
   pipe_["q4_hc_silu_quant"] = mk("qwen4_hc_silu_quant", sizeof(HcSiluQuantPush));
   pipe_["q4_hc_inject"] = mk("qwen4_hc_inject", sizeof(HcInjectPush));
-  pipe_["q4_hc_up_mix_gemm"] = mk("qwen4_hc_up_mix_gemm", sizeof(HcUpMixGemmPush), {1u, Rec256, 4u});
+  pipe_["q4_hc_up_mix_gemm"] = mk("qwen4_hc_up_mix_gemm", sizeof(HcUpMixGemmPush), {1u, Rec256, 16u});
   pipe_["q4_hc_mix"] = mk("qwen4_hc_mix", sizeof(HcMixPush), {0u, 0u});
   pipe_["q4_hc_mix_h"] = mk("qwen4_hc_mix", sizeof(HcMixPush), {1u, 0u});
   pipe_["q4_hc_combine"] = mk("qwen4_hc_combine", sizeof(HcCombinePush), {0u, 0u, 0u});
@@ -772,7 +773,14 @@ void Model::qwen4_hc_mix(const std::string &prefix, bool hasInject, uint64_t xn,
     gpu_.dispatch(pipe_["q4_hc_silu_quant"], sqp, (T + 3u) / 4u);
     gpu_.barrier();
 
-    HcUpMixGemmPush um{addr(wuW.core), recs, addr(wuW.outputScale), xn, curOut, H, T};
+    struct { uint64_t a8, ucols; uint32_t T, K; } unUp{recs, ucols, T, LR};
+    gpu_.dispatch(pipe_["outlier_union_256"], unUp, 1);
+    gpu_.barrier();
+    struct { uint64_t w, ucols, wu; uint32_t K, row0, rows; } gaUp{addr(wuW.core), ucols, wu, LR, 0, HCD};
+    gpu_.dispatch(pipe_["outlier_gather"], gaUp, (HCD + 31u) / 32u, LR / 32u);
+    gpu_.barrier();
+
+    HcUpMixGemmPush um{addr(wuW.core), recs, addr(wuW.outputScale), wu, xn, curOut, H, T};
     gpu_.dispatch(pipe_["q4_hc_up_mix_gemm"], um, H / 32u, (T + 127u) / 128u);
     gpu_.barrier();
     return;
@@ -1639,9 +1647,16 @@ void Model::qwen4_mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useCha
     gpu_.barrier();
     gpu_.copy(mtpArgmaxBuf_, 3072ull, io_, ioLogitsOff_, 8ull);
   }
+  int32_t prefPrev[2] = {useChainHidden ? mtpPleRing_[0] : pleTokenRing_[0],
+                         useChainHidden ? mtpPleRing_[1] : pleTokenRing_[1]};
+  mtpPleRing_[0] = prefPrev[1];
+  mtpPleRing_[1] = int32_t(token);
+
   stamp("mtp.head");
   gpu_.host_barrier();
-  gpu_.submit_wait();
+  gpu_.submit();
+  if (pleTable_) pleTable_->prefetch(token, prefPrev);
+  gpu_.wait();
   collect_timing();
 }
 
@@ -1656,8 +1671,12 @@ std::vector<float> Model::qwen4_step(uint32_t token, int stopAfter) {
   embed_token(token, ioBase);
   for (uint32_t s = 1; s < HC; ++s)
     std::memcpy(ioBase + uint64_t(s) * H, ioBase, H * 4);
+  const uint32_t last = stopAfter >= 0 ? uint32_t(stopAfter) : c.layers - 1;
   const uint64_t pleIoOff = ioEmbedOff_;
-  if (pleTable_) {
+  const bool overlapPle =
+      pleTable_ && last >= 1 &&
+      std::find(c.pleLayers.begin(), c.pleLayers.end(), 0u) == c.pleLayers.end();
+  if (pleTable_ && !overlapPle) {
     pleTable_->gather(&token, 1, pleTokenRing_,
                       reinterpret_cast<float *>(static_cast<char *>(io_.map) + pleIoOff));
   }
@@ -1665,7 +1684,8 @@ std::vector<float> Model::qwen4_step(uint32_t token, int stopAfter) {
   const uint64_t S = scratch_.address;
   stamps_.clear();
   timing_.clear();
-  gpu_.begin();
+  if (overlapPle) gpu_.begin_aux();
+  else gpu_.begin();
   stamp("start");
   if (mtpEnabled_ && pos_ > 0 && stopAfter < 0) {
     gpu_.copy(io_, 0, scratch_, off_["mtp_emb"], H * 4);
@@ -1673,10 +1693,9 @@ std::vector<float> Model::qwen4_step(uint32_t token, int stopAfter) {
     qwen4_mtp_kv(S + off_["mtp_emb"], S + off_["mtp_last_h"], 1, pos_ - 1, false, false);
   }
   gpu_.copy(io_, 0, scratch_, off_["res"], uint64_t(HCD) * 4);
-  if (pleTable_) gpu_.copy(io_, pleIoOff, scratch_, off_["ple_emb"], H * 4);
+  if (pleTable_ && !overlapPle) gpu_.copy(io_, pleIoOff, scratch_, off_["ple_emb"], H * 4);
   gpu_.barrier();
 
-  const uint32_t last = stopAfter >= 0 ? uint32_t(stopAfter) : c.layers - 1;
   const uint64_t traceOff = ioLogitsOff_ + uint64_t(mtpEnabled_ ? MaxVerify : 1u) * c.vocab * 4;
   uint32_t gdnIdx = 0, attnIdx = 0;
   bool normDone = false;
@@ -1692,6 +1711,14 @@ std::vector<float> Model::qwen4_step(uint32_t token, int stopAfter) {
     else ++gdnIdx;
     if (opt_.trace)
       gpu_.copy(scratch_, off_["res"], io_, traceOff + uint64_t(i) * H * 4, H * 4);
+    if (overlapPle && i == 0) {
+      gpu_.submit_aux();
+      pleTable_->gather(&token, 1, pleTokenRing_,
+                        reinterpret_cast<float *>(static_cast<char *>(io_.map) + pleIoOff));
+      gpu_.begin_cont();
+      gpu_.copy(io_, pleIoOff, scratch_, off_["ple_emb"], H * 4);
+      gpu_.barrier();
+    }
   }
 
   if (stopAfter >= 0) {
@@ -1925,17 +1952,21 @@ void Model::qwen4_verify_forward(const std::vector<uint32_t> &tokens,
   for (uint32_t t = 0; t < Tn; ++t)
     embed_token(tokens[t], embHost + uint64_t(t) * H);
   const uint64_t pleIoOff = ioEmbedOff_ + uint64_t(opt_.chunk) * H * 4;
-  if (pleTable_) {
-    float *pleHost = reinterpret_cast<float *>(static_cast<char *>(io_.map) + pleIoOff);
+  float *pleHost = reinterpret_cast<float *>(static_cast<char *>(io_.map) + pleIoOff);
+  const bool overlapPle =
+      pleTable_ && c.layers >= 2 &&
+      std::find(c.pleLayers.begin(), c.pleLayers.end(), 0u) == c.pleLayers.end();
+  if (pleTable_ && !overlapPle) {
     pleTable_->gather(tokens.data(), Tn, pleTokenRing_, pleHost);
   }
 
   stamps_.clear();
   timing_.clear();
-  gpu_.begin();
+  if (overlapPle) gpu_.begin_aux();
+  else gpu_.begin();
   stamp("start");
   gpu_.copy(io_, ioEmbedOff_, batch_, boff_["mtp_emb"], uint64_t(Tn) * H * 4);
-  if (pleTable_) gpu_.copy(io_, pleIoOff, batch_, boff_["ple_emb"], uint64_t(Tn) * H * 4);
+  if (pleTable_ && !overlapPle) gpu_.copy(io_, pleIoOff, batch_, boff_["ple_emb"], uint64_t(Tn) * H * 4);
   gpu_.barrier();
   HcReplicatePush rp{batch_.address + boff_["mtp_emb"], batch_.address + boff_["res"], H, 0u};
   gpu_.dispatch(pipe_["q4_hc_replicate"], rp, Tn);
@@ -1953,6 +1984,13 @@ void Model::qwen4_verify_forward(const std::vector<uint32_t> &tokens,
     normDone = (nextNormW != 0);
     if (c.fullAttention[i]) ++attnIdx;
     else ++gdnIdx;
+    if (overlapPle && i == 0) {
+      gpu_.submit_aux();
+      pleTable_->gather(tokens.data(), Tn, pleTokenRing_, pleHost);
+      gpu_.begin_cont();
+      gpu_.copy(io_, pleIoOff, batch_, boff_["ple_emb"], uint64_t(Tn) * H * 4);
+      gpu_.barrier();
+    }
   }
 
   // Save all Tn res_hc states for MTP commit, then compute batched LM head
