@@ -1,6 +1,6 @@
 # shifter-780m
 
-A fast, self-contained **pure-Vulkan** LLM + vision engine and OpenAI-compatible server built specifically for **AMD Zen 4 APUs (Radeon 780M / `gfx1103`)** — zero ROCm, HIP, or CUDA dependencies to build or run.
+A fast, self-contained **pure-Vulkan** LLM + vision engine and OpenAI-compatible server built specifically for **Linux on AMD Zen 4 APUs (Radeon 780M / `gfx1103`, Mesa RADV)** — zero ROCm, HIP, or CUDA dependencies to build or run.
 
 Headlined by **[Qwen4-35B-A3B](https://huggingface.co/chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF)** (text + vision + SSD n-gram engram + built-in speculative decoding), alongside **[Inkling-2-Mini](https://huggingface.co/chrisjaustin/Inkling-2-Mini-SHI4-GGUF)** and **[Qwen3.6-35B-A3B](https://huggingface.co/hif1000/Qwen3.6-35B-A3B-SQ4-GGUF)**. Ready-to-run GGUF weights are on Hugging Face:
 
