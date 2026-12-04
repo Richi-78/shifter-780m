@@ -1,23 +1,31 @@
 #version 460
-// Loop gate apply (coalesced decode / small-T path):
+// Loop gate apply (coalesced decode / small-batch BT = 1..8 path):
 //   gain   = tanh(ctrl_gain   @ h[t])
 //   forget = tanh(ctrl_forget @ h[t])
 //   out[t] = (1 - forget) * cur[t] + gain * msg[t]
 // 8 lanes per row, 16 rows per 128-thread workgroup -> coalesced 128 B cache-line reads on W.
-// Grid: ((H + 15) / 16, T). rank % 8 == 0, rank <= 128.
+// Reads wGain & wForget ONCE across all BT tokens!
+// Grid: ((H + 15) / 16, BT == 1 ? T : 1). rank % 8 == 0, rank <= 128.
 #include "common.glsl"
 #extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint BT = 1;
+
 layout(push_constant, scalar) uniform P {
   uint64_t h, wGain, wForget, cur, msg, out_;
   uint H, rank, msgQ, msgStride;
 } p;
-shared float hs[128];
+shared float hs[BT][128];
 
 void main() {
   uint tid = gl_LocalInvocationID.x, lane = gl_SubgroupInvocationID;
-  uint t = gl_WorkGroupID.y, T = gl_NumWorkGroups.y;
-  if (tid < p.rank) hs[tid] = F32(p.h + uint64_t(t) * p.rank * 4).v[tid];
+  uint tBase = (BT == 1u) ? gl_WorkGroupID.y : 0u;
+  uint T = (BT == 1u) ? gl_NumWorkGroups.y : BT;
+
+  [[unroll]] for (uint bt = 0u; bt < BT; ++bt) {
+    if (tid < p.rank) hs[bt][tid] = F32(p.h + uint64_t(tBase + bt) * p.rank * 4u).v[tid];
+  }
   barrier();
 
   uint row = gl_WorkGroupID.x * 16u + gl_SubgroupID * 4u + (lane >> 3);
@@ -27,13 +35,12 @@ void main() {
   V4 Wg = V4(p.wGain + uint64_t(row) * p.rank * 2u);
   V4 Wf = V4(p.wForget + uint64_t(row) * p.rank * 2u);
 
-  float g = 0.0, f = 0.0;
+  float g[BT], f[BT];
+  [[unroll]] for (uint bt = 0u; bt < BT; ++bt) { g[bt] = 0.0; f[bt] = 0.0; }
+
   for (uint k8 = l8; k8 < n8; k8 += 8u) {
     uvec4 wg = Wg.v[k8];
     uvec4 wf = Wf.v[k8];
-    uint k = k8 * 8u;
-    vec4 h0 = vec4(hs[k + 0], hs[k + 1], hs[k + 2], hs[k + 3]);
-    vec4 h1 = vec4(hs[k + 4], hs[k + 5], hs[k + 6], hs[k + 7]);
     vec4 g0 = vec4(uintBitsToFloat(wg.x << 16), uintBitsToFloat(wg.x & 0xFFFF0000u),
                    uintBitsToFloat(wg.y << 16), uintBitsToFloat(wg.y & 0xFFFF0000u));
     vec4 g1 = vec4(uintBitsToFloat(wg.z << 16), uintBitsToFloat(wg.z & 0xFFFF0000u),
@@ -42,15 +49,24 @@ void main() {
                    uintBitsToFloat(wf.y << 16), uintBitsToFloat(wf.y & 0xFFFF0000u));
     vec4 f1 = vec4(uintBitsToFloat(wf.z << 16), uintBitsToFloat(wf.z & 0xFFFF0000u),
                    uintBitsToFloat(wf.w << 16), uintBitsToFloat(wf.w & 0xFFFF0000u));
-    g += dot(g0, h0) + dot(g1, h1);
-    f += dot(f0, h0) + dot(f1, h1);
+    uint k = k8 * 8u;
+    [[unroll]] for (uint bt = 0u; bt < BT; ++bt) {
+      vec4 h0 = vec4(hs[bt][k + 0], hs[bt][k + 1], hs[bt][k + 2], hs[bt][k + 3]);
+      vec4 h1 = vec4(hs[bt][k + 4], hs[bt][k + 5], hs[bt][k + 6], hs[bt][k + 7]);
+      g[bt] += dot(g0, h0) + dot(g1, h1);
+      f[bt] += dot(f0, h0) + dot(f1, h1);
+    }
   }
-  g = subgroupClusteredAdd(g, 8u);
-  f = subgroupClusteredAdd(f, 8u);
-  if (l8 == 0u) {
-    float gain = tanh(g), forget = tanh(f);
-    float cv = F32(p.cur + uint64_t(t) * p.H * 4).v[row];
-    float mv = F32(p.msg + (uint64_t(p.msgQ) * T + t) * p.H * 4).v[row];
-    F32(p.out_ + uint64_t(t) * p.H * 4).v[row] = (1.0 - forget) * cv + gain * mv;
+
+  [[unroll]] for (uint bt = 0u; bt < BT; ++bt) {
+    float gv = subgroupClusteredAdd(g[bt], 8u);
+    float fv = subgroupClusteredAdd(f[bt], 8u);
+    if (l8 == 0u) {
+      uint tok = tBase + bt;
+      float gain = tanh(gv), forget = tanh(fv);
+      float cv = F32(p.cur + uint64_t(tok) * p.H * 4u).v[row];
+      float mv = F32(p.msg + (uint64_t(p.msgQ) * T + tok) * p.H * 4u).v[row];
+      F32(p.out_ + uint64_t(tok) * p.H * 4u).v[row] = (1.0 - forget) * cv + gain * mv;
+    }
   }
 }

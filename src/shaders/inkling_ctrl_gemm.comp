@@ -10,6 +10,9 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint MSG_FP16 = 0;
+layout(constant_id = 1) const uint OUT_FP16 = 0;
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer F2 { vec2 v[]; };
 
 layout(push_constant, scalar) uniform P {
   uint64_t h, wGain, wForget, cur, msg, out_;
@@ -56,7 +59,7 @@ void main() {
     uvec4 g0 = Wg4.v[(k0 / 8) + h * 2 + 0], g1 = Wg4.v[(k0 / 8) + h * 2 + 1];
     uvec4 f0 = Wf4.v[(k0 / 8) + h * 2 + 0], f1 = Wf4.v[(k0 / 8) + h * 2 + 1];
     vec4 x0 = X4.v[(k0 / 4) + ac * 2 + 0], x1 = X4.v[(k0 / 4) + ac * 2 + 1];
-    barrier();
+    if (k0 > 0u) barrier();
     Wp[r * KP2 + h * 4 + 0] = wOk ? bf16_to_f16_pair(g0.xy) : uvec2(0);
     Wp[r * KP2 + h * 4 + 1] = wOk ? bf16_to_f16_pair(g0.zw) : uvec2(0);
     Wp[r * KP2 + h * 4 + 2] = wOk ? bf16_to_f16_pair(g1.xy) : uvec2(0);
@@ -98,12 +101,19 @@ void main() {
         vec2 g2 = tanh(uintBitsToFloat(ug));
         vec2 f2 = tanh(uintBitsToFloat(uf));
         uint tok = t0 + t;
-        uint col = n0 + n;
-        F32 Cur = F32(p.cur + uint64_t(tok) * p.H * 4u);
-        F32 Msg = F32(p.msg + (uint64_t(p.msgQ) * p.T + tok) * p.H * 4u);
-        F32 Out = F32(p.out_ + uint64_t(tok) * p.H * 4u);
-        Out.v[col + 0u] = (1.0 - f2.x) * Cur.v[col + 0u] + g2.x * Msg.v[col + 0u];
-        Out.v[col + 1u] = (1.0 - f2.y) * Cur.v[col + 1u] + g2.y * Msg.v[col + 1u];
+        uint col2 = (n0 + n) >> 1u;
+        vec2 cv = (MSG_FP16 != 0u)
+                      ? unpackHalf2x16(U32(p.cur + uint64_t(tok) * p.H * 2u).v[col2])
+                      : F2(p.cur + uint64_t(tok) * p.H * 4u).v[col2];
+        vec2 mv = (MSG_FP16 != 0u)
+                      ? unpackHalf2x16(U32(p.msg + (uint64_t(p.msgQ) * p.T + tok) * p.H * 2u).v[col2])
+                      : F2(p.msg + (uint64_t(p.msgQ) * p.T + tok) * p.H * 4u).v[col2];
+        vec2 ov = fma(vec2(1.0) - f2, cv, g2 * mv);
+        if (OUT_FP16 != 0u) {
+          U32(p.out_ + uint64_t(tok) * p.H * 2u).v[col2] = packHalf2x16(clamp(ov, vec2(-65504.0), vec2(65504.0)));
+        } else {
+          F2(p.out_ + uint64_t(tok) * p.H * 4u).v[col2] = ov;
+        }
       }
     }
     subgroupBarrier();

@@ -1,9 +1,14 @@
 #version 460
 // Loop gate input prep: out[t][0..H) = rms_norm(cur[t]), out[t][H..2H) = rms_norm(msg[t]).
-// Vectorized F4 loads/stores + single barrier for both norms.
+// Single-pass register-cached F4 loads when H <= 3072 (reads cur & msg ONCE instead of twice),
+// optional FP16 output (OUT_FP16 = 1) to halve DRAM traffic into gemm_bf16!
 // Workgroup per token t (local_size_x = 256). H % 4 == 0.
 #include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint OUT_FP16 = 0;
+layout(constant_id = 1) const uint MSG_FP16 = 0; // 1 = both cur and msg are FP16
+
 layout(push_constant, scalar) uniform P {
   uint64_t cur, msg, out_;
   uint H, msgQ, msgStride;
@@ -11,16 +16,70 @@ layout(push_constant, scalar) uniform P {
 } p;
 shared float red[2][8];
 
+void store_v4(uint64_t base, uint idx4, vec4 v) {
+  if (OUT_FP16 != 0u) {
+    v = clamp(v, vec4(-65504.0), vec4(65504.0));
+    V2U(base).v[idx4] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+  } else {
+    F4(base).v[idx4] = v;
+  }
+}
+
 void main() {
   uint t = gl_WorkGroupID.x, T = gl_NumWorkGroups.x, tid = gl_LocalInvocationID.x;
   uint H4 = p.H >> 2u;
-  F4 Cur4 = F4(p.cur + uint64_t(t) * p.H * 4);
-  F4 Msg4 = F4(p.msg + (uint64_t(p.msgQ) * T + t) * p.H * 4);
-  F4 Out4 = F4(p.out_ + uint64_t(t) * 2u * p.H * 4);
+  uint64_t curBase = p.cur + uint64_t(t) * p.H * (MSG_FP16 != 0u ? 2u : 4u);
+  F4 Cur4 = F4(curBase);
+  V2U Cur2 = V2U(curBase);
+  uint64_t msgBase = p.msg + (uint64_t(p.msgQ) * T + t) * p.H * (MSG_FP16 != 0u ? 2u : 4u);
+  F4 Msg4 = F4(msgBase);
+  V2U Msg2 = V2U(msgBase);
+  uint64_t outBase = p.out_ + uint64_t(t) * 2u * p.H * (OUT_FP16 != 0u ? 2u : 4u);
+
+  if (H4 <= 768u) {
+    vec4 a[3], b[3];
+    float ss0 = 0.0, ss1 = 0.0;
+    [[unroll]] for (uint k = 0u; k < 3u; ++k) {
+      uint i = tid + k * 256u;
+      if (i < H4) {
+        if (MSG_FP16 != 0u) {
+          uvec2 cp = Cur2.v[i];
+          uvec2 mp = Msg2.v[i];
+          a[k] = vec4(unpackHalf2x16(cp.x), unpackHalf2x16(cp.y));
+          b[k] = vec4(unpackHalf2x16(mp.x), unpackHalf2x16(mp.y));
+        } else {
+          a[k] = Cur4.v[i];
+          b[k] = Msg4.v[i];
+        }
+        ss0 += dot(a[k], a[k]);
+        ss1 += dot(b[k], b[k]);
+      }
+    }
+    ss0 = subgroupAdd(ss0);
+    ss1 = subgroupAdd(ss1);
+    if (subgroupElect()) {
+      red[0][gl_SubgroupID] = ss0;
+      red[1][gl_SubgroupID] = ss1;
+    }
+    barrier();
+    float tot0 = subgroupAdd(gl_SubgroupInvocationID < 8u ? red[0][gl_SubgroupInvocationID] : 0.0);
+    float tot1 = subgroupAdd(gl_SubgroupInvocationID < 8u ? red[1][gl_SubgroupInvocationID] : 0.0);
+    float inv0 = inversesqrt(tot0 / float(p.H) + p.eps);
+    float inv1 = inversesqrt(tot1 / float(p.H) + p.eps);
+    [[unroll]] for (uint k = 0u; k < 3u; ++k) {
+      uint i = tid + k * 256u;
+      if (i < H4) {
+        store_v4(outBase, i, a[k] * inv0);
+        store_v4(outBase, H4 + i, b[k] * inv1);
+      }
+    }
+    return;
+  }
 
   float ss0 = 0.0, ss1 = 0.0;
   for (uint i = tid; i < H4; i += 256u) {
-    vec4 a = Cur4.v[i], b = Msg4.v[i];
+    vec4 a = (MSG_FP16 != 0u) ? vec4(unpackHalf2x16(Cur2.v[i].x), unpackHalf2x16(Cur2.v[i].y)) : Cur4.v[i];
+    vec4 b = (MSG_FP16 != 0u) ? vec4(unpackHalf2x16(Msg2.v[i].x), unpackHalf2x16(Msg2.v[i].y)) : Msg4.v[i];
     ss0 += dot(a, a);
     ss1 += dot(b, b);
   }
@@ -36,7 +95,9 @@ void main() {
   float inv0 = inversesqrt(tot0 / float(p.H) + p.eps);
   float inv1 = inversesqrt(tot1 / float(p.H) + p.eps);
   for (uint i = tid; i < H4; i += 256u) {
-    Out4.v[i] = Cur4.v[i] * inv0;
-    Out4.v[H4 + i] = Msg4.v[i] * inv1;
+    vec4 a = (MSG_FP16 != 0u) ? vec4(unpackHalf2x16(Cur2.v[i].x), unpackHalf2x16(Cur2.v[i].y)) : Cur4.v[i];
+    vec4 b = (MSG_FP16 != 0u) ? vec4(unpackHalf2x16(Msg2.v[i].x), unpackHalf2x16(Msg2.v[i].y)) : Msg4.v[i];
+    store_v4(outBase, i, a * inv0);
+    store_v4(outBase, H4 + i, b * inv1);
   }
 }

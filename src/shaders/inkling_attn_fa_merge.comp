@@ -1,0 +1,42 @@
+#version 460
+// Merge inkling_attn_fa.comp split-K partials (SPLIT = 1) with exact zero-sink logit
+// and sigmoid output gate (FP32 or FP16).
+// Partial z of (t, h) lives at part[((z * T + t) * nh + h) * 130]: m, l (log2 domain), O[128].
+// Grid: (T, nh), local_size_x = 128.
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint GATE_OUT_FP16 = 0;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t part, gate, out_;
+  uint splits, T, nh;
+} p;
+
+void main() {
+  uint t = gl_WorkGroupID.x, h = gl_WorkGroupID.y, d = gl_LocalInvocationID.x;
+  const uint64_t zBytes = uint64_t(p.T) * p.nh * 130u * 4u;
+  const uint64_t base = p.part + ((uint64_t(t) * p.nh + h) * 130u) * 4u;
+
+  float m = 0.0; // exact zero-sink logit
+  for (uint z = 0u; z < p.splits; ++z)
+    m = max(m, F32(base + z * zBytes).v[0]);
+
+  float l = exp2(-m), o = 0.0;
+  for (uint z = 0u; z < p.splits; ++z) {
+    F32 part = F32(base + z * zBytes);
+    float mz = part.v[0];
+    if (mz > -1e29) {
+      float f = exp2(mz - m);
+      l += part.v[1] * f;
+      o = fma(part.v[2u + d], f, o);
+    }
+  }
+
+  uint64_t elemIdx = uint64_t(t) * p.nh * 128u + h * 128u + d;
+  float g = (GATE_OUT_FP16 != 0u) ? float(F16(p.gate + elemIdx * 2u).v[0]) : F32(p.gate + elemIdx * 4u).v[0];
+  float v = (o / l) / (1.0 + exp(-g));
+  if (GATE_OUT_FP16 != 0u)
+    F16(p.out_ + elemIdx * 2u).v[0] = float16_t(clamp(v, -65504.0, 65504.0));
+  else
+    F32(p.out_ + elemIdx * 4u).v[0] = v;
+}

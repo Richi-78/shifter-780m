@@ -26,18 +26,11 @@ uint splat_byte(uint b) {
   x |= x << 8;
   return x | (x << 16);
 }
-uint is8(uint u) { return ((u >> 3) & ~(u | (u >> 1) | (u >> 2))) & 0x01010101u; }
-// Exact operand bytes clamp(16q + r) from unsigned nibbles u using full-rate
-// ops only (no quarter-rate 32-bit multiplies).
-uint shi4_bytes(uint u, uint rr, bool neg) {
-  uint v = (u << 4) & 0xF0F0F0F0u;
-  uint sum = ((v & 0x7F7F7F7Fu) + (rr & 0x7F7F7F7Fu)) ^ ((v ^ rr) & 0x80808080u);
-  if (neg) {
-    uint f = is8(u);
-    uint m = (f << 8) - f;
-    sum = (sum & ~m) | (0x80808080u & m);
-  }
-  return sum;
+uint shi4_quad(uint u, uint addHi, uint rnSplat, uint neg08) {
+  uint sum = (((u + addHi) & 0x0F0F0F0Fu) << 4) | rnSplat;
+  uint f8 = (u & ~((u + 0x07070707u) >> 1)) & neg08;
+  uint m = (f8 << 5) - (f8 >> 3);
+  return (sum & ~m) | (f8 << 4);
 }
 
 int weight_at(uint64_t row, uint c) {
@@ -70,12 +63,14 @@ void main() {
     [[unroll]] for (uint gi = 0; gi < 4; ++gi) {
       uint word = cw[gi];
       uint rn = (rr >> (4 * gi)) & 15u;
-      bool neg = rn >= 8u;
-      uint rrep = splat_byte(rn | (neg ? 0xF0u : 0u));
+      uint negMask = 0u - (rn >> 3u);
+      uint addHi = 0x0F0F0F0Fu & negMask;
+      uint neg08 = 0x08080808u & negMask;
+      uint rnSplat = splat_byte(rn);
       uint xa = (gi == 0u) ? x0.x : (gi == 1u) ? x0.z : (gi == 2u) ? x1.x : x1.z;
       uint xb = (gi == 0u) ? x0.y : (gi == 1u) ? x0.w : (gi == 2u) ? x1.y : x1.w;
-      acc += dotPacked4x8EXT(int(shi4_bytes(spread(word), rrep, neg)), int(xa)) +
-             dotPacked4x8EXT(int(shi4_bytes(spread(word >> 16), rrep, neg)), int(xb));
+      acc += dotPacked4x8EXT(int(shi4_quad(spread(word), addHi, rnSplat, neg08)), int(xa)) +
+             dotPacked4x8EXT(int(shi4_quad(spread(word >> 16), addHi, rnSplat, neg08)), int(xb));
     }
   }
   acc = (LANES == 4u) ? subgroupClusteredAdd(acc, 4u)

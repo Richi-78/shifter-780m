@@ -5,6 +5,7 @@
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint IN_FP16 = 0;
+layout(constant_id = 1) const uint OUT_FP16 = 0;
 layout(push_constant, scalar) uniform P {
   uint64_t yd, wts, pos, out_;
   uint n, K;
@@ -26,5 +27,10 @@ void main() {
     }
     acc = fma(vec4(w.v[j]), v, acc);
   }
-  F4(p.out_ + uint64_t(t) * p.n * 4u).v[d4] = acc;
+  if (OUT_FP16 != 0u) {
+    acc = clamp(acc, vec4(-65504.0), vec4(65504.0));
+    V2U(p.out_ + uint64_t(t) * p.n * 2u).v[d4] = uvec2(packHalf2x16(acc.xy), packHalf2x16(acc.zw));
+  } else {
+    F4(p.out_ + uint64_t(t) * p.n * 4u).v[d4] = acc;
+  }
 }

@@ -1,93 +1,249 @@
 #version 460
-// AttnRes / Loop message depth mixing (vectorized F4, single barrier per state, spec Q):
-//   states[0..M-1] are RMS-normalized (no gamma), scored against queries[0..Q-1] / sqrt(H),
-//   softmaxed across states, and summed into out[q * T + t].
-// Workgroup per token t (local_size_x = 256). Supports M <= 6, Q <= 4, H % 4 == 0.
+// AttnRes / Loop message depth mixing:
+// - When local_size_x >= H/4 (e.g. 576 for H=2304 = 18 waves, 1 vec4/thread):
+//   zero H-loops, ALL M<=6 states cached in registers (read from DRAM ONCE instead
+//   of twice!), 1 barrier (plain) or 2 barriers (fused RMSNorm).
+// - Generic fallback for local_size_x = 256 (any H % 4 == 0).
+// - Spec constants: Q_SPEC (0..4), DO_NORM (0/1), OUT_FP16 (0/1), local_size_x_id=3.
 #include "common.glsl"
 #extension GL_EXT_control_flow_attributes : require
-layout(local_size_x = 256) in;
-layout(constant_id = 0) const uint Q_SPEC = 0; // 0 = use p.Q, 1..4 = specialized Q
+layout(local_size_x_id = 3) in;
+layout(constant_id = 0) const uint Q_SPEC = 0;   // 0 = use p.Q, 1..4 = specialized Q
+layout(constant_id = 1) const uint DO_NORM = 0;  // 0 = raw mix, 1 = fused RMSNorm
+layout(constant_id = 2) const uint OUT_FP16 = 0; // 1 = store FP16 (when DO_NORM == 0)
+layout(constant_id = 4) const uint FAST_1V4 = 0; // 1 = compile-time gl_WorkGroupSize.x >= H/4
+
 layout(push_constant, scalar) uniform P {
   uint64_t states[6];
   uint64_t queries;
-  uint64_t out_;
+  uint64_t out_[4];
+  uint64_t normW[3];
   uint M, Q, H;
   float eps;
 } p;
-shared float red[5][8];
-shared float wS[4][6];
 
-float finish_sum(uint row) {
-  float v = (gl_SubgroupInvocationID < 8u) ? red[row][gl_SubgroupInvocationID] : 0.0;
+shared float red[24][32];
+
+float finish_sum(uint row, uint waves) {
+  float v = (gl_SubgroupInvocationID < waves) ? red[row][gl_SubgroupInvocationID] : 0.0;
   return subgroupAdd(v);
+}
+
+uint64_t out_addr(uint q, uint t, uint T) {
+  uint eb = (OUT_FP16 != 0u) ? 2u : 4u;
+  if (q == 0u) return p.out_[0] + uint64_t(t) * p.H * eb;
+  if (p.out_[q] != 0u) return p.out_[q] + uint64_t(t) * p.H * eb;
+  return p.out_[0] + (uint64_t(q) * T + t) * p.H * eb;
+}
+
+void store_out(uint q, uint t, uint T, uint i, vec4 v) {
+  uint64_t a = out_addr(q, t, T);
+  if (OUT_FP16 != 0u) {
+    v = clamp(v, vec4(-65504.0), vec4(65504.0));
+    V2U(a).v[i] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+  } else {
+    F4(a).v[i] = v;
+  }
 }
 
 void main() {
   uint t = gl_WorkGroupID.x, T = gl_NumWorkGroups.x, tid = gl_LocalInvocationID.x;
   uint sg = gl_SubgroupID;
-  uint64_t tokOff = uint64_t(t) * p.H * 4;
+  uint waves = gl_WorkGroupSize.x >> 5u;
+  uint64_t tokOff = uint64_t(t) * p.H * 4u;
   uint H4 = p.H >> 2u;
   uint Q = Q_SPEC != 0u ? Q_SPEC : p.Q;
   float invSqrtH = inversesqrt(float(p.H));
+  uint stride = 1u + Q;
 
-  float invS[6];
-  float rawW[4][6];
+  // Single-pass 1-vec4-per-thread fast path (e.g. local_size_x = 576 for H = 2304):
+  // Every state is read from DRAM ONCE and kept in registers across the single barrier!
+  if (FAST_1V4 != 0u || gl_WorkGroupSize.x >= H4) {
+    bool inRange = tid < H4;
+    vec4 qv[4];
+    [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+      if (q < Q && inRange) qv[q] = F4(p.queries + uint64_t(q) * p.H * 4u).v[tid];
+      else qv[q] = vec4(0.0);
+    }
 
-  for (uint s = 0; s < p.M; ++s) {
-    F4 St = F4(p.states[s] + tokOff);
-    float ss = 0.0;
-    float dp[4] = {0.0, 0.0, 0.0, 0.0};
-    for (uint i = tid; i < H4; i += 256u) {
-      vec4 x = St.v[i];
-      ss += dot(x, x);
-      for (uint q = 0; q < Q; ++q) {
-        vec4 qv = F4(p.queries + uint64_t(q) * p.H * 4).v[i];
-        dp[q] += dot(x, qv);
+    vec4 xs[6];
+    for (uint s = 0u; s < p.M; ++s) {
+      vec4 x = inRange ? F4(p.states[s] + tokOff).v[tid] : vec4(0.0);
+      xs[s] = x;
+      float ss = subgroupAdd(dot(x, x));
+      if (subgroupElect()) red[s * stride][sg] = ss;
+      for (uint q = 0u; q < Q; ++q) {
+        float d = subgroupAdd(dot(x, qv[q]));
+        if (subgroupElect()) red[s * stride + 1u + q][sg] = d;
       }
     }
-    ss = subgroupAdd(ss);
-    if (subgroupElect()) red[0][sg] = ss;
-    for (uint q = 0; q < Q; ++q) {
-      float d = subgroupAdd(dp[q]);
-      if (subgroupElect()) red[1u + q][sg] = d;
-    }
     barrier();
-    float totSs = finish_sum(0u);
-    float inv = inversesqrt(totSs / float(p.H) + p.eps);
-    invS[s] = inv;
-    for (uint q = 0; q < Q; ++q)
-      rawW[q][s] = finish_sum(1u + q) * inv * invSqrtH;
-    if (s + 1u < p.M) barrier();
-  }
 
-  for (uint q = 0; q < Q; ++q) {
-    float mx = -1e30;
-    for (uint s = 0; s < p.M; ++s) mx = max(mx, rawW[q][s]);
-    float den = 0.0;
-    for (uint s = 0; s < p.M; ++s) {
-      float e = exp(rawW[q][s] - mx);
-      rawW[q][s] = e;
-      den += e;
-    }
-    float invDen = 1.0 / den;
-    if (tid == 0u) {
-      for (uint s = 0; s < p.M; ++s) wS[q][s] = (rawW[q][s] * invDen) * invS[s];
-    }
-  }
-  barrier();
+    float invS[6];
+    for (uint s = 0u; s < p.M; ++s)
+      invS[s] = inversesqrt(finish_sum(s * stride, waves) / float(p.H) + p.eps);
 
-  for (uint i = tid; i < H4; i += 256u) {
+    float wS[4][6];
+    for (uint q = 0u; q < Q; ++q) {
+      float rawW[6];
+      float mx = -1e30;
+      for (uint s = 0u; s < p.M; ++s) {
+        float rw = finish_sum(s * stride + 1u + q, waves) * invS[s] * invSqrtH;
+        rawW[s] = rw;
+        mx = max(mx, rw);
+      }
+      float den = 0.0;
+      for (uint s = 0u; s < p.M; ++s) {
+        float e = exp(rawW[s] - mx);
+        rawW[s] = e;
+        den += e;
+      }
+      float invDen = 1.0 / den;
+      for (uint s = 0u; s < p.M; ++s)
+        wS[q][s] = (rawW[s] * invDen) * invS[s];
+    }
+
     vec4 acc0 = vec4(0.0), acc1 = vec4(0.0), acc2 = vec4(0.0), acc3 = vec4(0.0);
-    for (uint s = 0; s < p.M; ++s) {
-      vec4 xv = F4(p.states[s] + tokOff).v[i];
+    for (uint s = 0u; s < p.M; ++s) {
+      vec4 xv = xs[s];
       if (Q > 0u) acc0 = fma(xv, vec4(wS[0][s]), acc0);
       if (Q > 1u) acc1 = fma(xv, vec4(wS[1][s]), acc1);
       if (Q > 2u) acc2 = fma(xv, vec4(wS[2][s]), acc2);
       if (Q > 3u) acc3 = fma(xv, vec4(wS[3][s]), acc3);
     }
-    if (Q > 0u) F4(p.out_ + (0u * uint64_t(T) + t) * p.H * 4).v[i] = acc0;
-    if (Q > 1u) F4(p.out_ + (1u * uint64_t(T) + t) * p.H * 4).v[i] = acc1;
-    if (Q > 2u) F4(p.out_ + (2u * uint64_t(T) + t) * p.H * 4).v[i] = acc2;
-    if (Q > 3u) F4(p.out_ + (3u * uint64_t(T) + t) * p.H * 4).v[i] = acc3;
+
+    if (DO_NORM == 0u) {
+      if (inRange) {
+        if (Q > 0u) store_out(0u, t, T, tid, acc0);
+        if (Q > 1u) store_out(1u, t, T, tid, acc1);
+        if (Q > 2u) store_out(2u, t, T, tid, acc2);
+        if (Q > 3u) store_out(3u, t, T, tid, acc3);
+      }
+      return;
+    }
+
+    barrier();
+    if (Q > 0u) { float s = subgroupAdd(dot(acc0, acc0)); if (subgroupElect()) red[0u][sg] = s; }
+    if (Q > 1u) { float s = subgroupAdd(dot(acc1, acc1)); if (subgroupElect()) red[1u][sg] = s; }
+    if (Q > 2u) { float s = subgroupAdd(dot(acc2, acc2)); if (subgroupElect()) red[2u][sg] = s; }
+    barrier();
+    if (inRange) {
+      if (Q > 0u) {
+        float oinv = inversesqrt(finish_sum(0u, waves) / float(p.H) + p.eps);
+        store_out(0u, t, T, tid, acc0 * oinv * F4(p.normW[0]).v[tid]);
+      }
+      if (Q > 1u) {
+        float oinv = inversesqrt(finish_sum(1u, waves) / float(p.H) + p.eps);
+        store_out(1u, t, T, tid, acc1 * oinv * F4(p.normW[1]).v[tid]);
+      }
+      if (Q > 2u) {
+        float oinv = inversesqrt(finish_sum(2u, waves) / float(p.H) + p.eps);
+        store_out(2u, t, T, tid, acc2 * oinv * F4(p.normW[2]).v[tid]);
+      }
+    }
+    return;
+  }
+
+  // Generic fallback for any H4 > gl_WorkGroupSize.x.
+  for (uint s = 0u; s < p.M; ++s) {
+    F4 St = F4(p.states[s] + tokOff);
+    float ss = 0.0;
+    float dp[4] = {0.0, 0.0, 0.0, 0.0};
+    for (uint i = tid; i < H4; i += gl_WorkGroupSize.x) {
+      vec4 x = St.v[i];
+      ss += dot(x, x);
+      for (uint q = 0u; q < Q; ++q) {
+        vec4 qv = F4(p.queries + uint64_t(q) * p.H * 4u).v[i];
+        dp[q] += dot(x, qv);
+      }
+    }
+    ss = subgroupAdd(ss);
+    if (subgroupElect()) red[s * stride][sg] = ss;
+    for (uint q = 0u; q < Q; ++q) {
+      float d = subgroupAdd(dp[q]);
+      if (subgroupElect()) red[s * stride + 1u + q][sg] = d;
+    }
+  }
+  barrier();
+
+  float wS[4][6];
+  float invS[6];
+  for (uint s = 0u; s < p.M; ++s)
+    invS[s] = inversesqrt(finish_sum(s * stride, waves) / float(p.H) + p.eps);
+  for (uint q = 0u; q < Q; ++q) {
+    float rawW[6];
+    float mx = -1e30;
+    for (uint s = 0u; s < p.M; ++s) {
+      float rw = finish_sum(s * stride + 1u + q, waves) * invS[s] * invSqrtH;
+      rawW[s] = rw;
+      mx = max(mx, rw);
+    }
+    float den = 0.0;
+    for (uint s = 0u; s < p.M; ++s) {
+      float e = exp(rawW[s] - mx);
+      rawW[s] = e;
+      den += e;
+    }
+    float invDen = 1.0 / den;
+    for (uint s = 0u; s < p.M; ++s)
+      wS[q][s] = (rawW[s] * invDen) * invS[s];
+  }
+
+  if (DO_NORM == 0u) {
+    for (uint i = tid; i < H4; i += gl_WorkGroupSize.x) {
+      vec4 acc0 = vec4(0.0), acc1 = vec4(0.0), acc2 = vec4(0.0), acc3 = vec4(0.0);
+      for (uint s = 0u; s < p.M; ++s) {
+        vec4 xv = F4(p.states[s] + tokOff).v[i];
+        if (Q > 0u) acc0 = fma(xv, vec4(wS[0][s]), acc0);
+        if (Q > 1u) acc1 = fma(xv, vec4(wS[1][s]), acc1);
+        if (Q > 2u) acc2 = fma(xv, vec4(wS[2][s]), acc2);
+        if (Q > 3u) acc3 = fma(xv, vec4(wS[3][s]), acc3);
+      }
+      if (Q > 0u) store_out(0u, t, T, i, acc0);
+      if (Q > 1u) store_out(1u, t, T, i, acc1);
+      if (Q > 2u) store_out(2u, t, T, i, acc2);
+      if (Q > 3u) store_out(3u, t, T, i, acc3);
+    }
+    return;
+  }
+
+  barrier();
+  float oss[3] = {0.0, 0.0, 0.0};
+  for (uint i = tid; i < H4; i += gl_WorkGroupSize.x) {
+    vec4 c0 = vec4(0.0), c1 = vec4(0.0), c2 = vec4(0.0);
+    for (uint s = 0u; s < p.M; ++s) {
+      vec4 xv = F4(p.states[s] + tokOff).v[i];
+      if (Q > 0u) c0 = fma(xv, vec4(wS[0][s]), c0);
+      if (Q > 1u) c1 = fma(xv, vec4(wS[1][s]), c1);
+      if (Q > 2u) c2 = fma(xv, vec4(wS[2][s]), c2);
+    }
+    if (Q > 0u) { store_out(0u, t, T, i, c0); oss[0] += dot(c0, c0); }
+    if (Q > 1u) { store_out(1u, t, T, i, c1); oss[1] += dot(c1, c1); }
+    if (Q > 2u) { store_out(2u, t, T, i, c2); oss[2] += dot(c2, c2); }
+  }
+  for (uint q = 0u; q < Q; ++q) {
+    float s = subgroupAdd(oss[q]);
+    if (subgroupElect()) red[q][sg] = s;
+  }
+  barrier();
+  float oinv[3];
+  for (uint q = 0u; q < Q; ++q)
+    oinv[q] = inversesqrt(finish_sum(q, waves) / float(p.H) + p.eps);
+  for (uint i = tid; i < H4; i += gl_WorkGroupSize.x) {
+    if (Q > 0u) {
+      vec4 v = (OUT_FP16 != 0u) ? vec4(unpackHalf2x16(V2U(out_addr(0u, t, T)).v[i].x), unpackHalf2x16(V2U(out_addr(0u, t, T)).v[i].y))
+                                : F4(out_addr(0u, t, T)).v[i];
+      store_out(0u, t, T, i, v * oinv[0] * F4(p.normW[0]).v[i]);
+    }
+    if (Q > 1u) {
+      vec4 v = (OUT_FP16 != 0u) ? vec4(unpackHalf2x16(V2U(out_addr(1u, t, T)).v[i].x), unpackHalf2x16(V2U(out_addr(1u, t, T)).v[i].y))
+                                : F4(out_addr(1u, t, T)).v[i];
+      store_out(1u, t, T, i, v * oinv[1] * F4(p.normW[1]).v[i]);
+    }
+    if (Q > 2u) {
+      vec4 v = (OUT_FP16 != 0u) ? vec4(unpackHalf2x16(V2U(out_addr(2u, t, T)).v[i].x), unpackHalf2x16(V2U(out_addr(2u, t, T)).v[i].y))
+                                : F4(out_addr(2u, t, T)).v[i];
+      store_out(2u, t, T, i, v * oinv[2] * F4(p.normW[2]).v[i]);
+    }
   }
 }

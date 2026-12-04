@@ -8,6 +8,8 @@
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 128) in;
 layout(constant_id = 0) const uint Q_FP16 = 0;
+layout(constant_id = 1) const uint Q_IN_FP16 = 0;
+layout(constant_id = 2) const uint QR_ONLY = 0;
 layout(push_constant, scalar) uniform P {
   uint64_t qIn, kIn, vIn, rIn, qClip, relClip, qOut, rOut, kcache, vcache;
   uint nh, nkv, hd, dRel, pos0, capacity, qStride, kStride, vStride, rStride, useTau, logFloor;
@@ -31,8 +33,10 @@ void main() {
   float tau = p.useTau != 0u ? (1.0 + p.logAlpha * log(max(1.0, float(pos + 1u) / float(p.logFloor)))) : 1.0;
 
   if (h < p.nh) {
-    float v = F32(p.qIn + (uint64_t(t) * p.qStride + h * p.hd) * 4).v[d] *
-              F32(p.qClip + uint64_t(h) * p.hd * 4).v[d];
+    float qv = (Q_IN_FP16 != 0u)
+                   ? float(F16(p.qIn + (uint64_t(t) * p.qStride + h * p.hd) * 2u).v[d])
+                   : F32(p.qIn + (uint64_t(t) * p.qStride + h * p.hd) * 4u).v[d];
+    float v = qv * F32(p.qClip + uint64_t(h) * p.hd * 4u).v[d];
     float nrm = sqrt(block_sum(v * v));
     float sc = (p.qkClip / max(nrm, p.qkClip)) * tau;
     if (Q_FP16 != 0u)
@@ -41,22 +45,24 @@ void main() {
       F32(p.qOut + (uint64_t(t) * p.nh + h) * p.hd * 4).v[d] = v * sc;
     return;
   }
-  if (h < p.nh + p.nkv) {
-    uint kvh = h - p.nh;
-    float v = F32(p.kIn + (uint64_t(t) * p.kStride + kvh * p.hd) * 4).v[d];
-    float nrm = sqrt(block_sum(v * v));
-    float sc = p.qkClip / max(nrm, p.qkClip);
-    F16(p.kcache + (uint64_t(kvh) * p.capacity + pos) * (p.hd * 2u)).v[d] = float16_t(v * sc);
-    return;
+  if (QR_ONLY == 0u) {
+    if (h < p.nh + p.nkv) {
+      uint kvh = h - p.nh;
+      float v = F32(p.kIn + (uint64_t(t) * p.kStride + kvh * p.hd) * 4).v[d];
+      float nrm = sqrt(block_sum(v * v));
+      float sc = p.qkClip / max(nrm, p.qkClip);
+      F16(p.kcache + (uint64_t(kvh) * p.capacity + pos) * (p.hd * 2u)).v[d] = float16_t(v * sc);
+      return;
+    }
+    if (h < p.nh + 2u * p.nkv) {
+      uint vh = h - p.nh - p.nkv;
+      float v = F32(p.vIn + (uint64_t(t) * p.vStride + vh * p.hd) * 4).v[d];
+      float inv = inversesqrt(block_sum(v * v) / float(p.hd) + p.eps);
+      F16(p.vcache + (uint64_t(vh) * p.capacity + pos) * (p.hd * 2u)).v[d] = float16_t(v * inv);
+      return;
+    }
   }
-  if (h < p.nh + 2u * p.nkv) {
-    uint vh = h - p.nh - p.nkv;
-    float v = F32(p.vIn + (uint64_t(t) * p.vStride + vh * p.hd) * 4).v[d];
-    float inv = inversesqrt(block_sum(v * v) / float(p.hd) + p.eps);
-    F16(p.vcache + (uint64_t(vh) * p.capacity + pos) * (p.hd * 2u)).v[d] = float16_t(v * inv);
-    return;
-  }
-  uint rh = h - p.nh - 2u * p.nkv;
+  uint rh = (QR_ONLY != 0u) ? (h - p.nh) : (h - p.nh - 2u * p.nkv);
   float v = (d < p.dRel)
       ? F32(p.rIn + (uint64_t(t) * p.rStride + rh * p.dRel) * 4).v[d] *
             F32(p.relClip + uint64_t(rh) * p.dRel * 4).v[d]

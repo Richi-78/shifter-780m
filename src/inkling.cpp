@@ -19,16 +19,17 @@ struct GemvShi4BPush { uint64_t w, corr, a8, scaleOut, out_, actExp, cntBuf, off
 struct NormPush { uint64_t x, w, y, gate; uint32_t n, offset; float eps; };
 struct Bf16Push { uint64_t w, x, y; uint32_t K, rows; };
 struct Bf16BPush { uint64_t w, x, y; uint32_t K, rows, T; };
+struct Bf16GemvBPush { uint64_t w, x, y, yBias; uint32_t K, wStride, xStride, rows, yStride; };
 struct GemmPush { uint64_t w, a8, scaleOut, y, cnt, off, corr, tiles; uint32_t K, rows, rowsPerExpert, rowBase, T, ldy, yCol, wuStride, wuRow0; };
 struct H128Push { uint64_t x, signs, y; uint32_t K; };
 struct GroupPush { uint64_t sel, cnt, off, tok, exp, pos, ind, tiles; uint32_t T, K, E, gxGu, gxDn, tm; };
 struct GroupSmallPush { uint64_t sel, cnt, off, tok, exp, pos, actExp, ind; uint32_t T, K, E, gxGu, gxDn; };
 
-struct MixPush { uint64_t states[6], queries, out_; uint32_t M, Q, H; float eps; };
+struct MixPush { uint64_t states[6], queries, out_[4], normW[3]; uint32_t M, Q, H; float eps; };
 struct CtrlPrepPush { uint64_t cur, msg, out_; uint32_t H, msgQ, msgStride; float eps; };
 struct CtrlApplyPush { uint64_t h, wGain, wForget, cur, msg, out_; uint32_t H, rank, msgQ, msgStride; };
 struct CtrlGemmPush { uint64_t h, wGain, wForget, cur, msg, out_; uint32_t H, rank, msgQ, T; };
-struct SconvPush { uint64_t x, w, ring, dyn, add_, out_; uint32_t C, T, xStride, dynHeads; float invDenom; };
+struct SconvPush { uint64_t x, w, ring, dyn, add_, out_; uint32_t C, T, xStride, dynHeads, pos0, capacity; float invDenom, param; };
 struct SconvSavePush { uint64_t x, ring, histOut; uint32_t C, T, xStride, histStride; };
 struct InkAttnPrepPush {
   uint64_t qIn, kIn, vIn, rIn, qClip, relClip, qOut, rOut, kcache, vcache;
@@ -39,10 +40,15 @@ struct InkAttnPush {
   uint64_t q, r, sinks, relBias, kcache, vcache, part;
   uint32_t nh, nkv, pos0, capacity, chunks, swa, extent, chunk0;
 };
-struct InkAttnFaPush {
-  uint64_t qh, r, sinks, relBias, kcache, vcache, gate, out_;
-  uint32_t nh, nkv, pos0, capacity, T, swa, extent, pad_;
+struct InkAttnBPush {
+  uint64_t qh, r, sinks, relBias, kcache, vcache, gate, part, out_;
+  uint32_t nh, nkv, pos0, capacity, chunks, swa, extent, chunk0;
 };
+struct InkAttnFaPush {
+  uint64_t qh, r, sinks, relBias, kcache, vcache, gate, out_, part;
+  uint32_t nh, nkv, pos0, capacity, T, swa, extent, kbPer;
+};
+struct InkAttnFaMergePush { uint64_t part, gate, out_; uint32_t splits, T, nh; };
 struct InkAttnMergePush { uint64_t part, gate, out_; uint32_t chunks, nh, hd; };
 struct InkTopkPush { uint64_t logits, bias, sel, wts; uint32_t E, K; float routeScale; };
 struct SituPush { uint64_t gu, act; uint32_t F; float beta, lb; };
@@ -83,11 +89,15 @@ void Model::inkling_init(const std::filesystem::path &spv) {
       mk("quant", sizeof(QuantPush), {c.expertFf / 4u, 2u, 0u, 128u, 1u});
   pipe_["quant_situ_h_" + std::to_string(c.expertFf)] =
       mk("quant", sizeof(QuantPush), {c.expertFf / 4u, 2u, 1u, 128u, 1u});
-  pipe_["h128_rot"] = mk("h512_rot", sizeof(H128Push), {c.hidden / 4u, 0u, 128u});
-  pipe_["h128_rot_h"] = mk("h512_rot", sizeof(H128Push), {c.hidden / 4u, 1u, 128u});
+  pipe_["h128_rot"] = mk("h512_rot", sizeof(H128Push), {c.hidden / 4u, 0u, 128u, 0u});
+  pipe_["h128_rot_h"] = mk("h512_rot", sizeof(H128Push), {c.hidden / 4u, 1u, 128u, 0u});
+  pipe_["h128_rot_hh"] = mk("h512_rot", sizeof(H128Push), {c.hidden / 4u, 1u, 128u, 1u});
   pipe_["gemv_i8"] = mk("gemv_i8", sizeof(GemvI8Push));
-  for (uint32_t bt = 2; bt <= 8; ++bt)
+  for (uint32_t bt = 2; bt <= 8; ++bt) {
     pipe_["gemv_i8_b" + std::to_string(bt)] = mk("gemv_i8_b", sizeof(GemvI8BPush), {bt});
+    pipe_["gemv_bf16_b" + std::to_string(bt)] = mk("gemv_bf16_b", sizeof(Bf16GemvBPush), {bt, 0u});
+    pipe_["gemv_f32_b" + std::to_string(bt)] = mk("gemv_bf16_b", sizeof(Bf16GemvBPush), {bt, 1u});
+  }
   pipe_["shi4_32"] = mk("gemv_shi4", sizeof(GemvShi4Push), {32u});
   pipe_["shi4_8"] = mk("gemv_shi4", sizeof(GemvShi4Push), {8u});
   pipe_["shi4_4"] = mk("gemv_shi4", sizeof(GemvShi4Push), {4u});
@@ -95,41 +105,77 @@ void Model::inkling_init(const std::filesystem::path &spv) {
   pipe_["shi4_b4_h"] = mk("gemv_shi4_b", sizeof(GemvShi4BPush), {4u, 8u, 1u});
   pipe_["gemm8_32"] = mk("gemm", sizeof(GemmPush), {8u, 32u, 0u});
   pipe_["gemm_i8_128"] = mk("gemm_i8", sizeof(GemmPush), {2u, 0u});
+  pipe_["gemm_i8_128_h"] = mk("gemm_i8", sizeof(GemmPush), {2u, 1u});
   pipe_["gemm14_16"] = mk("gemm", sizeof(GemmPush), {14u, 16u, 0u});
   pipe_["gemm14_32"] = mk("gemm", sizeof(GemmPush), {14u, 32u, 0u});
   pipe_["gemm14_32_h"] = mk("gemm", sizeof(GemmPush), {14u, 32u, 1u});
   pipe_["gemm128_14"] = mk("gemm_sq128", sizeof(GemmPush), {14u, 0u});
   pipe_["gemm128_14_h"] = mk("gemm_sq128", sizeof(GemmPush), {14u, 1u});
-  pipe_["rmsnorm_f32"] = mk("rmsnorm", sizeof(NormPush), {1u});
+  pipe_["rmsnorm_f32"] = mk("rmsnorm", sizeof(NormPush), {1u, 0u, 0u});
+  pipe_["rmsnorm_f32_h"] = mk("rmsnorm", sizeof(NormPush), {1u, 1u, 0u});
+  pipe_["rmsnorm_f32_oh"] = mk("rmsnorm", sizeof(NormPush), {1u, 0u, 1u});
+  pipe_["rmsnorm_f32_hh"] = mk("rmsnorm", sizeof(NormPush), {1u, 1u, 1u});
   pipe_["gemv_bf16"] = mk("gemv_bf16", sizeof(Bf16Push), {0u});
   pipe_["gemv_f32"] = mk("gemv_bf16", sizeof(Bf16Push), {1u});
-  pipe_["gemm_bf16"] = mk("gemm_bf16", sizeof(Bf16BPush), {0u});
-  pipe_["gemm_f32"] = mk("gemm_bf16", sizeof(Bf16BPush), {1u});
+  pipe_["gemm_bf16"] = mk("gemm_bf16", sizeof(Bf16BPush), {0u, 0u});
+  pipe_["gemm_bf16_h"] = mk("gemm_bf16", sizeof(Bf16BPush), {0u, 1u});
+  pipe_["gemm_f32"] = mk("gemm_bf16", sizeof(Bf16BPush), {1u, 0u});
+  pipe_["gemm_f32_h"] = mk("gemm_bf16", sizeof(Bf16BPush), {1u, 1u});
   pipe_["outlier_union"] = mk("outlier_union", 24);
   pipe_["outlier_gather"] = mk("outlier_gather", 40);
   pipe_["group"] = mk("group", sizeof(GroupPush));
   pipe_["group_small"] = mk("group_small", sizeof(GroupSmallPush));
   pipe_["logprob"] = mk("logprob", 32);
 
-  pipe_["inkling_mix"] = mk("inkling_mix", sizeof(MixPush), {0u});
-  pipe_["inkling_mix_1"] = mk("inkling_mix", sizeof(MixPush), {1u});
-  pipe_["inkling_mix_3"] = mk("inkling_mix", sizeof(MixPush), {3u});
-  pipe_["inkling_mix_4"] = mk("inkling_mix", sizeof(MixPush), {4u});
-  pipe_["inkling_ctrl_prep"] = mk("inkling_ctrl_prep", sizeof(CtrlPrepPush));
-  pipe_["inkling_ctrl_apply"] = mk("inkling_ctrl_apply", sizeof(CtrlApplyPush));
-  pipe_["inkling_ctrl_gemm"] = mk("inkling_ctrl_gemm", sizeof(CtrlGemmPush));
-  pipe_["inkling_sconv"] = mk("inkling_sconv", sizeof(SconvPush));
-  pipe_["inkling_sconv_b"] = mk("inkling_sconv_b", sizeof(SconvPush));
-  pipe_["inkling_sconv_save"] = mk("inkling_sconv_save", sizeof(SconvSavePush));
-  pipe_["inkling_attn_prep"] = mk("inkling_attn_prep", sizeof(InkAttnPrepPush), {0u});
-  pipe_["inkling_attn_prep_h"] = mk("inkling_attn_prep", sizeof(InkAttnPrepPush), {1u});
+  const uint32_t mixWg = (c.hidden / 4u <= 1024u && (c.hidden / 4u) % 32u == 0u) ? (c.hidden / 4u) : 256u;
+  const uint32_t mixFast = (mixWg >= c.hidden / 4u) ? 1u : 0u;
+  pipe_["inkling_mix"] = mk("inkling_mix", sizeof(MixPush), {0u, 0u, 0u, mixWg, mixFast});
+  pipe_["inkling_mix_1"] = mk("inkling_mix", sizeof(MixPush), {1u, 0u, 0u, mixWg, mixFast});
+  pipe_["inkling_mix_1_h"] = mk("inkling_mix", sizeof(MixPush), {1u, 0u, 1u, mixWg, mixFast});
+  pipe_["inkling_mix_3"] = mk("inkling_mix", sizeof(MixPush), {3u, 0u, 0u, mixWg, mixFast});
+  pipe_["inkling_mix_3_h"] = mk("inkling_mix", sizeof(MixPush), {3u, 0u, 1u, mixWg, mixFast});
+  pipe_["inkling_mix_4"] = mk("inkling_mix", sizeof(MixPush), {4u, 0u, 0u, mixWg, mixFast});
+  pipe_["inkling_mix_4_h"] = mk("inkling_mix", sizeof(MixPush), {4u, 0u, 1u, mixWg, mixFast});
+  pipe_["inkling_mix_1_norm"] = mk("inkling_mix", sizeof(MixPush), {1u, 1u, 0u, mixWg, mixFast});
+  pipe_["inkling_mix_1_norm_h"] = mk("inkling_mix", sizeof(MixPush), {1u, 1u, 1u, mixWg, mixFast});
+  pipe_["inkling_mix_3_norm"] = mk("inkling_mix", sizeof(MixPush), {3u, 1u, 0u, mixWg, mixFast});
+  pipe_["inkling_mix_3_norm_h"] = mk("inkling_mix", sizeof(MixPush), {3u, 1u, 1u, mixWg, mixFast});
+  pipe_["inkling_ctrl_prep"] = mk("inkling_ctrl_prep", sizeof(CtrlPrepPush), {0u, 0u});
+  pipe_["inkling_ctrl_prep_hh"] = mk("inkling_ctrl_prep", sizeof(CtrlPrepPush), {1u, 1u});
+  pipe_["inkling_ctrl_apply"] = mk("inkling_ctrl_apply", sizeof(CtrlApplyPush), {1u});
+  for (uint32_t bt = 2; bt <= MaxVerify; ++bt)
+    pipe_["inkling_ctrl_apply_b" + std::to_string(bt)] = mk("inkling_ctrl_apply", sizeof(CtrlApplyPush), {bt});
+  pipe_["inkling_ctrl_gemm"] = mk("inkling_ctrl_gemm", sizeof(CtrlGemmPush), {0u, 0u});
+  pipe_["inkling_ctrl_gemm_hh"] = mk("inkling_ctrl_gemm", sizeof(CtrlGemmPush), {1u, 1u});
+  pipe_["inkling_sconv"] = mk("inkling_sconv", sizeof(SconvPush), {0u});
+  pipe_["inkling_sconv_k"] = mk("inkling_sconv", sizeof(SconvPush), {1u});
+  pipe_["inkling_sconv_v"] = mk("inkling_sconv", sizeof(SconvPush), {2u});
+  pipe_["inkling_sconv_b"] = mk("inkling_sconv_b", sizeof(SconvPush), {0u, 0u});
+  pipe_["inkling_sconv_b_h"] = mk("inkling_sconv_b", sizeof(SconvPush), {0u, 1u});
+  pipe_["inkling_sconv_b_k"] = mk("inkling_sconv_b", sizeof(SconvPush), {1u, 0u});
+  pipe_["inkling_sconv_b_kh"] = mk("inkling_sconv_b", sizeof(SconvPush), {1u, 1u});
+  pipe_["inkling_sconv_b_v"] = mk("inkling_sconv_b", sizeof(SconvPush), {2u, 0u});
+  pipe_["inkling_sconv_b_vh"] = mk("inkling_sconv_b", sizeof(SconvPush), {2u, 1u});
+  pipe_["inkling_sconv_save"] = mk("inkling_sconv_save", sizeof(SconvSavePush), {0u});
+  pipe_["inkling_sconv_save_h"] = mk("inkling_sconv_save", sizeof(SconvSavePush), {1u});
+  pipe_["inkling_attn_prep"] = mk("inkling_attn_prep", sizeof(InkAttnPrepPush), {0u, 0u, 1u});
+  pipe_["inkling_attn_prep_h"] = mk("inkling_attn_prep", sizeof(InkAttnPrepPush), {1u, 0u, 1u});
+  pipe_["inkling_attn_prep_hh"] = mk("inkling_attn_prep", sizeof(InkAttnPrepPush), {1u, 1u, 1u});
   pipe_["inkling_attn"] = mk("inkling_attn", sizeof(InkAttnPush));
-  pipe_["inkling_attn_fa"] = mk("inkling_attn_fa", sizeof(InkAttnFaPush));
+  for (uint32_t bt = 2; bt <= MaxVerify; ++bt)
+    pipe_["inkling_attn_b" + std::to_string(bt)] = mk("inkling_attn_b", sizeof(InkAttnBPush), {bt});
+  pipe_["inkling_attn_fa"] = mk("inkling_attn_fa", sizeof(InkAttnFaPush), {0u, 0u});
+  pipe_["inkling_attn_fa_h"] = mk("inkling_attn_fa", sizeof(InkAttnFaPush), {1u, 0u});
+  pipe_["inkling_attn_fa_s"] = mk("inkling_attn_fa", sizeof(InkAttnFaPush), {0u, 1u});
+  pipe_["inkling_attn_fa_hs"] = mk("inkling_attn_fa", sizeof(InkAttnFaPush), {1u, 1u});
+  pipe_["inkling_attn_fa_merge"] = mk("inkling_attn_fa_merge", sizeof(InkAttnFaMergePush), {0u});
+  pipe_["inkling_attn_fa_merge_h"] = mk("inkling_attn_fa_merge", sizeof(InkAttnFaMergePush), {1u});
   pipe_["inkling_attn_merge"] = mk("inkling_attn_merge", sizeof(InkAttnMergePush));
   pipe_["inkling_topk"] = mk("inkling_topk", sizeof(InkTopkPush));
   pipe_["inkling_situ"] = mk("inkling_situ", sizeof(SituPush));
-  pipe_["inkling_moe_sum"] = mk("inkling_moe_sum", sizeof(MoeSumPush), {0u});
-  pipe_["inkling_moe_sum_h"] = mk("inkling_moe_sum", sizeof(MoeSumPush), {1u});
+  pipe_["inkling_moe_sum"] = mk("inkling_moe_sum", sizeof(MoeSumPush), {0u, 0u});
+  pipe_["inkling_moe_sum_h"] = mk("inkling_moe_sum", sizeof(MoeSumPush), {1u, 0u});
+  pipe_["inkling_moe_sum_hh"] = mk("inkling_moe_sum", sizeof(MoeSumPush), {1u, 1u});
   pipe_["inkling_softcap"] = mk("inkling_softcap", sizeof(SoftcapPush));
 
   inkling_upload_weights();
@@ -258,6 +304,16 @@ void Model::inkling_upload_weights() {
     add_tensor(w.outputScale);
     add_tensor(w.signs);
     add_tensor(w.corrections);
+    if (!w.rotated && w.segments.size() == 1u && w.codec == sq::Codec::I8 && !w.inputScale.empty()) {
+      auto sb = m.tensor(w.inputScale);
+      const uint16_t *p16 = reinterpret_cast<const uint16_t *>(sb.data);
+      std::size_t n16 = sb.size / 2;
+      bool allOne = (n16 > 0);
+      for (std::size_t k = 0; k < n16; ++k) {
+        if (p16[k] != 0x3F80u) { allOne = false; break; }
+      }
+      if (allOne) unitInScale_.insert(wname);
+    }
   };
 
   for (const char *top : {"token_embd_norm.weight", "output_norm.weight", "output_res_query.weight"})
@@ -352,7 +408,7 @@ void Model::inkling_alloc_batch() {
   breg("xn", B * H * 4);
   breg("xrot", B * H * 4);
   breg("recd", std::max<uint64_t>(4 * B, 5 * MaxVerify) * Rec);
-  breg("ucols", 2 * 4 * (4096 + 1));
+  breg("ucols", 3 * 4 * (4096 + 1));
   breg("wu", WuBytes);
   breg("rece", E * B * Rec);
   breg("q_in", B * qDim * 4);
@@ -385,8 +441,8 @@ void Model::inkling_alloc_batch() {
   breg("act", B * E * F * 4);
   breg("yd", B * E * H * 4);
   breg("mix_out", B * 4 * H * 4);
-  breg("ctrl_in", B * 2 * H * 4);
-  breg("ctrl_h", B * std::max<uint32_t>(128u, c.loopGateRank) * 4);
+  breg("ctrl_in", std::max<uint64_t>(B, 3 * MaxVerify) * 2 * H * 4);
+  breg("ctrl_h", std::max<uint64_t>(B, 3 * MaxVerify) * std::max<uint32_t>(128u, c.loopGateRank) * 4);
   breg("ctrl_q", B * H * 4);
   breg("ctrl_k", B * H * 4);
   breg("ctrl_v", B * H * 4);
@@ -401,10 +457,14 @@ void Model::inkling_alloc_batch() {
 }
 
 void Model::inkling_dense_proj(const std::string &wname, uint64_t in, uint32_t T, uint64_t y,
-                               bool useGemm, uint32_t K, uint32_t N, bool f32W) {
+                               bool useGemm, uint32_t K, uint32_t N, bool f32W, bool inFp16) {
   if (useGemm && T >= 16) {
     Bf16BPush p{addr(wname), in, y, K, N, T};
-    gpu_.dispatch(pipe_[f32W ? "gemm_f32" : "gemm_bf16"], p, (N + 63) / 64, (T + 63) / 64);
+    const char *pname = f32W ? (inFp16 ? "gemm_f32_h" : "gemm_f32") : (inFp16 ? "gemm_bf16_h" : "gemm_bf16");
+    gpu_.dispatch(pipe_[pname], p, (N + 63) / 64, (T + 63) / 64);
+  } else if (T >= 2 && T <= MaxVerify) {
+    Bf16GemvBPush p{addr(wname), in, y, 0ull, K, K, K, N, N};
+    gpu_.dispatch(pipe_.at((f32W ? "gemv_f32_b" : "gemv_bf16_b") + std::to_string(T)), p, (N + 3) / 4);
   } else {
     Bf16Push p{addr(wname), in, y, K, N};
     gpu_.dispatch(pipe_[f32W ? "gemv_f32" : "gemv_bf16"], p, (N + 3) / 4, T);
@@ -445,33 +505,74 @@ void Model::inkling_layer(uint32_t slot, uint32_t phys, uint32_t T, uint32_t pos
   const uint64_t ringV = ringK + (c.convKernel - 1) * kvDim * 4;
   const uint64_t ringAo = ringV + (c.convKernel - 1) * kvDim * 4;
   const uint64_t ringFo = ringAo + (c.convKernel - 1) * H * 4;
-  const uint64_t specBase = verifyMode ? (specRingBase + slotOff) : 0ull;
-  const uint64_t ringKOut = verifyMode ? specBase : 0ull;
-  const uint64_t ringVOut = verifyMode ? (specBase + (ringV - ringK)) : 0ull;
-  const uint64_t ringAoOut = verifyMode ? (specBase + (ringAo - ringK)) : 0ull;
-  const uint64_t ringFoOut = verifyMode ? (specBase + (ringFo - ringK)) : 0ull;
+  const uint64_t specBase = (specRingBase != 0ull) ? (specRingBase + slotOff) : 0ull;
+  const uint64_t ringKOut = (specRingBase != 0ull) ? specBase : 0ull;
+  const uint64_t ringVOut = (specRingBase != 0ull) ? (specBase + (ringV - ringK)) : 0ull;
+  const uint64_t ringAoOut = (specRingBase != 0ull) ? (specBase + (ringAo - ringK)) : 0ull;
+  const uint64_t ringFoOut = (specRingBase != 0ull) ? (specBase + (ringFo - ringK)) : 0ull;
 
   const bool isSwa = c.isSwa[phys];
+  const bool fp16Batch = (batchMode && !verifyMode && T >= 16u);
+  bool fp16AttnIn = fp16Batch;
+  if (fp16AttnIn) {
+    uint64_t totalWuCheck = 0;
+    const char *anames[5] = {"attention.q", "attention.k", "attention.v", "attention.gate", "attention.rel"};
+    for (int j = 0; j < 5; ++j) {
+      std::string wn = tp + anames[j];
+      fp16AttnIn = fp16AttnIn && (unitInScale_.count(wn) > 0);
+      const sq::Weight &lw = ck_.weight(wn);
+      totalWuCheck += uint64_t(lw.n) * lw.k;
+    }
+    fp16AttnIn = fp16AttnIn && (totalWuCheck <= WuBytes);
+  }
   const uint64_t rowBytes = uint64_t(T) * H * 4;
 
-  // 1. AttnRes mixing for attention Q/K/V inputs.
+  // 1. AttnRes mixing for attention Q/K/V inputs (fuses RMSNorm when msgAddr == 0).
   uint64_t qIn = xAddr, kIn = xAddr, vIn = xAddr;
+  uint64_t qNormIn = S("ctrl_q"), kNormIn = S("ctrl_k"), vNormIn = S("ctrl_v");
+  bool attnNormFused = false;
   if (phys > 0) {
     uint32_t Q = isSwa ? 1u : 3u;
     MixPush mp{};
     for (std::size_t b = 0; b < blocks.size(); ++b) mp.states[b] = blocks[b];
     mp.states[blocks.size()] = xAddr;
     mp.queries = addr(bp + "attn_res_query.weight");
-    mp.out_ = S("mix_out");
     mp.M = uint32_t(blocks.size() + 1);
     mp.Q = Q;
     mp.H = H;
     mp.eps = c.eps;
-    gpu_.dispatch(pipe_[Q == 1u ? "inkling_mix_1" : Q == 3u ? "inkling_mix_3" : "inkling_mix"], mp, T);
-    gpu_.barrier();
-    qIn = S("mix_out");
-    kIn = isSwa ? S("mix_out") : (S("mix_out") + rowBytes);
-    vIn = isSwa ? S("mix_out") : (S("mix_out") + 2 * rowBytes);
+    if (msgAddr == 0) {
+      attnNormFused = true;
+      if (isSwa) {
+        mp.out_[0] = S("xn");
+        mp.normW[0] = addr(bp + "attn_norm.weight");
+        qNormIn = kNormIn = vNormIn = S("xn");
+        gpu_.dispatch(pipe_[fp16AttnIn ? "inkling_mix_1_norm_h" : "inkling_mix_1_norm"], mp, T);
+      } else {
+        mp.out_[0] = S("xn");
+        mp.out_[1] = S("mix_out");
+        mp.out_[2] = S("ctrl_v");
+        mp.normW[0] = addr(bp + "attn_q_inp_norm.weight");
+        mp.normW[1] = addr(bp + "attn_k_inp_norm.weight");
+        mp.normW[2] = addr(bp + "attn_v_inp_norm.weight");
+        qNormIn = S("xn");
+        kNormIn = S("mix_out");
+        vNormIn = S("ctrl_v");
+        gpu_.dispatch(pipe_[fp16AttnIn ? "inkling_mix_3_norm_h" : "inkling_mix_3_norm"], mp, T);
+      }
+      gpu_.barrier();
+    } else {
+      mp.out_[0] = S("mix_out");
+      const char *mPipe = (Q == 1u) ? (fp16Batch ? "inkling_mix_1_h" : "inkling_mix_1")
+                        : (Q == 3u) ? (fp16Batch ? "inkling_mix_3_h" : "inkling_mix_3")
+                                    : "inkling_mix";
+      gpu_.dispatch(pipe_[mPipe], mp, T);
+      gpu_.barrier();
+      uint64_t mixRow = fp16Batch ? (rowBytes / 2u) : rowBytes;
+      qIn = S("mix_out");
+      kIn = isSwa ? S("mix_out") : (S("mix_out") + mixRow);
+      vIn = isSwa ? S("mix_out") : (S("mix_out") + 2u * mixRow);
+    }
   }
   stamp("mix");
 
@@ -480,37 +581,41 @@ void Model::inkling_layer(uint32_t slot, uint32_t phys, uint32_t T, uint32_t pos
     const char *cnames[3] = {"q", "k", "v"};
     const char *dsts[3] = {"ctrl_q", "ctrl_k", "ctrl_v"};
     uint64_t srcs[3] = {qIn, kIn, vIn};
-    if (!batchMode) {
-      uint64_t cInStride = uint64_t(2) * H * 4u;
-      uint64_t cHStride = uint64_t(std::max<uint32_t>(128u, c.loopGateRank)) * 4u;
+    if (!batchMode || (T >= 2 && T <= MaxVerify)) {
+      uint64_t cInStride = uint64_t(T) * 2u * H * 4u;
+      uint64_t cHStride = uint64_t(T) * std::max<uint32_t>(128u, c.loopGateRank) * 4u;
       for (uint32_t j = 0; j < 3; ++j)
         gpu_.dispatch(pipe_["inkling_ctrl_prep"],
-                      CtrlPrepPush{srcs[j], msgAddr, S("ctrl_in") + j * cInStride, H, j, 4u, c.eps}, 1);
+                      CtrlPrepPush{srcs[j], msgAddr, S("ctrl_in") + j * cInStride, H, j, 4u, c.eps}, T);
       gpu_.barrier();
       for (uint32_t j = 0; j < 3; ++j)
-        inkling_dense_proj(bp + "loop_" + cnames[j] + "_ctrl_down.weight", S("ctrl_in") + j * cInStride, 1,
+        inkling_dense_proj(bp + "loop_" + cnames[j] + "_ctrl_down.weight", S("ctrl_in") + j * cInStride, T,
                            S("ctrl_h") + j * cHStride, false, 2 * H, c.loopGateRank, false);
       gpu_.barrier();
+      const auto &applyPipe = (T >= 2 && T <= MaxVerify)
+                                  ? pipe_.at("inkling_ctrl_apply_b" + std::to_string(T))
+                                  : pipe_["inkling_ctrl_apply"];
       for (uint32_t j = 0; j < 3; ++j)
-        gpu_.dispatch(pipe_["inkling_ctrl_apply"],
+        gpu_.dispatch(applyPipe,
                       CtrlApplyPush{S("ctrl_h") + j * cHStride, addr(bp + "loop_" + cnames[j] + "_ctrl_gain.weight"),
                                     addr(bp + "loop_" + cnames[j] + "_ctrl_forget.weight"),
                                     srcs[j], msgAddr, S(dsts[j]), H, c.loopGateRank, j, 4u},
                       (H + 15) / 16, 1);
       gpu_.barrier();
     } else {
+      const bool fp16Ctrl = (!verifyMode && T >= 16u);
       for (uint32_t j = 0; j < 3; ++j) {
         CtrlPrepPush cp{srcs[j], msgAddr, S("ctrl_in"), H, j, 4u, c.eps};
-        gpu_.dispatch(pipe_["inkling_ctrl_prep"], cp, T);
+        gpu_.dispatch(pipe_[fp16Ctrl ? "inkling_ctrl_prep_hh" : "inkling_ctrl_prep"], cp, T);
         gpu_.barrier();
         inkling_dense_proj(bp + "loop_" + cnames[j] + "_ctrl_down.weight", S("ctrl_in"), T,
-                           S("ctrl_h"), batchMode, 2 * H, c.loopGateRank, false);
+                           S("ctrl_h"), batchMode, 2 * H, c.loopGateRank, false, fp16Ctrl);
         gpu_.barrier();
         if (T >= 16) {
           CtrlGemmPush cg{S("ctrl_h"), addr(bp + "loop_" + cnames[j] + "_ctrl_gain.weight"),
                           addr(bp + "loop_" + cnames[j] + "_ctrl_forget.weight"),
                           srcs[j], msgAddr, S(dsts[j]), H, c.loopGateRank, j, T};
-          gpu_.dispatch(pipe_["inkling_ctrl_gemm"], cg, (H + 63) / 64, (T + 31) / 32);
+          gpu_.dispatch(pipe_[fp16Ctrl ? "inkling_ctrl_gemm_hh" : "inkling_ctrl_gemm"], cg, (H + 63) / 64, (T + 31) / 32);
         } else {
           CtrlApplyPush ca{S("ctrl_h"), addr(bp + "loop_" + cnames[j] + "_ctrl_gain.weight"),
                            addr(bp + "loop_" + cnames[j] + "_ctrl_forget.weight"),
@@ -526,35 +631,33 @@ void Model::inkling_layer(uint32_t slot, uint32_t phys, uint32_t T, uint32_t pos
   }
   stamp("ctrl");
 
-  // 3. Attention input RMSNorms.
-  uint64_t qNormIn = S("ctrl_q"), kNormIn = S("ctrl_k"), vNormIn = S("ctrl_v");
-  if (isSwa) {
-    if (msgAddr != 0) {
+  // 3. Attention input RMSNorms (skipped when fused into Step 1 inkling_mix_*_norm).
+  if (!attnNormFused) {
+    const bool ctrlOutFp16 = (msgAddr != 0 && fp16Batch);
+    const auto &normPipe = pipe_[ctrlOutFp16 ? (fp16AttnIn ? "rmsnorm_f32_hh" : "rmsnorm_f32_h")
+                                             : (fp16AttnIn ? "rmsnorm_f32_oh" : "rmsnorm_f32")];
+    if (isSwa) {
+      if (msgAddr != 0) {
+        qNormIn = S("xn");
+        kNormIn = S("tmp");
+        vNormIn = S("mix_out");
+        gpu_.dispatch(normPipe, NormPush{qIn, addr(bp + "attn_norm.weight"), qNormIn, 0, H, 0u, c.eps}, T);
+        gpu_.dispatch(normPipe, NormPush{kIn, addr(bp + "attn_norm.weight"), kNormIn, 0, H, 0u, c.eps}, T);
+        gpu_.dispatch(normPipe, NormPush{vIn, addr(bp + "attn_norm.weight"), vNormIn, 0, H, 0u, c.eps}, T);
+      } else {
+        qNormIn = kNormIn = vNormIn = S("xn");
+        gpu_.dispatch(normPipe, NormPush{qIn, addr(bp + "attn_norm.weight"), qNormIn, 0, H, 0u, c.eps}, T);
+      }
+    } else {
       qNormIn = S("xn");
       kNormIn = S("tmp");
-      vNormIn = S("mix_out");
-      gpu_.dispatch(pipe_["rmsnorm_f32"], NormPush{qIn, addr(bp + "attn_norm.weight"), qNormIn, 0, H, 0u, c.eps}, T);
-      gpu_.dispatch(pipe_["rmsnorm_f32"], NormPush{kIn, addr(bp + "attn_norm.weight"), kNormIn, 0, H, 0u, c.eps}, T);
-      gpu_.dispatch(pipe_["rmsnorm_f32"], NormPush{vIn, addr(bp + "attn_norm.weight"), vNormIn, 0, H, 0u, c.eps}, T);
-    } else {
-      qNormIn = kNormIn = vNormIn = S("xn");
-      gpu_.dispatch(pipe_["rmsnorm_f32"], NormPush{qIn, addr(bp + "attn_norm.weight"), qNormIn, 0, H, 0u, c.eps}, T);
+      vNormIn = (msgAddr != 0) ? S("mix_out") : S("ctrl_v");
+      gpu_.dispatch(normPipe, NormPush{qIn, addr(bp + "attn_q_inp_norm.weight"), qNormIn, 0, H, 0u, c.eps}, T);
+      gpu_.dispatch(normPipe, NormPush{kIn, addr(bp + "attn_k_inp_norm.weight"), kNormIn, 0, H, 0u, c.eps}, T);
+      gpu_.dispatch(normPipe, NormPush{vIn, addr(bp + "attn_v_inp_norm.weight"), vNormIn, 0, H, 0u, c.eps}, T);
     }
-  } else {
-    qNormIn = S("xn");
-    kNormIn = S("tmp");
-    vNormIn = S("bank_out"); // safe scratch only when not needed? NO, bank_out holds loop bank! Use ctrl_q/k/v!
-    if (msgAddr != 0) {
-      // srcs already in ctrl_q/k/v; normalize into xn, tmp, mix_out
-      vNormIn = S("mix_out");
-    } else {
-      vNormIn = S("ctrl_v");
-    }
-    gpu_.dispatch(pipe_["rmsnorm_f32"], NormPush{qIn, addr(bp + "attn_q_inp_norm.weight"), qNormIn, 0, H, 0u, c.eps}, T);
-    gpu_.dispatch(pipe_["rmsnorm_f32"], NormPush{kIn, addr(bp + "attn_k_inp_norm.weight"), kNormIn, 0, H, 0u, c.eps}, T);
-    gpu_.dispatch(pipe_["rmsnorm_f32"], NormPush{vIn, addr(bp + "attn_v_inp_norm.weight"), vNormIn, 0, H, 0u, c.eps}, T);
+    gpu_.barrier();
   }
-  gpu_.barrier();
   stamp("norm");
 
   // 4. Q, K, V, Gate, Rel projections + dynamic conv taps + sinks.
@@ -580,21 +683,46 @@ void Model::inkling_layer(uint32_t slot, uint32_t phys, uint32_t T, uint32_t pos
     }
   };
 
+  struct Lin { std::string w; uint64_t in, out; };
+  Lin lins[5] = {
+      {tp + "attention.q", qNormIn, S("q_in")},
+      {tp + "attention.k", kNormIn, S("k_in")},
+      {tp + "attention.v", vNormIn, S("v_in")},
+      {tp + "attention.gate", qNormIn, S("g_in")},
+      {tp + "attention.rel", qNormIn, S("r_in")},
+  };
+  bool allUnit = true;
+  for (auto &li : lins) allUnit = allUnit && (unitInScale_.count(li.w) > 0);
+  uint64_t uniqIn[3]{};
+  uint32_t nUniq = 0, inIdx[5]{};
+  if (allUnit) {
+    for (uint32_t j = 0; j < 5u; ++j) {
+      uint32_t found = nUniq;
+      for (uint32_t u = 0; u < nUniq; ++u)
+        if (uniqIn[u] == lins[j].in) { found = u; break; }
+      if (found == nUniq) uniqIn[nUniq++] = lins[j].in;
+      inIdx[j] = found;
+    }
+  }
+
+  const bool useAttnB = batchMode && T >= 2 && T <= MaxVerify && !std::getenv("ENGINE_FORCE_FA");
+  const bool useFa = batchMode && T >= 2 && !useAttnB && !std::getenv("ENGINE_SPLITK_ATTN");
+  bool fp16AttnPipe = false;
   if (!batchMode || verifyMode) {
-    struct Lin { std::string w; uint64_t in, out; };
-    Lin lins[5] = {
-        {tp + "attention.q", qNormIn, S("q_in")},
-        {tp + "attention.k", kNormIn, S("k_in")},
-        {tp + "attention.v", vNormIn, S("v_in")},
-        {tp + "attention.gate", qNormIn, S("g_in")},
-        {tp + "attention.rel", qNormIn, S("r_in")},
-    };
-    uint32_t slotBase = 0;
-    for (auto &li : lins) {
-      const sq::Weight &lw = ck_.weight(li.w);
-      if (verifyMode) rec_i8_verify_quant(lw, li.in, slotBase);
-      else record_linear_quant(lw, li.in, slotBase);
-      slotBase += uint32_t(lw.segments.size());
+    if (allUnit) {
+      for (uint32_t u = 0; u < nUniq; ++u) {
+        uint64_t dst = verifyMode ? (S("recd") + uint64_t(u) * MaxVerify * Rec)
+                                  : (S("a8") + uint64_t(u) * Rec);
+        gpu_.dispatch(quant_pipe(H), QuantPush{uniqIn[u], 0, 0, 0, 0, 0, dst, H, H, 0, 0, Rec}, T);
+      }
+    } else {
+      uint32_t slotBase = 0;
+      for (auto &li : lins) {
+        const sq::Weight &lw = ck_.weight(li.w);
+        if (verifyMode) rec_i8_verify_quant(lw, li.in, slotBase);
+        else record_linear_quant(lw, li.in, slotBase);
+        slotBase += uint32_t(lw.segments.size());
+      }
     }
     inkling_dense_proj(bp + "attn_sink_proj.weight", qNormIn, T, S("sinks"), false, H, c.heads, false);
     if (!isSwa) {
@@ -604,78 +732,171 @@ void Model::inkling_layer(uint32_t slot, uint32_t phys, uint32_t T, uint32_t pos
                          c.kvHeads * c.convKernel, false);
     }
     gpu_.barrier();
-    slotBase = 0;
-    for (auto &li : lins) {
-      const sq::Weight &lw = ck_.weight(li.w);
-      if (verifyMode) rec_i8_verify_gemv(lw, li.out, slotBase);
-      else record_linear_gemv(lw, li.out, slotBase);
-      slotBase += uint32_t(lw.segments.size());
+    if (allUnit) {
+      for (uint32_t j = 0; j < 5u; ++j) {
+        const sq::Weight &lw = ck_.weight(lins[j].w);
+        if (verifyMode) rec_i8_verify_gemv(lw, lins[j].out, inIdx[j]);
+        else record_linear_gemv(lw, lins[j].out, inIdx[j]);
+      }
+    } else {
+      uint32_t slotBase = 0;
+      for (auto &li : lins) {
+        const sq::Weight &lw = ck_.weight(li.w);
+        if (verifyMode) rec_i8_verify_gemv(lw, li.out, slotBase);
+        else record_linear_gemv(lw, li.out, slotBase);
+        slotBase += uint32_t(lw.segments.size());
+      }
     }
   } else {
-    inkling_quant_linear(tp + "attention.q", qNormIn, T, S("q_in"), batchMode);
-    inkling_quant_linear(tp + "attention.k", kNormIn, T, S("k_in"), batchMode);
-    inkling_quant_linear(tp + "attention.v", vNormIn, T, S("v_in"), batchMode);
-    inkling_quant_linear(tp + "attention.gate", qNormIn, T, S("g_in"), batchMode);
-    inkling_quant_linear(tp + "attention.rel", qNormIn, T, S("r_in"), batchMode);
-    inkling_dense_proj(bp + "attn_sink_proj.weight", qNormIn, T, S("sinks"), batchMode, H, c.heads, false);
-    if (!isSwa) {
-      inkling_dense_proj(bp + "attn_k_conv_proj.weight", kNormIn, T, S("kdyn"), batchMode, H,
-                         c.kvHeads * c.convKernel, false);
-      inkling_dense_proj(bp + "attn_v_conv_proj.weight", vNormIn, T, S("vdyn"), batchMode, H,
-                         c.kvHeads * c.convKernel, false);
+    uint64_t wuOff[5]{}, totalWu = 0;
+    for (uint32_t j = 0; j < 5u; ++j) {
+      const sq::Weight &lw = ck_.weight(lins[j].w);
+      wuOff[j] = totalWu;
+      totalWu += uint64_t(lw.n) * lw.k;
+    }
+    if (allUnit && totalWu <= WuBytes) {
+      const uint64_t ucolsStride = 4097ull * 4ull;
+      for (uint32_t u = 0; u < nUniq; ++u) {
+        uint64_t dst = S("recd") + uint64_t(u) * T * Rec;
+        const auto &qPipe = fp16AttnIn ? pipe_["quant_h_" + std::to_string(H)] : quant_pipe(H);
+        gpu_.dispatch(qPipe, QuantPush{uniqIn[u], 0, 0, 0, 0, 0, dst, H, H, 0, 0, Rec}, T);
+      }
+      gpu_.barrier();
+      for (uint32_t u = 0; u < nUniq; ++u) {
+        struct { uint64_t a8, ucols; uint32_t T, K; } un{
+            S("recd") + uint64_t(u) * T * Rec, S("ucols") + uint64_t(u) * ucolsStride, T, H};
+        gpu_.dispatch(pipe_["outlier_union"], un, 1);
+      }
+      gpu_.barrier();
+      for (uint32_t j = 0; j < 5u; ++j) {
+        const sq::Weight &lw = ck_.weight(lins[j].w);
+        struct { uint64_t w, ucols, wu; uint32_t K, row0, rows; } ga{
+            addr(lw.core), S("ucols") + uint64_t(inIdx[j]) * ucolsStride, S("wu") + wuOff[j],
+            uint32_t(lw.k), 0u, uint32_t(lw.n)};
+        gpu_.dispatch(pipe_["outlier_gather"], ga, uint32_t((lw.n + 31) / 32), uint32_t(lw.k / 32));
+      }
+      gpu_.barrier();
+      const bool use128 = (T >= 128u);
+      fp16AttnPipe = use128 && useFa;
+      for (uint32_t j = 0; j < 5u; ++j) {
+        const sq::Weight &lw = ck_.weight(lins[j].w);
+        GemmPush g{addr(lw.core), S("recd") + uint64_t(inIdx[j]) * T * Rec, addr(lw.outputScale),
+                   lins[j].out, 0, 0, S("wu") + wuOff[j], 0, uint32_t(lw.k), uint32_t(lw.n), 0, 0,
+                   T, uint32_t(lw.n), 0, uint32_t(lw.n), 0};
+        if (use128) {
+          bool outH = fp16AttnPipe && (j < 4u); // q_in, k_in, v_in, g_in in FP16
+          gpu_.dispatch(pipe_[outH ? "gemm_i8_128_h" : "gemm_i8_128"], g, uint32_t((lw.n + 127) / 128), (T + 127) / 128, 1);
+        } else {
+          gpu_.dispatch(pipe_["gemm8_32"], g, uint32_t((lw.n + 127) / 128), (T + 63) / 64, 1);
+        }
+      }
+      inkling_dense_proj(bp + "attn_sink_proj.weight", qNormIn, T, S("sinks"), batchMode, H, c.heads, false, fp16AttnIn);
+      if (!isSwa) {
+        inkling_dense_proj(bp + "attn_k_conv_proj.weight", kNormIn, T, S("kdyn"), batchMode, H,
+                           c.kvHeads * c.convKernel, false, fp16AttnIn);
+        inkling_dense_proj(bp + "attn_v_conv_proj.weight", vNormIn, T, S("vdyn"), batchMode, H,
+                           c.kvHeads * c.convKernel, false, fp16AttnIn);
+      }
+    } else {
+      inkling_quant_linear(tp + "attention.q", qNormIn, T, S("q_in"), batchMode);
+      inkling_quant_linear(tp + "attention.k", kNormIn, T, S("k_in"), batchMode);
+      inkling_quant_linear(tp + "attention.v", vNormIn, T, S("v_in"), batchMode);
+      inkling_quant_linear(tp + "attention.gate", qNormIn, T, S("g_in"), batchMode);
+      inkling_quant_linear(tp + "attention.rel", qNormIn, T, S("r_in"), batchMode);
+      inkling_dense_proj(bp + "attn_sink_proj.weight", qNormIn, T, S("sinks"), batchMode, H, c.heads, false, fp16AttnIn);
+      if (!isSwa) {
+        inkling_dense_proj(bp + "attn_k_conv_proj.weight", kNormIn, T, S("kdyn"), batchMode, H,
+                           c.kvHeads * c.convKernel, false, fp16AttnIn);
+        inkling_dense_proj(bp + "attn_v_conv_proj.weight", vNormIn, T, S("vdyn"), batchMode, H,
+                           c.kvHeads * c.convKernel, false, fp16AttnIn);
+      }
     }
   }
   gpu_.barrier();
   stamp("attn.in");
 
-  // 5. K/V ShortConv.
-  float kvInvDen = 1.0f / std::sqrt(float((isSwa ? 1 : 2) * c.convKernel + 1));
-  if (batchMode && T > 1) {
-    gpu_.dispatch(pipe_["inkling_sconv_b"],
-                  SconvPush{S("k_in"), addr(bp + "attn_k_conv.weight"), ringK, isSwa ? 0 : S("kdyn"), 0,
-                            S("kconv"), kvDim, T, kvDim, isSwa ? 0u : c.kvHeads, kvInvDen},
-                  kvDim / 128, (T + 31) / 32);
-    gpu_.dispatch(pipe_["inkling_sconv_b"],
-                  SconvPush{S("v_in"), addr(bp + "attn_v_conv.weight"), ringV, isSwa ? 0 : S("vdyn"), 0,
-                            S("vconv"), kvDim, T, kvDim, isSwa ? 0u : c.kvHeads, kvInvDen},
-                  kvDim / 128, (T + 31) / 32);
-    gpu_.barrier();
-    gpu_.dispatch(pipe_["inkling_sconv_save"], SconvSavePush{S("k_in"), ringK, ringKOut, kvDim, T, kvDim, uint32_t(specRingStride)}, kvDim / 128);
-    gpu_.dispatch(pipe_["inkling_sconv_save"], SconvSavePush{S("v_in"), ringV, ringVOut, kvDim, T, kvDim, uint32_t(specRingStride)}, kvDim / 128);
-    gpu_.barrier();
-  } else {
-    gpu_.dispatch(pipe_["inkling_sconv"],
-                  SconvPush{S("k_in"), addr(bp + "attn_k_conv.weight"), ringK, isSwa ? 0 : S("kdyn"), 0,
-                            S("kconv"), kvDim, T, kvDim, isSwa ? 0u : c.kvHeads, kvInvDen},
-                  kvDim / 128);
-    gpu_.dispatch(pipe_["inkling_sconv"],
-                  SconvPush{S("v_in"), addr(bp + "attn_v_conv.weight"), ringV, isSwa ? 0 : S("vdyn"), 0,
-                            S("vconv"), kvDim, T, kvDim, isSwa ? 0u : c.kvHeads, kvInvDen},
-                  kvDim / 128);
-    gpu_.barrier();
-  }
-
-  // 6. Attention prep (clip Q, K, R, RMSNorm V, apply tau on full-attn, store KV cache).
+  // 5+6. Fused K/V ShortConv + KV-cache prep (clip K, RMSNorm V -> FP16 cache) IN PARALLEL with Q/R prep!
   uint64_t kvLayerBytes = uint64_t(c.kvHeads) * opt_.capacity * kvElemBytes_;
   uint64_t kc = kv_.address + uint64_t(slot) * 2 * kvLayerBytes;
   uint64_t vc = kc + kvLayerBytes;
-  const bool useFa = batchMode && T >= 2 && !std::getenv("ENGINE_SPLITK_ATTN");
+  float kvInvDen = 1.0f / std::sqrt(float((isSwa ? 1 : 2) * c.convKernel + 1));
+  if (batchMode && T > 1) {
+    gpu_.dispatch(pipe_[fp16AttnPipe ? "inkling_sconv_b_kh" : "inkling_sconv_b_k"],
+                  SconvPush{S("k_in"), addr(bp + "attn_k_conv.weight"), ringK, isSwa ? 0 : S("kdyn"), 0,
+                            kc, kvDim, T, kvDim, isSwa ? 0u : c.kvHeads, pos0, opt_.capacity, kvInvDen, c.qkClip},
+                  kvDim / 128, (T + 31) / 32);
+    gpu_.dispatch(pipe_[fp16AttnPipe ? "inkling_sconv_b_vh" : "inkling_sconv_b_v"],
+                  SconvPush{S("v_in"), addr(bp + "attn_v_conv.weight"), ringV, isSwa ? 0 : S("vdyn"), 0,
+                            vc, kvDim, T, kvDim, isSwa ? 0u : c.kvHeads, pos0, opt_.capacity, kvInvDen, c.eps},
+                  kvDim / 128, (T + 31) / 32);
+  } else {
+    gpu_.dispatch(pipe_["inkling_sconv_k"],
+                  SconvPush{S("k_in"), addr(bp + "attn_k_conv.weight"), ringK, isSwa ? 0 : S("kdyn"), 0,
+                            kc, kvDim, T, kvDim, isSwa ? 0u : c.kvHeads, pos0, opt_.capacity, kvInvDen, c.qkClip},
+                  kvDim / 128);
+    gpu_.dispatch(pipe_["inkling_sconv_v"],
+                  SconvPush{S("v_in"), addr(bp + "attn_v_conv.weight"), ringV, isSwa ? 0 : S("vdyn"), 0,
+                            vc, kvDim, T, kvDim, isSwa ? 0u : c.kvHeads, pos0, opt_.capacity, kvInvDen, c.eps},
+                  kvDim / 128);
+  }
   InkAttnPrepPush ap{
-      S("q_in"), S("kconv"), S("vconv"), S("r_in"), addr(bp + "attn_q_clip.weight"),
+      S("q_in"), 0, 0, S("r_in"), addr(bp + "attn_q_clip.weight"),
       addr(bp + "attn_rel_clip.weight"), S("q"), S("r"), kc, vc,
       c.heads, c.kvHeads, c.headDim, c.dRel, pos0, opt_.capacity, qDim, kvDim, kvDim, rDim,
       isSwa ? 0u : 1u, c.logScaleFloor, c.eps, c.qkClip, c.relClip, c.logScaleAlpha};
-  gpu_.dispatch(pipe_[useFa ? "inkling_attn_prep_h" : "inkling_attn_prep"], ap, 2 * c.heads + 2 * c.kvHeads, T);
+  const char *prepPipe = fp16AttnPipe ? "inkling_attn_prep_hh"
+                                      : (useFa || useAttnB) ? "inkling_attn_prep_h" : "inkling_attn_prep";
+  gpu_.dispatch(pipe_[prepPipe], ap, 2 * c.heads, T);
   gpu_.barrier();
   stamp("attn.prep");
 
-  // 7. Attention + sigmoid gate.
+  // 7. Attention + sigmoid gate (overlap K/V ring save with attention core).
+  if (batchMode && T > 1) {
+    const auto &savePipe = pipe_[fp16AttnPipe ? "inkling_sconv_save_h" : "inkling_sconv_save"];
+    gpu_.dispatch(savePipe, SconvSavePush{S("k_in"), ringK, ringKOut, kvDim, T, kvDim, uint32_t(specRingStride)}, kvDim / 128);
+    gpu_.dispatch(savePipe, SconvSavePush{S("v_in"), ringV, ringVOut, kvDim, T, kvDim, uint32_t(specRingStride)}, kvDim / 128);
+  }
   uint32_t extent = isSwa ? c.swaWindow : c.relExtent;
   uint64_t relBiasAddr = addr(bp + "attn_rel_bias.weight");
-  if (useFa) {
-    InkAttnFaPush fp{S("q"), S("r"), S("sinks"), relBiasAddr, kc, vc, S("g_in"), S("attn_o"),
-                     c.heads, c.kvHeads, pos0, opt_.capacity, T, isSwa ? c.swaWindow : 0u, extent, 0u};
-    gpu_.dispatch(pipe_["inkling_attn_fa"], fp, (T + 31u) / 32u, c.kvHeads);
+  if (useAttnB) {
+    uint32_t pStartMin = (isSwa && pos0 + 1u > c.swaWindow) ? (pos0 + 1u - c.swaWindow) : 0u;
+    uint32_t chunk0 = pStartMin / AttnChunk;
+    uint32_t lastPos = pos0 + T - 1u;
+    uint32_t chunks = (lastPos / AttnChunk + 1u) - chunk0;
+    InkAttnBPush abp{S("q"), S("r"), S("sinks"), relBiasAddr, kc, vc, S("g_in"), S("part"), S("attn_o"),
+                     c.heads, c.kvHeads, pos0, opt_.capacity, chunks, isSwa ? c.swaWindow : 0u, extent, chunk0};
+    gpu_.dispatch(pipe_.at("inkling_attn_b" + std::to_string(T)), abp, c.kvHeads, chunks);
+    gpu_.barrier();
+    if (chunks > 1u) {
+      InkAttnMergePush mgp{S("part"), S("g_in"), S("attn_o"), chunks, c.heads, c.headDim};
+      gpu_.dispatch(pipe_["inkling_attn_merge"], mgp, c.heads, T);
+      gpu_.barrier();
+    }
+  } else if (useFa) {
+    uint32_t wgPStart = (isSwa && pos0 + 1u > c.swaWindow) ? (pos0 + 1u - c.swaWindow) : 0u;
+    uint32_t totalKb = ((pos0 + T - 1u) >> 5u) + 1u - (wgPStart >> 5u);
+    uint32_t baseWg = ((T + 31u) / 32u) * c.kvHeads;
+    uint32_t splits = 1u, kbPer = totalKb;
+    if (baseWg < 48u && totalKb >= 16u && !std::getenv("ENGINE_NO_FA_SPLIT")) {
+      uint64_t maxChunks = (opt_.capacity + AttnChunk - 1u) / AttnChunk;
+      uint64_t partBytes = uint64_t(AttnGroup) * c.heads * maxChunks * 130ull * 4ull;
+      uint64_t perSplitBytes = uint64_t(T) * c.heads * 130ull * 4ull;
+      uint32_t maxByBuf = uint32_t(std::min<uint64_t>(32ull, partBytes / std::max<uint64_t>(1ull, perSplitBytes)));
+      uint32_t want = std::max(1u, (48u + baseWg - 1u) / baseWg);
+      splits = std::min({want, maxByBuf, totalKb / 8u});
+      if (splits > 1u) kbPer = (totalKb + splits - 1u) / splits;
+    }
+    InkAttnFaPush fp{S("q"), S("r"), S("sinks"), relBiasAddr, kc, vc, S("g_in"), S("attn_o"), S("part"),
+                     c.heads, c.kvHeads, pos0, opt_.capacity, T, isSwa ? c.swaWindow : 0u, extent, kbPer};
+    if (splits > 1u) {
+      gpu_.dispatch(pipe_[fp16AttnPipe ? "inkling_attn_fa_hs" : "inkling_attn_fa_s"], fp,
+                    (T + 31u) / 32u, c.kvHeads, splits);
+      gpu_.barrier();
+      InkAttnFaMergePush mg{S("part"), S("g_in"), S("attn_o"), splits, T, c.heads};
+      gpu_.dispatch(pipe_[fp16AttnPipe ? "inkling_attn_fa_merge_h" : "inkling_attn_fa_merge"], mg, T, c.heads);
+    } else {
+      gpu_.dispatch(pipe_[fp16AttnPipe ? "inkling_attn_fa_h" : "inkling_attn_fa"], fp, (T + 31u) / 32u, c.kvHeads);
+    }
     gpu_.barrier();
   } else {
     uint32_t pStartMin = (isSwa && pos0 + 1u > c.swaWindow) ? (pos0 + 1u - c.swaWindow) : 0u;
@@ -704,6 +925,9 @@ void Model::inkling_layer(uint32_t slot, uint32_t phys, uint32_t T, uint32_t pos
     rec_i8_verify_quant(ow, S("attn_o"), 0);
     gpu_.barrier();
     rec_i8_verify_gemv(ow, S("tmp"), 0);
+  } else if (fp16AttnPipe) {
+    batch_linear(tp + "attention.output", S("attn_o"), T, S("tmp"), uint32_t(ck_.weight(tp + "attention.output").n),
+                 0, 0, 0, true, true);
   } else {
     inkling_quant_linear(tp + "attention.output", S("attn_o"), T, S("tmp"), batchMode);
   }
@@ -721,49 +945,61 @@ void Model::inkling_layer(uint32_t slot, uint32_t phys, uint32_t T, uint32_t pos
   }
   float staticInvDen = 1.0f / std::sqrt(float(c.convKernel + 1));
   if (batchMode && T > 1) {
-    gpu_.dispatch(pipe_["inkling_sconv_b"],
+    gpu_.dispatch(pipe_[fp16AttnPipe ? "inkling_sconv_b_h" : "inkling_sconv_b"],
                   SconvPush{S("tmp"), addr(bp + "attn_post_conv.weight"), ringAo, 0,
-                            newBlock ? 0 : xAddr, xAddr, H, T, H, 0u, staticInvDen},
+                            newBlock ? 0 : xAddr, xAddr, H, T, H, 0u, 0u, 0u, staticInvDen, 0.0f},
                   H / 128, (T + 31) / 32);
     gpu_.barrier();
-    gpu_.dispatch(pipe_["inkling_sconv_save"], SconvSavePush{S("tmp"), ringAo, ringAoOut, H, T, H, uint32_t(specRingStride)}, H / 128);
-    gpu_.barrier();
+    // Overlap ringAo save (reads tmp, writes ringAo/ringAoOut) with Step 9 FFN mix (reads blocks/x, writes xn).
+    gpu_.dispatch(pipe_[fp16AttnPipe ? "inkling_sconv_save_h" : "inkling_sconv_save"],
+                  SconvSavePush{S("tmp"), ringAo, ringAoOut, H, T, H, uint32_t(specRingStride)}, H / 128);
   } else {
     gpu_.dispatch(pipe_["inkling_sconv"],
                   SconvPush{S("tmp"), addr(bp + "attn_post_conv.weight"), ringAo, 0,
-                            newBlock ? 0 : xAddr, xAddr, H, T, H, 0u, staticInvDen},
+                            newBlock ? 0 : xAddr, xAddr, H, T, H, 0u, 0u, 0u, staticInvDen, 0.0f},
                   H / 128);
     gpu_.barrier();
   }
 
-  // 9. FFN mixing + optional loop control + ffn_norm.
+  // 9. FFN mixing + optional loop control + ffn_norm (fuses ffn_norm when msgAddr == 0).
   {
     MixPush mp{};
     for (std::size_t b = 0; b < blocks.size(); ++b) mp.states[b] = blocks[b];
     mp.states[blocks.size()] = xAddr;
     mp.queries = addr(bp + "ffn_res_query.weight");
-    mp.out_ = S("xn");
+    mp.out_[0] = S("xn");
     mp.M = uint32_t(blocks.size() + 1);
     mp.Q = 1u;
     mp.H = H;
     mp.eps = c.eps;
-    gpu_.dispatch(pipe_["inkling_mix_1"], mp, T);
+    if (msgAddr == 0) {
+      mp.normW[0] = addr(bp + "ffn_norm.weight");
+      gpu_.dispatch(pipe_[fp16Batch ? "inkling_mix_1_norm_h" : "inkling_mix_1_norm"], mp, T);
+    } else {
+      gpu_.dispatch(pipe_[fp16Batch ? "inkling_mix_1_h" : "inkling_mix_1"], mp, T);
+    }
     gpu_.barrier();
   }
   stamp("mix");
   uint64_t ffnIn = S("xn");
   if (msgAddr != 0) {
+    const bool fp16Ctrl = (batchMode && !verifyMode && T >= 16u);
     CtrlPrepPush cp{ffnIn, msgAddr, S("ctrl_in"), H, 3u, 4u, c.eps};
-    gpu_.dispatch(pipe_["inkling_ctrl_prep"], cp, T);
+    gpu_.dispatch(pipe_[fp16Ctrl ? "inkling_ctrl_prep_hh" : "inkling_ctrl_prep"], cp, T);
     gpu_.barrier();
     inkling_dense_proj(bp + "loop_ffn_ctrl_down.weight", S("ctrl_in"), T,
-                       S("ctrl_h"), batchMode, 2 * H, c.loopGateRank, false);
+                       S("ctrl_h"), batchMode, 2 * H, c.loopGateRank, false, fp16Ctrl);
     gpu_.barrier();
     if (batchMode && T >= 16) {
       CtrlGemmPush cg{S("ctrl_h"), addr(bp + "loop_ffn_ctrl_gain.weight"),
                       addr(bp + "loop_ffn_ctrl_forget.weight"),
                       ffnIn, msgAddr, S("tmp"), H, c.loopGateRank, 3u, T};
-      gpu_.dispatch(pipe_["inkling_ctrl_gemm"], cg, (H + 63) / 64, (T + 31) / 32);
+      gpu_.dispatch(pipe_[fp16Ctrl ? "inkling_ctrl_gemm_hh" : "inkling_ctrl_gemm"], cg, (H + 63) / 64, (T + 31) / 32);
+    } else if (T >= 2 && T <= MaxVerify) {
+      CtrlApplyPush ca{S("ctrl_h"), addr(bp + "loop_ffn_ctrl_gain.weight"),
+                       addr(bp + "loop_ffn_ctrl_forget.weight"),
+                       ffnIn, msgAddr, S("tmp"), H, c.loopGateRank, 3u, 4u};
+      gpu_.dispatch(pipe_.at("inkling_ctrl_apply_b" + std::to_string(T)), ca, (H + 15) / 16, 1);
     } else {
       CtrlApplyPush ca{S("ctrl_h"), addr(bp + "loop_ffn_ctrl_gain.weight"),
                        addr(bp + "loop_ffn_ctrl_forget.weight"),
@@ -774,12 +1010,17 @@ void Model::inkling_layer(uint32_t slot, uint32_t phys, uint32_t T, uint32_t pos
     ffnIn = S("tmp");
   }
   stamp("ctrl");
-  gpu_.dispatch(pipe_["rmsnorm_f32"], NormPush{ffnIn, addr(bp + "ffn_norm.weight"), S("xn"), 0, H, 0u, c.eps}, T);
-  gpu_.barrier();
+  if (msgAddr != 0) {
+    gpu_.dispatch(pipe_[fp16Batch ? "rmsnorm_f32_hh" : "rmsnorm_f32"],
+                  NormPush{ffnIn, addr(bp + "ffn_norm.weight"), S("xn"), 0, H, 0u, c.eps}, T);
+    gpu_.barrier();
+  }
   stamp("norm");
 
   // 10. Router + topK.
-  inkling_dense_proj(bp + "ffn_gate_inp.weight", S("xn"), T, S("rlog"), batchMode, H, c.experts, true);
+  const sq::Weight &gw = ck_.weight(tp + "moe.experts.0.gate");
+  const sq::Weight &dw = ck_.weight(tp + "moe.experts.0.down");
+  inkling_dense_proj(bp + "ffn_gate_inp.weight", S("xn"), T, S("rlog"), batchMode, H, c.experts, true, fp16Batch);
   gpu_.barrier();
   gpu_.dispatch(pipe_["inkling_topk"],
                 InkTopkPush{S("rlog"), addr(bp + "exp_probs_b.bias"), S("sel"), S("wts"),
@@ -789,8 +1030,6 @@ void Model::inkling_layer(uint32_t slot, uint32_t phys, uint32_t T, uint32_t pos
   stamp("router");
 
   // 11. Routed MoE experts (SHI4 H128 + fused SiTU).
-  const sq::Weight &gw = ck_.weight(tp + "moe.experts.0.gate");
-  const sq::Weight &dw = ck_.weight(tp + "moe.experts.0.down");
   if (!batchMode) {
     auto inkling_expert_gemv = [&](const sq::Weight &w, uint64_t a8, uint64_t out, uint32_t outStride) {
       const uint32_t rows = uint32_t(w.n / c.experts);
@@ -845,7 +1084,7 @@ void Model::inkling_layer(uint32_t slot, uint32_t phys, uint32_t T, uint32_t pos
     gpu_.dispatch(pipe_["inkling_moe_sum_h"], MoeSumPush{S("yd"), S("wts"), S("pos"), S("tmp"), H, E},
                   (H / 4 + 255) / 256, T);
   } else {
-    gpu_.dispatch(pipe_["h128_rot_h"], H128Push{S("xn"), addr(gw.signs), S("xrot"), H}, T);
+    gpu_.dispatch(pipe_[fp16Batch ? "h128_rot_hh" : "h128_rot_h"], H128Push{S("xn"), addr(gw.signs), S("xrot"), H}, T);
     const uint32_t moeTm = T >= 1536 ? 128u : 64u;
     GroupPush gr{S("sel"), S("cnt"), S("off"), S("rtok"), S("rexp"), S("pos"), S("ind"), S("tiles"),
                  T, E, c.experts, (2 * F + 127) / 128, (H + 127) / 128, moeTm};
@@ -871,24 +1110,25 @@ void Model::inkling_layer(uint32_t slot, uint32_t phys, uint32_t T, uint32_t pos
     gpu_.dispatch_indirect(pipe_[moeTm == 128 ? "gemm128_14_h" : "gemm14_32_h"], g2, batch_, boff_["ind"] + 12);
     gpu_.barrier();
     stamp("moe.down");
-    gpu_.dispatch(pipe_["inkling_moe_sum_h"], MoeSumPush{S("yd"), S("wts"), S("pos"), S("tmp"), H, E},
+    gpu_.dispatch(pipe_["inkling_moe_sum_hh"], MoeSumPush{S("yd"), S("wts"), S("pos"), S("tmp"), H, E},
                   (H / 4 + 255) / 256, T);
   }
   gpu_.barrier();
 
-  // 12. FFN post-conv + residual add.
+  // 12. FFN post-conv + residual add (overlap ringFo save with next layer's Step 1 mix).
   if (batchMode && T > 1) {
-    gpu_.dispatch(pipe_["inkling_sconv_b"],
+    const bool ffnTmpFp16 = !verifyMode;
+    gpu_.dispatch(pipe_[ffnTmpFp16 ? "inkling_sconv_b_h" : "inkling_sconv_b"],
                   SconvPush{S("tmp"), addr(bp + "ffn_post_conv.weight"), ringFo, 0,
-                            xAddr, xAddr, H, T, H, 0u, staticInvDen},
+                            xAddr, xAddr, H, T, H, 0u, 0u, 0u, staticInvDen, 0.0f},
                   H / 128, (T + 31) / 32);
     gpu_.barrier();
-    gpu_.dispatch(pipe_["inkling_sconv_save"], SconvSavePush{S("tmp"), ringFo, ringFoOut, H, T, H, uint32_t(specRingStride)}, H / 128);
-    gpu_.barrier();
+    gpu_.dispatch(pipe_[ffnTmpFp16 ? "inkling_sconv_save_h" : "inkling_sconv_save"],
+                  SconvSavePush{S("tmp"), ringFo, ringFoOut, H, T, H, uint32_t(specRingStride)}, H / 128);
   } else {
     gpu_.dispatch(pipe_["inkling_sconv"],
                   SconvPush{S("tmp"), addr(bp + "ffn_post_conv.weight"), ringFo, 0,
-                            xAddr, xAddr, H, T, H, 0u, staticInvDen},
+                            xAddr, xAddr, H, T, H, 0u, 0u, 0u, staticInvDen, 0.0f},
                   H / 128);
     gpu_.barrier();
   }
@@ -906,22 +1146,21 @@ void Model::inkling_head(uint64_t xAddr, const std::vector<uint64_t> &blocks, ui
   for (std::size_t b = 0; b < blocks.size(); ++b) mp.states[b] = blocks[b];
   mp.states[blocks.size()] = xAddr;
   mp.queries = addr("output_res_query.weight");
-  mp.out_ = R("tmp");
+  mp.out_[0] = R("xn");
+  mp.normW[0] = addr("output_norm.weight");
   mp.M = uint32_t(blocks.size() + 1);
   mp.Q = 1u;
   mp.H = H;
   mp.eps = c.eps;
-  gpu_.dispatch(pipe_["inkling_mix_1"], mp, 1);
-  gpu_.barrier();
-  gpu_.dispatch(pipe_["rmsnorm_f32"], NormPush{R("tmp"), addr("output_norm.weight"), R("xn"), 0, H, 0u, c.eps}, 1);
+  gpu_.dispatch(pipe_["inkling_mix_1_norm"], mp, 1);
   gpu_.barrier();
   if (tapBuf != nullptr) {
     gpu_.copy(scratch_, off_["xn"], *tapBuf, tap48Off, uint64_t(H) * 4);
-    gpu_.barrier();
   }
 
   const sq::Weight &hw = ck_.weight("lm_head");
-  record_quant(R("xn"), 0, addr(hw.inputScale), 0, H, 0, 0, 0, 1);
+  uint64_t lmScaleIn = unitInScale_.count("lm_head") ? 0ull : addr(hw.inputScale);
+  record_quant(R("xn"), 0, lmScaleIn, 0, H, 0, 0, 0, 1);
   gpu_.barrier();
   uint32_t headRows = c.unpaddedVocab ? c.unpaddedVocab : c.vocab;
   GemvI8Push hd{addr(hw.core), R("a8"), addr(hw.outputScale), outLogits, 0, H, headRows, 0, 0};
@@ -997,28 +1236,21 @@ std::vector<float> Model::inkling_step(uint32_t token, int stopAfter) {
     for (uint32_t ip = c.loopStart; ip < c.loopEnd && visit <= lastVisit; ++ip) {
       uint32_t slot = (ps == 0) ? ip : (c.layers + (ps - 1) * (c.loopEnd - c.loopStart) + (ip - c.loopStart));
       uint64_t msgAddr = 0;
+      capture_pre_visit(visit);
       if (ps > 0) {
         MixPush mp{};
         mp.states[0] = R("bank2");
         mp.states[1] = R("bank_out");
         mp.queries = addr(BT(ip) + "loop_msg_query.weight");
-        mp.out_ = R("mix_out");
+        mp.out_[0] = R("gu");
         mp.M = 2u;
         mp.Q = 4u;
         mp.H = H;
         mp.eps = c.eps;
+        // Overlaps with Step 1 attn_res mix inside inkling_layer (disjoint reads & writes); shares its barrier.
         gpu_.dispatch(pipe_["inkling_mix_4"], mp, 1);
-        gpu_.barrier();
-        // Store loop messages in prelude-safe dedicated? Copy mix_out -> act? Wait: mix_out is reused by attn_res_query!
-        // Use scratch off_["rlog"]? No, use a dedicated copy? Wait: we only need msgAddr valid during inkling_layer!
-        // Look: attn_res_query overwrites mix_out! So copy mix_out (4*H*4) into gu (which isn't used until step 11, AFTER step 9 ffn ctrl!).
-        // Wait: step 9 ffn ctrl runs BEFORE step 11 MoE! So gu is 100% free during steps 1..9!
-        gpu_.copy(scratch_, off_["mix_out"], scratch_, off_["gu"], 4 * H * 4);
-        gpu_.barrier();
         msgAddr = R("gu");
       }
-      stamp("mix");
-      capture_pre_visit(visit);
       inkling_layer(slot, ip, 1, pos_, R("x"), blocks, msgAddr, false);
       record_trace();
     }
@@ -1123,9 +1355,10 @@ void Model::inkling_prefill(const std::vector<uint32_t> &ids) {
       ++visit;
     };
 
+    const bool smallBatch = (Tn >= 2u && Tn <= MaxVerify);
     for (uint32_t il = 0; il < c.loopStart; ++il) {
       capture_prefill_tap(visit);
-      inkling_layer(il, il, Tn, pos_, B("x"), blocks, 0, true);
+      inkling_layer(il, il, Tn, pos_, B("x"), blocks, 0, true, smallBatch);
       record_prefill_trace();
       maybe_flush(false);
     }
@@ -1144,25 +1377,21 @@ void Model::inkling_prefill(const std::vector<uint32_t> &ids) {
       for (uint32_t ip = c.loopStart; ip < c.loopEnd; ++ip) {
         uint32_t slot = (ps == 0) ? ip : (c.layers + (ps - 1) * (c.loopEnd - c.loopStart) + (ip - c.loopStart));
         uint64_t msgAddr = 0;
+        capture_prefill_tap(visit);
         if (ps > 0) {
           MixPush mp{};
           mp.states[0] = B("bank2");
           mp.states[1] = B("bank_out");
           mp.queries = addr(BT(ip) + "loop_msg_query.weight");
-          mp.out_ = B("mix_out");
+          mp.out_[0] = B("gu");
           mp.M = 2u;
           mp.Q = 4u;
           mp.H = H;
           mp.eps = c.eps;
-          gpu_.dispatch(pipe_["inkling_mix_4"], mp, Tn);
-          gpu_.barrier();
-          gpu_.copy(batch_, boff_["mix_out"], batch_, boff_["gu"], 4 * uint64_t(Tn) * H * 4);
-          gpu_.barrier();
+          gpu_.dispatch(pipe_[Tn >= 16u ? "inkling_mix_4_h" : "inkling_mix_4"], mp, Tn);
           msgAddr = B("gu");
         }
-        stamp("mix");
-        capture_prefill_tap(visit);
-        inkling_layer(slot, ip, Tn, pos_, B("x"), blocks, msgAddr, true);
+        inkling_layer(slot, ip, Tn, pos_, B("x"), blocks, msgAddr, true, smallBatch);
         record_prefill_trace();
         maybe_flush(false);
       }
@@ -1170,7 +1399,7 @@ void Model::inkling_prefill(const std::vector<uint32_t> &ids) {
 
     for (uint32_t il = c.loopEnd; il < c.layers; ++il) {
       capture_prefill_tap(visit);
-      inkling_layer(il, il, Tn, pos_, B("x"), blocks, 0, true);
+      inkling_layer(il, il, Tn, pos_, B("x"), blocks, 0, true, smallBatch);
       record_prefill_trace();
       maybe_flush(il + 1 == c.layers);
     }
@@ -1180,15 +1409,13 @@ void Model::inkling_prefill(const std::vector<uint32_t> &ids) {
       for (std::size_t b = 0; b < blocks.size(); ++b) mp.states[b] = blocks[b];
       mp.states[blocks.size()] = B("x");
       mp.queries = addr("output_res_query.weight");
-      mp.out_ = B("tmp");
+      mp.out_[0] = B("xn");
+      mp.normW[0] = addr("output_norm.weight");
       mp.M = uint32_t(blocks.size() + 1);
       mp.Q = 1u;
       mp.H = H;
       mp.eps = c.eps;
-      gpu_.dispatch(pipe_["inkling_mix_1"], mp, Tn);
-      gpu_.barrier();
-      gpu_.dispatch(pipe_["rmsnorm_f32"],
-                    NormPush{B("tmp"), addr("output_norm.weight"), B("xn"), 0, H, 0u, c.eps}, Tn);
+      gpu_.dispatch(pipe_["inkling_mix_1_norm"], mp, Tn);
       gpu_.barrier();
       gpu_.copy(batch_, boff_["xn"], dspark_->prefill_taps_buf(), 3ull * prefillTapStride * 4,
                 uint64_t(Tn) * H * 4);
@@ -1236,21 +1463,21 @@ void Model::inkling_head_batch(uint32_t T, uint64_t xAddr, const std::vector<uin
   for (std::size_t b = 0; b < blocks.size(); ++b) mp.states[b] = blocks[b];
   mp.states[blocks.size()] = xAddr;
   mp.queries = addr("output_res_query.weight");
-  mp.out_ = B("tmp");
+  mp.out_[0] = B("xn");
+  mp.normW[0] = addr("output_norm.weight");
   mp.M = uint32_t(blocks.size() + 1);
   mp.Q = 1u;
   mp.H = H;
   mp.eps = c.eps;
-  gpu_.dispatch(pipe_["inkling_mix_1"], mp, T);
-  gpu_.barrier();
-  gpu_.dispatch(pipe_["rmsnorm_f32"], NormPush{B("tmp"), addr("output_norm.weight"), B("xn"), 0, H, 0u, c.eps}, T);
+  gpu_.dispatch(pipe_["inkling_mix_1_norm"], mp, T);
   gpu_.barrier();
   if (tap48Addr != 0ull)
     gpu_.copy(batch_, boff_["xn"], specTaps_, tap48Addr - specTaps_.address, uint64_t(T) * H * 4);
 
   const sq::Weight &hw = ck_.weight("lm_head");
+  uint64_t lmScaleIn = unitInScale_.count("lm_head") ? 0ull : addr(hw.inputScale);
   gpu_.dispatch(quant_pipe(H),
-                QuantPush{B("xn"), 0, addr(hw.inputScale), 0, 0, 0, B("recd"), H, H, 0, 0, Rec}, T);
+                QuantPush{B("xn"), 0, lmScaleIn, 0, 0, 0, B("recd"), H, H, 0, 0, Rec}, T);
   gpu_.barrier();
   uint32_t headRows = c.unpaddedVocab ? c.unpaddedVocab : c.vocab;
   GemvI8BPush hd{addr(hw.core), B("recd"), addr(hw.outputScale), outLogits, H, headRows, Rec, c.vocab};
@@ -1330,18 +1557,14 @@ void Model::inkling_verify_forward(const std::vector<uint32_t> &tokens,
         mp.states[0] = B("bank2");
         mp.states[1] = B("bank_out");
         mp.queries = addr(BT(ip) + "loop_msg_query.weight");
-        mp.out_ = B("mix_out");
+        mp.out_[0] = B("gu");
         mp.M = 2u;
         mp.Q = 4u;
         mp.H = H;
         mp.eps = c.eps;
         gpu_.dispatch(pipe_["inkling_mix_4"], mp, Tn);
-        gpu_.barrier();
-        gpu_.copy(batch_, boff_["mix_out"], batch_, boff_["gu"], 4 * uint64_t(Tn) * H * 4);
-        gpu_.barrier();
         msgAddr = B("gu");
       }
-      stamp("mix");
       inkling_layer(slot, ip, Tn, pos_, B("x"), blocks, msgAddr, true, true, specState_.address, state_.size);
     }
   }

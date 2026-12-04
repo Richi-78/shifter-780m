@@ -352,7 +352,7 @@ DsparkEngine::DsparkEngine(const std::filesystem::path &ggufPath, const std::fil
   reg("a8Lat", Rec2k);
   reg("prevTok", 64);
   reg("indCmd", 64);
-  uint32_t numWg = (vocabRows_ + 7u) / 8u;
+  uint32_t numWg = (vocabRows_ + 15u) / 16u;
   reg("draftOut", 64);
   reg("peaksOut", 64);
   reg("wgVal", uint64_t(numWg) * 4ull);
@@ -677,7 +677,7 @@ std::vector<uint32_t> DsparkEngine::draft_block(uint32_t anchorTok, const float 
   const uint64_t w1Addr = addr("markov.w1");
   const uint64_t rnnDynAddr = addr("markov.rnn_dyn");
   const uint64_t rnnBiasAddr = addr("markov.rnn_bias");
-  const uint32_t numWg = (vocabRows_ + 7u) / 8u;
+  const uint32_t numWg = (vocabRows_ + 15u) / 16u;
   const uint32_t adaptiveStop = (!outLogits && adaptive && K >= 3u && !std::getenv("ENGINE_DSPARK_FIXED")) ? 1u : 0u;
   const uint64_t indAddr = W + woff_["indCmd"];
   for (uint32_t s = 0; s < K; ++s) {

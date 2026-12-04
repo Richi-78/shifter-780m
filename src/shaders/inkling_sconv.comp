@@ -1,14 +1,19 @@
 #version 460
-// Causal 4-tap ShortConv with optional dynamic per-head taps and optional residual add:
-//   out[t] = (cur[t] + sum_{lag=0..3} hist[lag]*w[lag] + sum dyn) * invDenom (+ add[t])
+// Causal 4-tap ShortConv with optional dynamic per-head taps, optional residual add,
+// and optional fused KV-head post-op (POST_OP=1: K clip -> FP16 kcache; POST_OP=2: V RMSNorm -> FP16 vcache).
 // One thread per channel c (local_size_x = 128), loops sequentially over T tokens.
 #include "common.glsl"
 layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint POST_OP = 0;
+
 layout(push_constant, scalar) uniform P {
   uint64_t x, w, ring, dyn, add_, out_;
-  uint C, T, xStride, dynHeads;
-  float invDenom;
+  uint C, T, xStride, dynHeads, pos0, capacity;
+  float invDenom, param;
 } p;
+
+shared float red[2][4];
+
 void main() {
   uint c = gl_GlobalInvocationID.x;
   if (c >= p.C) return;
@@ -17,16 +22,30 @@ void main() {
   float r1 = F32(p.ring).v[1u * p.C + c];
   float r2 = F32(p.ring).v[2u * p.C + c];
   uint head = p.dyn != 0 ? (c / (p.C / p.dynHeads)) : 0u;
-  for (uint t = 0; t < p.T; ++t) {
-    float cur = F32(p.x + uint64_t(t) * p.xStride * 4).v[c];
+  uint kvh = gl_WorkGroupID.x;
+  uint d = gl_LocalInvocationID.x;
+
+  for (uint t = 0u; t < p.T; ++t) {
+    float cur = F32(p.x + uint64_t(t) * p.xStride * 4u).v[c];
     float acc = r0 * w.x + r1 * w.y + r2 * w.z + cur * w.w;
     if (p.dyn != 0) {
-      vec4 d = F4(p.dyn + (uint64_t(t) * p.dynHeads + head) * 16u).v[0];
-      acc += cur * d.x + r2 * d.y + r1 * d.z + r0 * d.w;
+      vec4 dv = F4(p.dyn + (uint64_t(t) * p.dynHeads + head) * 16u).v[0];
+      acc += cur * dv.x + r2 * dv.y + r1 * dv.z + r0 * dv.w;
     }
     float res = (cur + acc) * p.invDenom;
-    if (p.add_ != 0) res += F32(p.add_ + uint64_t(t) * p.C * 4).v[c];
-    F32(p.out_ + uint64_t(t) * p.C * 4).v[c] = res;
+    if (POST_OP == 0u) {
+      if (p.add_ != 0) res += F32(p.add_ + uint64_t(t) * p.C * 4u).v[c];
+      F32(p.out_ + uint64_t(t) * p.C * 4u).v[c] = res;
+    } else {
+      uint slot = t & 1u;
+      float ss = subgroupAdd(res * res);
+      if (subgroupElect()) red[slot][gl_SubgroupID] = ss;
+      barrier();
+      float tot = (red[slot][0] + red[slot][1]) + (red[slot][2] + red[slot][3]);
+      float sc = (POST_OP == 1u) ? (p.param / max(sqrt(tot), p.param))
+                                 : inversesqrt(tot / 128.0 + p.param);
+      F16(p.out_ + (uint64_t(kvh) * p.capacity + p.pos0 + t) * 256u).v[d] = float16_t(res * sc);
+    }
     r0 = r1;
     r1 = r2;
     r2 = cur;

@@ -30,16 +30,11 @@ uint splat_byte(uint b) {
   x |= x << 8;
   return x | (x << 16);
 }
-uint is8(uint u) { return ((u >> 3) & ~(u | (u >> 1) | (u >> 2))) & 0x01010101u; }
-uint shi4_bytes(uint u, uint rr, bool neg) {
-  uint v = (u << 4) & 0xF0F0F0F0u;
-  uint sum = ((v & 0x7F7F7F7Fu) + (rr & 0x7F7F7F7Fu)) ^ ((v ^ rr) & 0x80808080u);
-  if (neg) {
-    uint f = is8(u);
-    uint m = (f << 8) - f;
-    sum = (sum & ~m) | (0x80808080u & m);
-  }
-  return sum;
+uint shi4_quad(uint u, uint addHi, uint rnSplat, uint neg08) {
+  uint sum = (((u + addHi) & 0x0F0F0F0Fu) << 4) | rnSplat;
+  uint f8 = (u & ~((u + 0x07070707u) >> 1)) & neg08;
+  uint m = (f8 << 5) - (f8 >> 3);
+  return (sum & ~m) | (f8 << 4);
 }
 int weight_at(uint64_t row, uint c) {
   uint q = (uint(U8(p.w + row * (p.K / 2u)).v[c / 2u]) >> (4u * (c % 2u))) & 15u;
@@ -68,30 +63,86 @@ void main() {
   V4 C = V4(p.w + g * (p.K / 2u));
   U16 R = U16(p.corr + g * (p.K / 16u));
 
+  uint64_t a8CodesBase = p.a8 + uint64_t(base) * p.a8Stride + A8_CODES;
   int acc[MAX_T];
   [[unroll]] for (uint t = 0u; t < MAX_T; ++t) acc[t] = 0;
 
-  for (uint b = l; b < blocks; b += LANES) {
-    uvec4 cw = C.v[b];
-    uint rr = uint(R.v[b]);
-    uint wb[8];
-    [[unroll]] for (uint gi = 0u; gi < 4u; ++gi) {
-      uint word = cw[gi];
-      uint rn = (rr >> (4u * gi)) & 15u;
-      bool neg = rn >= 8u;
-      uint rrep = splat_byte(rn | (neg ? 0xF0u : 0u));
-      wb[gi * 2u + 0u] = shi4_bytes(spread(word), rrep, neg);
-      wb[gi * 2u + 1u] = shi4_bytes(spread(word >> 16u), rrep, neg);
-    }
-    for (uint t = 0u; t < cnt; ++t) {
-      uint64_t a8 = p.a8 + uint64_t(base + t) * p.a8Stride + A8_CODES;
-      V4 X4 = V4(a8);
+  if (cnt == 1u) {
+    V4 X4 = V4(a8CodesBase);
+    int a0 = 0;
+    for (uint b = l; b < blocks; b += LANES) {
+      uvec4 cw = C.v[b];
+      uint rr = uint(R.v[b]);
       uvec4 x0 = X4.v[b * 2u + 0u];
       uvec4 x1 = X4.v[b * 2u + 1u];
-      acc[t] += dotPacked4x8EXT(int(wb[0]), int(x0.x)) + dotPacked4x8EXT(int(wb[1]), int(x0.y)) +
-                dotPacked4x8EXT(int(wb[2]), int(x0.z)) + dotPacked4x8EXT(int(wb[3]), int(x0.w)) +
-                dotPacked4x8EXT(int(wb[4]), int(x1.x)) + dotPacked4x8EXT(int(wb[5]), int(x1.y)) +
-                dotPacked4x8EXT(int(wb[6]), int(x1.z)) + dotPacked4x8EXT(int(wb[7]), int(x1.w));
+      [[unroll]] for (uint gi = 0u; gi < 4u; ++gi) {
+        uint word = cw[gi];
+        uint rn = (rr >> (4u * gi)) & 15u;
+        uint negMask = 0u - (rn >> 3u);
+        uint addHi = 0x0F0F0F0Fu & negMask;
+        uint neg08 = 0x08080808u & negMask;
+        uint rnSplat = splat_byte(rn);
+        uint xa = (gi == 0u) ? x0.x : (gi == 1u) ? x0.z : (gi == 2u) ? x1.x : x1.z;
+        uint xb = (gi == 0u) ? x0.y : (gi == 1u) ? x0.w : (gi == 2u) ? x1.y : x1.w;
+        a0 += dotPacked4x8EXT(int(shi4_quad(spread(word), addHi, rnSplat, neg08)), int(xa)) +
+              dotPacked4x8EXT(int(shi4_quad(spread(word >> 16u), addHi, rnSplat, neg08)), int(xb));
+      }
+    }
+    acc[0] = a0;
+  } else if (cnt == 2u) {
+    V4 X4_0 = V4(a8CodesBase);
+    V4 X4_1 = V4(a8CodesBase + p.a8Stride);
+    int a0 = 0, a1 = 0;
+    for (uint b = l; b < blocks; b += LANES) {
+      uvec4 cw = C.v[b];
+      uint rr = uint(R.v[b]);
+      uvec4 x00 = X4_0.v[b * 2u + 0u], x01 = X4_0.v[b * 2u + 1u];
+      uvec4 x10 = X4_1.v[b * 2u + 0u], x11 = X4_1.v[b * 2u + 1u];
+      [[unroll]] for (uint gi = 0u; gi < 4u; ++gi) {
+        uint word = cw[gi];
+        uint rn = (rr >> (4u * gi)) & 15u;
+        uint negMask = 0u - (rn >> 3u);
+        uint addHi = 0x0F0F0F0Fu & negMask;
+        uint neg08 = 0x08080808u & negMask;
+        uint rnSplat = splat_byte(rn);
+        int wa = int(shi4_quad(spread(word), addHi, rnSplat, neg08));
+        int wb = int(shi4_quad(spread(word >> 16u), addHi, rnSplat, neg08));
+        uint x0a = (gi == 0u) ? x00.x : (gi == 1u) ? x00.z : (gi == 2u) ? x01.x : x01.z;
+        uint x0b = (gi == 0u) ? x00.y : (gi == 1u) ? x00.w : (gi == 2u) ? x01.y : x01.w;
+        uint x1a = (gi == 0u) ? x10.x : (gi == 1u) ? x10.z : (gi == 2u) ? x11.x : x11.z;
+        uint x1b = (gi == 0u) ? x10.y : (gi == 1u) ? x10.w : (gi == 2u) ? x11.y : x11.w;
+        a0 += dotPacked4x8EXT(wa, int(x0a)) + dotPacked4x8EXT(wb, int(x0b));
+        a1 += dotPacked4x8EXT(wa, int(x1a)) + dotPacked4x8EXT(wb, int(x1b));
+      }
+    }
+    acc[0] = a0;
+    acc[1] = a1;
+  } else {
+    for (uint b = l; b < blocks; b += LANES) {
+      uvec4 cw = C.v[b];
+      uint rr = uint(R.v[b]);
+      uint wb[8];
+      [[unroll]] for (uint gi = 0u; gi < 4u; ++gi) {
+        uint word = cw[gi];
+        uint rn = (rr >> (4u * gi)) & 15u;
+        uint negMask = 0u - (rn >> 3u);
+        uint addHi = 0x0F0F0F0Fu & negMask;
+        uint neg08 = 0x08080808u & negMask;
+        uint rnSplat = splat_byte(rn);
+        wb[gi * 2u + 0u] = shi4_quad(spread(word), addHi, rnSplat, neg08);
+        wb[gi * 2u + 1u] = shi4_quad(spread(word >> 16u), addHi, rnSplat, neg08);
+      }
+      uint64_t a8 = a8CodesBase;
+      for (uint t = 0u; t < cnt; ++t) {
+        V4 X4 = V4(a8);
+        uvec4 x0 = X4.v[b * 2u + 0u];
+        uvec4 x1 = X4.v[b * 2u + 1u];
+        acc[t] += dotPacked4x8EXT(int(wb[0]), int(x0.x)) + dotPacked4x8EXT(int(wb[1]), int(x0.y)) +
+                  dotPacked4x8EXT(int(wb[2]), int(x0.z)) + dotPacked4x8EXT(int(wb[3]), int(x0.w)) +
+                  dotPacked4x8EXT(int(wb[4]), int(x1.x)) + dotPacked4x8EXT(int(wb[5]), int(x1.y)) +
+                  dotPacked4x8EXT(int(wb[6]), int(x1.z)) + dotPacked4x8EXT(int(wb[7]), int(x1.w));
+        a8 += p.a8Stride;
+      }
     }
   }
 

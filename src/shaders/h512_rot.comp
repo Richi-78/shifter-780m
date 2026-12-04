@@ -9,6 +9,7 @@
 layout(local_size_x_id = 0) in;
 layout(constant_id = 1) const uint OUT_FP16 = 0;
 layout(constant_id = 2) const uint HAD_BLOCK = 512;
+layout(constant_id = 3) const uint IN_FP16 = 0;
 
 layout(push_constant, scalar) uniform P {
   uint64_t x, signs, y;
@@ -20,14 +21,22 @@ void main() {
   uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
   const uint C = (HAD_BLOCK == 128u) ? 1u : 4u;
   F4 X4 = F4(p.x + uint64_t(tok) * p.K * 4);
+  V2U X2 = V2U(p.x + uint64_t(tok) * p.K * 2);
   V2U S2 = V2U(p.signs);
   const float norm = inversesqrt(float(HAD_BLOCK));
   vec4 v[4];
   [[unroll]] for (uint c = 0; c < C; ++c) {
     uint qidx = sg * (32u * C) + c * 32u + lane;
     uvec2 s = S2.v[qidx];
-    v[c] = X4.v[qidx] * vec4(uintBitsToFloat(s.x << 16), uintBitsToFloat(s.x & 0xFFFF0000u),
-                             uintBitsToFloat(s.y << 16), uintBitsToFloat(s.y & 0xFFFF0000u));
+    vec4 xv;
+    if (IN_FP16 != 0u) {
+      uvec2 xp = X2.v[qidx];
+      xv = vec4(unpackHalf2x16(xp.x), unpackHalf2x16(xp.y));
+    } else {
+      xv = X4.v[qidx];
+    }
+    v[c] = xv * vec4(uintBitsToFloat(s.x << 16), uintBitsToFloat(s.x & 0xFFFF0000u),
+                     uintBitsToFloat(s.y << 16), uintBitsToFloat(s.y & 0xFFFF0000u));
   }
   [[unroll]] for (uint c = 0; c < C; ++c) {
     float a0 = v[c].x + v[c].y, a1 = v[c].x - v[c].y;

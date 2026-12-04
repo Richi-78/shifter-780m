@@ -3,10 +3,15 @@
 // Grid: (C / 128), local_size_x = 128.
 #include "common.glsl"
 layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint IN_FP16 = 0;
 layout(push_constant, scalar) uniform P {
   uint64_t x, ring, histOut;
   uint C, T, xStride, histStride;
 } p;
+float load_x(uint idx, uint c) {
+  return (IN_FP16 != 0u) ? float(F16(p.x + uint64_t(idx) * p.xStride * 2u).v[c])
+                         : F32(p.x + uint64_t(idx) * p.xStride * 4u).v[c];
+}
 void main() {
   uint c = gl_GlobalInvocationID.x;
   if (c >= p.C) return;
@@ -14,7 +19,7 @@ void main() {
   float r0 = Ring.v[0u * p.C + c], r1 = Ring.v[1u * p.C + c], r2 = Ring.v[2u * p.C + c];
   if (p.histOut != 0u) {
     for (uint t = 0u; t < p.T; ++t) {
-      float cur = F32(p.x + uint64_t(t) * p.xStride * 4u).v[c];
+      float cur = load_x(t, c);
       r0 = r1;
       r1 = r2;
       r2 = cur;
@@ -26,9 +31,9 @@ void main() {
     return;
   }
   int i0 = int(p.T) - 3, i1 = int(p.T) - 2, i2 = int(p.T) - 1;
-  float n0 = i0 >= 0 ? F32(p.x + uint64_t(i0) * p.xStride * 4u).v[c] : (i0 == -1 ? r2 : i0 == -2 ? r1 : r0);
-  float n1 = i1 >= 0 ? F32(p.x + uint64_t(i1) * p.xStride * 4u).v[c] : (i1 == -1 ? r2 : i1 == -2 ? r1 : r0);
-  float n2 = i2 >= 0 ? F32(p.x + uint64_t(i2) * p.xStride * 4u).v[c] : (i2 == -1 ? r2 : i2 == -2 ? r1 : r0);
+  float n0 = i0 >= 0 ? load_x(uint(i0), c) : (i0 == -1 ? r2 : i0 == -2 ? r1 : r0);
+  float n1 = i1 >= 0 ? load_x(uint(i1), c) : (i1 == -1 ? r2 : i1 == -2 ? r1 : r0);
+  float n2 = i2 >= 0 ? load_x(uint(i2), c) : (i2 == -1 ? r2 : i2 == -2 ? r1 : r0);
   Ring.v[0u * p.C + c] = n0;
   Ring.v[1u * p.C + c] = n1;
   Ring.v[2u * p.C + c] = n2;

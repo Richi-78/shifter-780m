@@ -10,6 +10,7 @@
 
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -175,7 +176,7 @@ private:
   std::vector<float> inkling_step(uint32_t token, int stopAfter);
   void inkling_prefill(const std::vector<uint32_t> &ids);
   void inkling_dense_proj(const std::string &weight, uint64_t in, uint32_t T, uint64_t y,
-                          bool useGemm, uint32_t K, uint32_t N, bool f32W);
+                          bool useGemm, uint32_t K, uint32_t N, bool f32W, bool inFp16 = false);
   void inkling_quant_linear(const std::string &weight, uint64_t in, uint32_t T, uint64_t y,
                             bool batchMode);
   void U32Set(uint32_t expert);
@@ -203,6 +204,7 @@ private:
   std::map<std::string, void *> scaleMapHsa_;
 #endif
   std::map<std::string, vk::Buffer> scaleMaps_; // expert -> input-scale row
+  std::set<std::string> unitInScale_;           // weights verified to have unit inputScale & unrotated
   vk::Buffer scratch_, state_, kv_, io_, batch_;
   vk::Buffer mtpShortlist_, mtpHeadCore_, mtpHeadScale_, mtpArgmaxBuf_;
   vk::Buffer specState_, specGdnQkv_, specGdnAb_, specHiddens_, specTaps_;
