@@ -4,11 +4,13 @@
 #include "checkpoint.hpp"
 #include "dspark.hpp"
 #include "ple.hpp"
+#include "vision.hpp"
 #ifdef WITH_HSA
 #include "hsa_rt.hpp"
 #endif
 #include "vk.hpp"
 
+#include <array>
 #include <functional>
 #include <map>
 #include <memory>
@@ -34,6 +36,13 @@ struct Options {
   bool mtpVocabSet = false;
   std::filesystem::path draft;  // optional DSpark draft GGUF for Inkling-2-Mini
   std::filesystem::path engram; // optional PLE engram GGUF for Qwen4-35B-A3B
+  std::filesystem::path mmproj; // optional vision mmproj GGUF for Qwen4-35B-A3B
+};
+
+struct ImageSpan {
+  uint32_t tokenOffset = 0; // start offset in prefill token ids
+  uint32_t nx = 0, ny = 0;  // merged visual grid dimensions
+  std::vector<float> emb;   // [nx * ny * hidden] FP32 from VisionModel
 };
 
 class Model {
@@ -53,6 +62,9 @@ public:
   bool save_snapshot(uint32_t slot, const std::filesystem::path &path);
   bool load_snapshot(uint32_t slot, const std::filesystem::path &path);
   void prefill(const std::vector<uint32_t> &ids);
+  void prefill_multimodal(const std::vector<uint32_t> &ids, const std::vector<ImageSpan> &images);
+  VisionModel *vision() { return vision_.get(); }
+  bool vision_enabled() const { return vision_ != nullptr; }
   using ProgressFn = std::function<void(uint32_t doneTokens, uint32_t totalTokens)>;
   void set_progress_cb(ProgressFn cb) { progressCb_ = std::move(cb); }
   // Prefill `ids`, returning log p(targets[i] | ids[0..i]) for every position.
@@ -214,7 +226,7 @@ private:
   void qwen4_mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useChainHidden,
                                bool useShortlist, bool gpuArgmax);
   std::vector<float> qwen4_step(uint32_t token, int stopAfter);
-  void qwen4_prefill(const std::vector<uint32_t> &ids);
+  void qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<ImageSpan> *images = nullptr);
   void qwen4_verify_forward(const std::vector<uint32_t> &tokens,
                             std::vector<std::vector<float>> &outLogits);
   void qwen4_verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
@@ -252,6 +264,7 @@ private:
   std::vector<uint32_t> mtpVocabIds_;
   std::unique_ptr<DsparkEngine> dspark_;
   std::unique_ptr<ple::EngramTable> pleTable_;
+  std::unique_ptr<VisionModel> vision_;
   bool isInkling_ = false;
   bool isQwen4_ = false;
   uint32_t inkSlots_ = 0;
@@ -259,7 +272,10 @@ private:
   uint64_t pleRingOff_ = 0;
   int32_t pleTokenRing_[2] = {-1, -1};
   int32_t mtpPleRing_[2] = {-1, -1};
-  vk::Buffer qsaRawK_, qsaPooledK_, specPleNorm_;
+  vk::Buffer qsaRawK_, qsaPooledK_, specPleNorm_, ropePosBuf_;
+  bool mropeActive_ = false;
+  int32_t ropeDelta_ = 0;
+  std::vector<std::array<uint32_t, 4>> ropeCoords_;
   uint32_t qsaCommitted_ = 0;
   uint32_t kvElemBytes_ = 512;
   bool mtpEnabled_ = false;
@@ -292,6 +308,9 @@ private:
     uint32_t pos = 0;
     bool hasKv = false;
     int32_t pleTokenRing[2] = {-1, -1};
+    bool mropeActive = false;
+    int32_t ropeDelta = 0;
+    std::vector<std::array<uint32_t, 4>> ropeCoords;
     std::vector<float> logits;
     std::vector<float> lastHidden;
     bool valid = false;

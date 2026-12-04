@@ -12,6 +12,9 @@ layout(push_constant, scalar) uniform P {
   uint64_t rawK, kNorm, pooledK;
   uint firstPool, rot;
   float eps, theta;
+  uint64_t ropePosBuf;
+  int ropeOffset;
+  uint ropeBufBase;
 } p;
 
 shared float red[4];
@@ -37,8 +40,9 @@ void main() {
   uint half_ = p.rot >> 1;
   if (d < p.rot) {
     uint i = d % half_;
+    uint rpos = rope_pos_coord(i, firstPos, p.ropePosBuf, p.ropeOffset, p.ropeBufBase);
     float freq = pow(p.theta, -2.0 * float(i) / float(p.rot));
-    float ang = float(firstPos) * freq;
+    float ang = float(rpos) * freq;
     float c = cos(ang), sn = sin(ang);
     a = (d < half_) ? (vals[d] * c - vals[d + half_] * sn)
                     : (vals[d] * c + vals[d - half_] * sn);

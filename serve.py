@@ -12,14 +12,18 @@ ones embedded in the checkpoint. One request runs at a time; the engine keeps
 the last prompt's state, so a follow-up turn only prefills its new tokens.
 """
 import argparse
+import base64
 import hashlib
+import io
 import json
+import math
 import os
 import re
 import subprocess
 import sys
 import threading
 import time
+import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -29,6 +33,9 @@ import sqref  # noqa: E402  (GGUF + embedded resources)
 HERE = os.path.dirname(os.path.abspath(__file__))
 QWEN_EOS = (248046, 248044)     # <|im_end|>, <|endoftext|>
 INKLING_EOS = (200006, 199999)  # <|content_model_end_sampling|>, <|endoftext|>
+QWEN4_IMAGE_TOKEN_ID = 248056   # <|image_pad|>
+DEFAULT_IMAGE_MIN_PIXELS = 65536
+DEFAULT_IMAGE_MAX_TOKENS = 4096
 
 
 PIN_SLOTS = 2          # full KV+state slots in GPU VRAM for reusable system+tools prefixes
@@ -61,12 +68,14 @@ def prefix_key(model_fp, tokens):
 class Engine:
     """The C++ worker process and the token sequence its state holds."""
 
-    def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", spec_k=3, mtp_vocab=65536, eos=QWEN_EOS):
+    def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", mmproj="", spec_k=3, mtp_vocab=65536, eos=QWEN_EOS):
         cmd = [engine, "--model", model, "--serve", "--capacity", str(capacity)]
         if draft:
             cmd += ["--draft", draft]
         if engram:
             cmd += ["--engram", engram]
+        if mmproj:
+            cmd += ["--mmproj", mmproj]
         if spec_k > 0:
             cmd += ["--spec-k", str(spec_k), "--mtp-vocab", str(mtp_vocab)]
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
@@ -75,12 +84,15 @@ class Engine:
             raise RuntimeError(f"engine failed to start: {hello}")
         self.capacity = hello["capacity"]
         self.spec_k = int(hello.get("spec_k", 0))
+        self.vision = bool(hello.get("vision", False))
         self.eos = tuple(eos)
         self.model_fp = model_fingerprint(model)
         if draft:
             self.model_fp = hashlib.sha256((self.model_fp + ":" + model_fingerprint(draft)).encode()).hexdigest()[:32]
         if engram:
             self.model_fp = hashlib.sha256((self.model_fp + ":" + model_fingerprint(engram)).encode()).hexdigest()[:32]
+        if mmproj:
+            self.model_fp = hashlib.sha256((self.model_fp + ":" + model_fingerprint(mmproj)).encode()).hexdigest()[:32]
         self.cache_dir = cache_dir or ""
         self.tokens = []      # sequence the engine state has consumed
         self.active = {}      # slot -> tokens strictly along the current valid KV prefix
@@ -222,7 +234,7 @@ class Engine:
             del self.disk_pins[key]
 
     def _save_pin_to_disk(self, slot, tokens, key):
-        if not self.cache_dir:
+        if not self.cache_dir or not all(isinstance(t, int) for t in tokens):
             return
         try:
             os.makedirs(self.cache_dir, exist_ok=True)
@@ -295,7 +307,34 @@ class Engine:
             else:
                 self.disk_pins.pop(key, None)
 
-    def prepare(self, prompt, split=None, sys_split=None, query_split=None, progress_cb=None):
+    @staticmethod
+    def _raw_ids(toks):
+        return [t[0] if isinstance(t, tuple) else t for t in toks]
+
+    @staticmethod
+    def _slice_images(images, start, end):
+        if not images:
+            return []
+        out = []
+        for im in images:
+            s0 = im["offset"]
+            s1 = s0 + im["n_vis"]
+            if s1 <= start or s0 >= end:
+                continue
+            if s0 < start or s1 > end:
+                raise RuntimeError("image span cannot cross feed chunk boundary")
+            out.append({"offset": s0 - start, "width": im["width"],
+                        "height": im["height"], "rgb_b64": im["rgb_b64"]})
+        return out
+
+    def _feed_slice(self, prompt_keys, start, end, images=None):
+        ids = self._raw_ids(prompt_keys[start:end])
+        imgs = self._slice_images(images, start, end)
+        if imgs:
+            return self.call(op="feed", ids=ids, images=imgs)
+        return self.call(op="feed", ids=ids)
+
+    def prepare(self, prompt, split=None, sys_split=None, query_split=None, progress_cb=None, images=None):
         """Bring the engine to the state after `prompt`; return tokens prefilled.
 
         Uses four cache tiers:
@@ -376,15 +415,19 @@ class Engine:
             self.last_cache = "miss"
 
         # Ordered checkpoints to capture while advancing from `done` to `len(prompt)`.
+        def crosses_image(pos):
+            return any(im["offset"] < pos < im["offset"] + im["n_vis"] for im in (images or ()))
+
         checkpoints = {}
-        if sys_split and done < sys_split < len(prompt):
+        if sys_split and done < sys_split < len(prompt) and not crosses_image(sys_split):
             if PIN_MIN_TOKENS <= sys_split <= PIN_MAX_TOKENS:
                 checkpoints[sys_split] = "pin"
             elif sys_split >= 64:
                 checkpoints[sys_split] = "active_sys"
-        if query_split and done < query_split < len(prompt) and query_split not in checkpoints:
+        if (query_split and done < query_split < len(prompt)
+                and query_split not in checkpoints and not crosses_image(query_split)):
             checkpoints[query_split] = "active_query"
-        if done < split <= len(prompt) and split not in checkpoints:
+        if done < split <= len(prompt) and split not in checkpoints and not crosses_image(split):
             checkpoints[split] = "active_split"
 
         fed = 0
@@ -394,7 +437,7 @@ class Engine:
             for pos in sorted(checkpoints):
                 kind = checkpoints[pos]
                 if done < pos:
-                    self.call(op="feed", ids=prompt[done:pos])
+                    self._feed_slice(prompt, done, pos, images=images)
                     fed += pos - done
                     self._progress_ctx["base"] = fed
                     done = pos
@@ -416,7 +459,7 @@ class Engine:
                     self.active[ACTIVE_SPLIT_SLOT] = list(prompt[:done])
 
             if done < len(prompt):
-                self.call(op="feed", ids=prompt[done:])
+                self._feed_slice(prompt, done, len(prompt), images=images)
                 fed += len(prompt) - done
             completed = True
         finally:
@@ -424,7 +467,7 @@ class Engine:
         self.tokens = list(prompt)
         return fed
 
-    def run_ephemeral(self, prompt, max_tokens, sampling, allow_spec=True, progress_cb=None):
+    def run_ephemeral(self, prompt, max_tokens, sampling, allow_spec=True, progress_cb=None, images=None):
         """Run a one-shot utility request (e.g. session title) without caching it
         or clobbering the active conversation or pinned system prompts."""
         if len(prompt) >= self.capacity:
@@ -442,7 +485,7 @@ class Engine:
             completed = False
             self._start_progress(len(prompt), 0, self.last_cache, progress_cb=progress_cb)
             try:
-                self.call(op="feed", ids=prompt)
+                self._feed_slice(prompt, 0, len(prompt), images=images)
                 completed = True
             finally:
                 self._finish_progress(completed=completed)
@@ -556,6 +599,72 @@ def is_ephemeral_request(body):
         or "output only a thread title" in text
         or ("generate a" in text and "title" in text and len(text) < 4000)
     )
+
+
+def find_mmproj_file(model_path):
+    d = os.path.dirname(os.path.abspath(model_path))
+    for cand in ("mmproj-F16.gguf", "mmproj-BF16.gguf"):
+        p = os.path.join(d, cand)
+        if os.path.isfile(p):
+            return p
+    return ""
+
+
+def smart_resize_image(w, h, factor=32, min_pixels=DEFAULT_IMAGE_MIN_PIXELS, max_pixels=DEFAULT_IMAGE_MAX_TOKENS * 1024):
+    if w <= 0 or h <= 0:
+        raise ValueError("image dimensions must be positive")
+    h_bar = max(factor, round(h / factor) * factor)
+    w_bar = max(factor, round(w / factor) * factor)
+    if h_bar * w_bar > max_pixels:
+        beta = math.sqrt((h * w) / max_pixels)
+        h_bar = max(factor, math.floor(h / beta / factor) * factor)
+        w_bar = max(factor, math.floor(w / beta / factor) * factor)
+    elif h_bar * w_bar < min_pixels:
+        beta = math.sqrt(min_pixels / (h * w))
+        h_bar = max(factor, math.ceil(h * beta / factor) * factor)
+        w_bar = max(factor, math.ceil(w * beta / factor) * factor)
+    return w_bar, h_bar
+
+
+def fetch_image_bytes(url, allow_local=False):
+    if url.startswith("data:"):
+        hdr, sep, payload = url.partition(",")
+        if not sep:
+            raise ValueError("invalid data: image URL")
+        if ";base64" in hdr.lower():
+            return base64.b64decode(payload)
+        raise ValueError("only base64 data: image URLs are supported")
+    if url.startswith(("http://", "https://")):
+        req = urllib.request.Request(url, headers={"User-Agent": "shifter-780m/1.0"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            data = r.read(64 * 1024 * 1024 + 1)
+        if len(data) > 64 * 1024 * 1024:
+            raise ValueError("remote image exceeds 64 MiB limit")
+        return data
+    if allow_local and (url.startswith("file://") or os.path.isfile(url)):
+        path = url[7:] if url.startswith("file://") else url
+        with open(path, "rb") as f:
+            return f.read()
+    raise ValueError(f"unsupported image URL scheme: {url[:32]!r}")
+
+
+def _extract_image_url(part):
+    if part.get("type") == "image_url":
+        iu = part.get("image_url")
+        if isinstance(iu, dict):
+            u = iu.get("url")
+            if isinstance(u, str) and u:
+                return u
+        elif isinstance(iu, str) and iu:
+            return iu
+    elif part.get("type") == "image":
+        for k in ("image", "image_url", "url"):
+            v = part.get(k)
+            if isinstance(v, str) and v:
+                return v
+            if isinstance(v, dict) and isinstance(v.get("url"), str) and v["url"]:
+                return v["url"]
+    raise ValueError("image content part missing valid URL")
 
 
 def normalize_messages(messages):
@@ -800,8 +909,18 @@ class Model:
         self.preserve_thinking = not args.no_preserve_thinking
         spec_k = (7 if args.draft else 3) if args.spec_k is None else args.spec_k
         mtp_vocab = (0 if args.draft else 65536) if args.mtp_vocab is None else args.mtp_vocab
+        mmproj = (args.mmproj or "").strip()
+        if mmproj.lower() in ("none", "off", "false"):
+            mmproj = ""
+        elif not mmproj and self.is_qwen4:
+            mmproj = find_mmproj_file(args.model)
+        self.allow_local_images = args.host in ("127.0.0.1", "localhost", "::1")
+        self.image_max_pixels = max(DEFAULT_IMAGE_MIN_PIXELS, int(args.image_max_tokens) * 1024)
+        self._img_cache = {}
+        self._img_lock = threading.Lock()
         self.engine = Engine(args.model, args.capacity, args.engine, cache_dir=args.cache_dir,
-                             draft=args.draft, engram=args.engram, spec_k=spec_k, mtp_vocab=mtp_vocab, eos=self.eos)
+                             draft=args.draft, engram=args.engram, mmproj=mmproj,
+                             spec_k=spec_k, mtp_vocab=mtp_vocab, eos=self.eos)
         del g
 
     def template_kwargs(self, body, ephemeral=False):
@@ -923,17 +1042,106 @@ class Model:
             kwargs["enable_thinking"] = as_bool(kwargs["enable_thinking"], "enable_thinking")
         return kwargs
 
-    def render(self, body, ephemeral=False):
+    def _prep_image(self, url):
+        raw = fetch_image_bytes(url, allow_local=self.allow_local_images)
+        key = hashlib.sha256(raw).hexdigest()[:24] + f":{self.image_max_pixels}"
+        with self._img_lock:
+            hit = self._img_cache.get(key)
+            if hit is not None:
+                return hit
+        from PIL import Image, ImageOps
+        with Image.open(io.BytesIO(raw)) as im:
+            im = ImageOps.exif_transpose(im).convert("RGB")
+            w_bar, h_bar = smart_resize_image(im.width, im.height, factor=32,
+                                              min_pixels=DEFAULT_IMAGE_MIN_PIXELS,
+                                              max_pixels=self.image_max_pixels)
+            if (w_bar, h_bar) != (im.width, im.height):
+                im = im.resize((w_bar, h_bar), Image.Resampling.BICUBIC)
+            rgb_bytes = im.tobytes()
+        nx, ny = w_bar // 32, h_bar // 32
+        img_hash = hashlib.sha256(rgb_bytes).hexdigest()[:16] + f":{nx}x{ny}"
+        rec = {
+            "width": w_bar,
+            "height": h_bar,
+            "nx": nx,
+            "ny": ny,
+            "n_vis": nx * ny,
+            "hash": img_hash,
+            "rgb_b64": base64.b64encode(rgb_bytes).decode("ascii"),
+        }
+        with self._img_lock:
+            if len(self._img_cache) >= 32:
+                self._img_cache.pop(next(iter(self._img_cache)))
+            self._img_cache[key] = rec
+        return rec
+
+    def _substitute_images(self, msgs):
+        """Replace image parts with unique sentinels so Jinja preserves order cleanly."""
+        uid = uuid.uuid4().hex[:12]
+        sentinels = {}
+        out = []
+        idx = 0
+        for m in msgs:
+            c = m.get("content")
+            if isinstance(c, list):
+                new_parts = []
+                changed = False
+                for part in c:
+                    if isinstance(part, dict) and part.get("type") in ("image", "image_url"):
+                        if not self.is_qwen4 or not self.engine.vision:
+                            raise ValueError("image inputs require a Qwen4 model loaded with --mmproj")
+                        url = _extract_image_url(part)
+                        info = self._prep_image(url)
+                        tag = f"__SHIFTER_IMG_{uid}_{idx}__"
+                        idx += 1
+                        sentinels[tag] = info
+                        new_parts.append({"type": "text", "text": f"<|vision_start|>{tag}<|vision_end|>"})
+                        changed = True
+                    else:
+                        new_parts.append(part)
+                if changed:
+                    m2 = dict(m)
+                    m2["content"] = new_parts
+                    out.append(m2)
+                    continue
+            out.append(m)
+        return out, sentinels
+
+    def _encode_with_sentinels(self, text, sentinels):
+        if not sentinels:
+            return self.tok.encode(text, add_special_tokens=False).ids, []
+        pat = re.compile("|".join(re.escape(k) for k in sentinels))
+        keys = []
+        spans = []
+        pos = 0
+        for m in pat.finditer(text):
+            if m.start() > pos:
+                keys.extend(self.tok.encode(text[pos:m.start()], add_special_tokens=False).ids)
+            info = sentinels[m.group(0)]
+            spans.append({"offset": len(keys), **info})
+            keys.extend([(QWEN4_IMAGE_TOKEN_ID, info["hash"])] * info["n_vis"])
+            pos = m.end()
+        if pos < len(text):
+            keys.extend(self.tok.encode(text[pos:], add_special_tokens=False).ids)
+        return keys, spans
+
+    def prepare_chat(self, body, ephemeral=False):
         tkw = self.template_kwargs(body, ephemeral=ephemeral)
         preserve = tkw.pop("preserve_thinking", True) if self.is_inkling else True
         msgs = normalize_messages(body["messages"])
         if self.is_inkling and not preserve:
             msgs = [{k: v for k, v in m.items() if k != "reasoning_content"} if m.get("role") == "assistant" else m
                     for m in msgs]
-        out = self.template.render(messages=msgs, tools=body.get("tools"), add_generation_prompt=True, **tkw)
+        msgs_sub, sentinels = self._substitute_images(msgs)
+        prompt = self.template.render(messages=msgs_sub, tools=body.get("tools"), add_generation_prompt=True, **tkw)
         if self.is_inkling and not body.get("tools") and tkw.get("reasoning_effort") in (0.0, "none"):
-            out += "<|message_model|><|content_text|>"
-        return out
+            prompt += "<|message_model|><|content_text|>"
+        keys, spans = self._encode_with_sentinels(prompt, sentinels)
+        return prompt, keys, spans, (msgs_sub, sentinels)
+
+    def render(self, body, ephemeral=False):
+        prompt, _, _, _ = self.prepare_chat(body, ephemeral=ephemeral)
+        return prompt
 
     def sampling(self, body):
         def num(key, default, cast=float):
@@ -958,9 +1166,13 @@ class Model:
             s["seed"] = int(body["seed"])
         return s
 
-    def compute_splits(self, body, ids):
+    def compute_splits(self, body, ids, prep_ctx=None):
         """Return (split, sys_split, query_split) token boundaries for prefix caching."""
-        msgs = normalize_messages(body["messages"])
+        if prep_ctx is not None:
+            msgs, sentinels = prep_ctx
+        else:
+            msgs = normalize_messages(body["messages"])
+            sentinels = {}
         tools = body.get("tools")
         kwargs = self.template_kwargs(body)
         preserve = kwargs.pop("preserve_thinking", True) if self.is_inkling else True
@@ -971,7 +1183,7 @@ class Model:
         split = None
         try:
             base = self.template.render(messages=msgs, tools=tools, add_generation_prompt=False, **kwargs)
-            b = self.tok.encode(base, add_special_tokens=False).ids
+            b, _ = self._encode_with_sentinels(base, sentinels)
             if len(b) < len(ids) and ids[:len(b)] == b:
                 split = len(b)
             elif self.is_inkling and len(b) == len(ids):
@@ -993,7 +1205,7 @@ class Model:
                 marker = ("<|message_user|><|content_text|>" if self.is_inkling else "<|im_start|>user\n") + sentinel
                 idx = probe.rfind(marker)
                 if idx > 0:
-                    s = self.tok.encode(probe[:idx], add_special_tokens=False).ids
+                    s, _ = self._encode_with_sentinels(probe[:idx], sentinels)
                     if 0 < len(s) < len(ids) and ids[:len(s)] == s:
                         sys_split = len(s)
         except Exception:
@@ -1012,7 +1224,7 @@ class Model:
             if 0 <= last_q < len(msgs) - 1:
                 q_str = self.template.render(messages=msgs[:last_q + 1], tools=tools,
                                              add_generation_prompt=False, **kwargs)
-                q = self.tok.encode(q_str, add_special_tokens=False).ids
+                q, _ = self._encode_with_sentinels(q_str, sentinels)
                 if 0 < len(q) < len(ids) and ids[:len(q)] == q:
                     query_split = len(q)
         except Exception:
@@ -1021,7 +1233,7 @@ class Model:
         return split, sys_split, query_split
 
     def run(self, prompt_ids, body, split=None, sys_split=None, query_split=None, ephemeral=False,
-            skip_special_tokens=None, on_progress=None):
+            skip_special_tokens=None, on_progress=None, images=None):
         """Yield (delta_text, finish) pieces; holds the engine lock throughout."""
         if skip_special_tokens is None:
             skip_special_tokens = not (self.is_inkling or self.is_qwen4)
@@ -1036,11 +1248,11 @@ class Model:
             if ephemeral:
                 fed = len(prompt_ids)
                 gen = e.run_ephemeral(prompt_ids, limit, self.sampling(body),
-                                      allow_spec=not stops, progress_cb=on_progress)
+                                      allow_spec=not stops, progress_cb=on_progress, images=images)
                 t1 = None
             else:
                 fed = e.prepare(prompt_ids, split=split, sys_split=sys_split,
-                                query_split=query_split, progress_cb=on_progress)
+                                query_split=query_split, progress_cb=on_progress, images=images)
                 t1 = time.time()
                 gen = e.generate(limit, self.sampling(body), allow_spec=not stops)
             out, text, finish = [], "", "length"
@@ -1145,9 +1357,8 @@ class Handler(BaseHTTPRequestHandler):
     def chat(self, body):
         m = self.model
         ephemeral = is_ephemeral_request(body)
-        prompt = m.render(body, ephemeral=ephemeral)
+        prompt, ids, images, prep_ctx = m.prepare_chat(body, ephemeral=ephemeral)
         thinking = prompt.endswith(("<think>\n", "<think>"))
-        ids = m.tok.encode(prompt, add_special_tokens=False).ids
         cid, created = "chatcmpl-" + uuid.uuid4().hex, int(time.time())
         base = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": m.name}
         stream = bool(body.get("stream"))
@@ -1168,12 +1379,13 @@ class Handler(BaseHTTPRequestHandler):
         if ephemeral:
             split = sys_split = query_split = None
         else:
-            split, sys_split, query_split = m.compute_splits(body, ids)
+            split, sys_split, query_split = m.compute_splits(body, ids, prep_ctx=prep_ctx)
         if m.is_inkling:
             init_mode = "text" if prompt.endswith("<|message_model|><|content_text|>") else "idle"
             ip = InklingParser(initial_mode=init_mode)
             for delta, fin in m.run(ids, body, split=split, sys_split=sys_split,
-                                    query_split=query_split, ephemeral=ephemeral, on_progress=on_progress):
+                                    query_split=query_split, ephemeral=ephemeral,
+                                    on_progress=on_progress, images=images):
                 if fin:
                     finish = fin
                 if delta:
@@ -1210,7 +1422,8 @@ class Handler(BaseHTTPRequestHandler):
                                  "choices": [{"index": 0, "message": msg, "finish_reason": finish}], "usage": usage})
             return
         for delta, fin in m.run(ids, body, split=split, sys_split=sys_split,
-                                query_split=query_split, ephemeral=ephemeral, on_progress=on_progress):
+                                query_split=query_split, ephemeral=ephemeral,
+                                on_progress=on_progress, images=images):
             text += delta
             if fin:
                 finish = fin
@@ -1305,6 +1518,10 @@ def main():
                     help="Optional DSpark drafter GGUF (e.g. models/inkling2/Inkling-2-Mini-DSpark.gguf)")
     ap.add_argument("--engram", default="",
                     help="Optional PLE engram GGUF for Qwen4 (auto-detected next to --model if omitted)")
+    ap.add_argument("--mmproj", default="",
+                    help="Optional vision mmproj GGUF for Qwen4 (auto-detected next to --model; pass 'none' to disable)")
+    ap.add_argument("--image-max-tokens", type=int, default=DEFAULT_IMAGE_MAX_TOKENS,
+                    help="Max visual tokens per image before resizing (default: 4096)")
     ap.add_argument("--engine", default=os.path.join(HERE, "build/engine"))
     ap.add_argument("--name", default=None,
                     help="Model id reported by /v1/models (default: inferred from checkpoint)")

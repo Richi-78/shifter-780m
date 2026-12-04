@@ -27,6 +27,42 @@ namespace eng {
 
 using json = nlohmann::json;
 
+static std::vector<uint8_t> decode_b64(const std::string &in) {
+  static const int8_t T[256] = {
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+      52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+      -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+      15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+      -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+      41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+  };
+  std::vector<uint8_t> out;
+  out.reserve((in.size() / 4) * 3);
+  uint32_t val = 0;
+  int bits = -8;
+  for (unsigned char c : in) {
+    int d = T[c];
+    if (d < 0) continue;
+    val = (val << 6) | uint32_t(d);
+    bits += 6;
+    if (bits >= 0) {
+      out.push_back(uint8_t((val >> bits) & 0xFFu));
+      bits -= 8;
+    }
+  }
+  return out;
+}
+
 static void reply(const json &j) {
   std::string s = j.dump();
   std::fwrite(s.data(), 1, s.size(), stdout);
@@ -41,7 +77,7 @@ int serve_stdio(Model &m) {
   std::unordered_set<uint32_t> stop, seen;
   std::optional<uint32_t> pendingTok;
   reply({{"ready", true}, {"vocab", m.config().vocab}, {"capacity", m.capacity()},
-         {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()}});
+         {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()}, {"vision", m.vision_enabled()}});
   while (std::getline(std::cin, line)) {
     if (line.empty())
       continue;
@@ -50,7 +86,8 @@ int serve_stdio(Model &m) {
       std::string op = r.value("op", "");
       if (op == "info") {
         reply({{"vocab", m.config().vocab}, {"capacity", m.capacity()},
-               {"pos", m.position()}, {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()}});
+               {"pos", m.position()}, {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()},
+               {"vision", m.vision_enabled()}});
       } else if (op == "reset") {
         m.reset();
         pendingTok.reset();
@@ -88,7 +125,28 @@ int serve_stdio(Model &m) {
             lastEmit = now;
           }
         });
-        m.prefill(ids);
+        if (r.contains("images") && r["images"].is_array() && !r["images"].empty()) {
+          if (!m.vision_enabled() || !m.vision())
+            throw std::runtime_error("feed with images requires --mmproj");
+          std::vector<ImageSpan> spans;
+          const uint32_t factor = m.vision()->patch_size() * m.vision()->spatial_merge();
+          for (const auto &im : r["images"]) {
+            ImageSpan spn;
+            spn.tokenOffset = im.at("offset").get<uint32_t>();
+            uint32_t w = im.at("width").get<uint32_t>();
+            uint32_t h = im.at("height").get<uint32_t>();
+            std::vector<uint8_t> rgb = decode_b64(im.at("rgb_b64").get<std::string>());
+            if (rgb.size() != size_t(w) * h * 3u)
+              throw std::runtime_error("image rgb_b64 byte length mismatch");
+            spn.nx = w / factor;
+            spn.ny = h / factor;
+            m.vision()->encode_rgb_u8(rgb.data(), w, h, spn.emb);
+            spans.push_back(std::move(spn));
+          }
+          m.prefill_multimodal(ids, spans);
+        } else {
+          m.prefill(ids);
+        }
         double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         if (auto tm = m.last_timing(); !tm.empty()) {
           std::fprintf(stderr, "feed %zu tokens @%u: %.1f ms wall\n", ids.size(),

@@ -20,7 +20,7 @@ struct QuantPush { uint64_t x, signs, scaleIn, sel, scaleMap, tok, out; uint32_t
 struct GemmPush { uint64_t w, a8, scaleOut, y, cnt, off, corr, tiles; uint32_t K, rows, rowsPerExpert, rowBase, T, ldy, yCol, wuStride, wuRow0; };
 struct NormPush { uint64_t x, w, y, gate; uint32_t n, offset; float eps; };
 struct Bf16Push { uint64_t w, x, y; uint32_t K, rows; };
-struct PrepPush { uint64_t x, qnorm, knorm, q, kcache, vcache, qh; uint32_t nh, nkv, pos0, capacity, rot, xStride; float eps, theta; };
+struct PrepPush { uint64_t x, qnorm, knorm, q, kcache, vcache, qh; uint32_t nh, nkv, pos0, capacity, rot, xStride; float eps, theta; uint64_t ropePosBuf = 0; int32_t ropeOffset = 0; uint32_t ropeBufBase = 0; };
 struct AttnPush { uint64_t q, kcache, vcache, part; uint32_t nh, nkv, n0, capacity, chunks; };
 struct MergePush { uint64_t part, gate, out; uint32_t chunks, n0, gateStride, nh, chunkSize; };
 struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K; };
@@ -515,6 +515,13 @@ uint32_t Model::fa_splits(uint32_t Tn, uint32_t pos0, uint32_t &kbPer) const {
     return 1;
   kbPer = (nkb + s - 1) / s;
   return (nkb + kbPer - 1) / kbPer;
+}
+
+void Model::prefill_multimodal(const std::vector<uint32_t> &ids,
+                               const std::vector<ImageSpan> &images) {
+  if (!isQwen4_)
+    throw sq::Error("multimodal prefill is currently supported on Qwen4 only");
+  qwen4_prefill(ids, &images);
 }
 
 // Consume `ids` from position(); the logits of the last one become current.

@@ -26,6 +26,16 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F16V2 { f16v
 float bf16(uint16_t x) { return uintBitsToFloat(uint(x) << 16); }
 float bf16_at(uint64_t base, uint index) { return bf16(U16(base).v[index]); }
 
+// Compute 1D or interleaved 3D MRoPE position coordinate for frequency pair i (sections [11, 11, 10]).
+uint rope_pos_coord(uint i, uint kvPos, uint64_t ropePosBuf, int ropeOffset, uint ropeBufBase) {
+  if (ropePosBuf == uint64_t(0)) return uint(int(kvPos) + ropeOffset);
+  uvec4 rp = V4U(ropePosBuf).v[kvPos - ropeBufBase];
+  uint mod3 = i % 3u;
+  if (mod3 == 1u && i < 33u) return rp.y;
+  if (mod3 == 2u && i < 30u) return rp.z;
+  return rp.x;
+}
+
 // Quantized activation record ("A8"): FP32 scale, outlier list, INT8 codes.
 //   word 0: scale   word 1: outlier count   words 2..33: columns   34..65: values
 //   words 66..97: the outliers' ranks in the segment's union (INT8 prefill)

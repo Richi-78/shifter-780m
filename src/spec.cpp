@@ -15,7 +15,7 @@ struct GemvI8BPush { uint64_t w, a8, scaleOut, out; uint32_t K, rows, a8Stride, 
 struct GemvSqBPush { uint64_t w, a8, scaleOut, out, actExp, cntBuf, offBuf; uint32_t K, rowsPerExpert, a8Stride, outStride, T; };
 struct NormPush { uint64_t x, w, y, gate; uint32_t n, offset; float eps; };
 struct Bf16Push { uint64_t w, x, y; uint32_t K, rows; };
-struct PrepPush { uint64_t x, qnorm, knorm, q, kcache, vcache, qh; uint32_t nh, nkv, pos0, capacity, rot, xStride; float eps, theta; };
+struct PrepPush { uint64_t x, qnorm, knorm, q, kcache, vcache, qh; uint32_t nh, nkv, pos0, capacity, rot, xStride; float eps, theta; uint64_t ropePosBuf = 0; int32_t ropeOffset = 0; uint32_t ropeBufBase = 0; };
 struct AttnPush { uint64_t q, kcache, vcache, part; uint32_t nh, nkv, pos0, capacity, chunks; };
 struct MergePush { uint64_t part, gate, out; uint32_t chunks, n0, gateStride, nh, chunkSize; };
 struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K; };

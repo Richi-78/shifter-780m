@@ -34,7 +34,7 @@ struct ConvBPush { uint64_t x, w, ring, y, ringOut; uint32_t C, qkHeads, dk, T, 
 struct RecPush { uint64_t qkv, ab, alog, dtb, state, out, normW, gate; uint32_t qkHeads, vHeads; float eps; };
 struct RecBPush { uint64_t qkv, ab, alog, dtb, state, out, normW, gate; uint32_t qkHeads, vHeads, T, C; float eps; };
 struct RecSPush { uint64_t qkv, ab, alog, dtb, stateIn, stateOut, out, normW, gate; uint32_t qkHeads, vHeads, T, C, gateStride; float eps; };
-struct PrepPush { uint64_t x, qnorm, knorm, q, kcache, vcache, qh; uint32_t nh, nkv, pos0, capacity, rot, xStride; float eps, theta; };
+struct PrepPush { uint64_t x, qnorm, knorm, q, kcache, vcache, qh; uint32_t nh, nkv, pos0, capacity, rot, xStride; float eps, theta; uint64_t ropePosBuf = 0; int32_t ropeOffset = 0; uint32_t ropeBufBase = 0; };
 struct AttnPush { uint64_t q, kcache, vcache, part; uint32_t nh, nkv, n, capacity, chunks; };
 struct MergePush { uint64_t part, gate, out; uint32_t chunks, n0, gateStride, nh, chunkSize; };
 struct FaPush { uint64_t qh, kcache, vcache, gate, out; uint32_t nh, nkv, pos0, capacity, T, gateStride; uint64_t part = 0; uint32_t kbPer = 0, pad = 0; };
@@ -61,8 +61,8 @@ struct HcCombinePush { uint64_t res, yd, ys, wts, pos, inject, nextNormW, nextXn
 struct PleGatePush { uint64_t key, res, val, normK, normQ, normC, gated, normOut; uint32_t H, hc; float eps; };
 struct PleConvPush { uint64_t norm, gated, res, w, ring, ringOut; uint32_t C, T; };
 struct Q4MtpPrepPush { uint64_t emb, hid, enorm, hnorm, out; uint32_t H, hc; float eps; };
-struct QsaPrepPush { uint64_t qk, qNorm, iqr, rawK; uint32_t pos0, rot, qkStride; float eps, theta; };
-struct QsaPoolPush { uint64_t rawK, kNorm, pooledK; uint32_t firstPool, rot; float eps, theta; };
+struct QsaPrepPush { uint64_t qk, qNorm, iqr, rawK; uint32_t pos0, rot, qkStride; float eps, theta; uint64_t ropePosBuf = 0; int32_t ropeOffset = 0; uint32_t ropeBufBase = 0; };
+struct QsaPoolPush { uint64_t rawK, kNorm, pooledK; uint32_t firstPool, rot; float eps, theta; uint64_t ropePosBuf = 0; int32_t ropeOffset = 0; uint32_t ropeBufBase = 0; };
 struct QsaScorePush { uint64_t iqr, pooledK, scores; uint32_t pos0, scoreStride; };
 struct QsaScoreWmmaPush { uint64_t iqr, pooledK, scores; uint32_t pos0, scoreStride, bt, maxRealPools; };
 struct QsaTopkPush { uint64_t scores, selPools; uint32_t pos0, scoreStride, topK; };
@@ -246,6 +246,9 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
       std::fprintf(stderr, "ple: warning: no engram file found; PLE injection disabled\n");
     }
   }
+
+  if (!opt_.mmproj.empty())
+    vision_ = std::make_unique<VisionModel>(gpu_, opt_.mmproj, spv, opt_.verbose);
 
   qwen4_upload_weights();
 
@@ -617,6 +620,9 @@ void Model::qwen4_ensure_qsa(uint32_t needPositions) {
 
 void Model::qwen4_reset() {
   pos_ = 0;
+  mropeActive_ = false;
+  ropeDelta_ = 0;
+  ropeCoords_.clear();
   pleTokenRing_[0] = ple::missing_token;
   pleTokenRing_[1] = ple::missing_token;
   lastLogits_.clear();
@@ -841,12 +847,13 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
   stamp("attn.in");
 
   // 2. Attention prep (Q/K norm + RoPE + KV write) & Indexer prep (Q norm+RoPE + rawK write)
+  const uint64_t rpBuf = mropeActive_ ? ropePosBuf_.address : 0ull;
   PrepPush pp{R("big"), addr(p + "attention.query_norm"), addr(p + "attention.key_norm"),
               R("q"), kc, vc, batchMode ? R("qh") : 0ull,
-              c.heads, c.kvHeads, pos0, opt_.capacity, c.rotaryDim, QW, c.eps, c.ropeTheta};
+              c.heads, c.kvHeads, pos0, opt_.capacity, c.rotaryDim, QW, c.eps, c.ropeTheta, rpBuf, 0, 0u};
   gpu_.dispatch(pipe_["attn_prep"], pp, c.heads + 2 * c.kvHeads, T);
   QsaPrepPush qp{R("iqk"), addr(p + "indexer.q_norm"), R("iqr"), rawK,
-                 pos0, c.rotaryDim, 640u, c.eps, c.ropeTheta};
+                 pos0, c.rotaryDim, 640u, c.eps, c.ropeTheta, rpBuf, 0, 0u};
   gpu_.dispatch(pipe_["q4_qsa_prep"], qp, 5u, T);
   gpu_.barrier();
 
@@ -854,7 +861,8 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
   const uint32_t prevPools = pos0 >> 2;
   const uint32_t newPools = (pos0 + T) >> 2;
   if (newPools > prevPools) {
-    QsaPoolPush pl{rawK, addr(p + "indexer.k_norm"), pooledK, prevPools, c.rotaryDim, c.eps, c.ropeTheta};
+    QsaPoolPush pl{rawK, addr(p + "indexer.k_norm"), pooledK, prevPools, c.rotaryDim, c.eps, c.ropeTheta,
+                   rpBuf, 0, 0u};
     gpu_.dispatch(pipe_["q4_qsa_pool"], pl, newPools - prevPools);
     gpu_.barrier();
   }
@@ -1496,18 +1504,21 @@ void Model::qwen4_mtp_kv(uint64_t embAddr, uint64_t hidAddr, uint32_t T, uint32_
   const uint64_t kc = kv_.address + uint64_t(mtpKvLayer_) * 2 * kvBytes, vc = kc + kvBytes;
   const uint64_t rawK = qsaRawK_.address + uint64_t(mtpKvLayer_) * uint64_t(opt_.capacity) * 256u;
   const uint64_t pooledK = qsaPooledK_.address + uint64_t(mtpKvLayer_) * uint64_t(opt_.capacity / 4u) * 256u;
+  const uint64_t rpBuf = mropeActive_ ? ropePosBuf_.address : 0ull;
   PrepPush pp{R("big"), addr("mtp.layers.0.attention.query_norm"), addr("mtp.layers.0.attention.key_norm"),
-              R("q"), kc, vc, 0ull, c.heads, c.kvHeads, mtpPos0, opt_.capacity, c.rotaryDim, QW, c.eps, c.ropeTheta};
+              R("q"), kc, vc, 0ull, c.heads, c.kvHeads, mtpPos0, opt_.capacity, c.rotaryDim, QW, c.eps, c.ropeTheta,
+              rpBuf, 0, 0u};
   gpu_.dispatch(pipe_["attn_prep"], pp, c.heads + 2 * c.kvHeads, T);
   QsaPrepPush qp{R("iqk"), addr("mtp.layers.0.indexer.q_norm"), R("iqr"), rawK,
-                 mtpPos0, c.rotaryDim, 640u, c.eps, c.ropeTheta};
+                 mtpPos0, c.rotaryDim, 640u, c.eps, c.ropeTheta, rpBuf, 0, 0u};
   gpu_.dispatch(pipe_["q4_qsa_prep"], qp, 5u, T);
   gpu_.barrier();
 
   const uint32_t prevPools = mtpPos0 >> 2;
   const uint32_t newPools = (mtpPos0 + T) >> 2;
   if (newPools > prevPools) {
-    QsaPoolPush pl{rawK, addr("mtp.layers.0.indexer.k_norm"), pooledK, prevPools, c.rotaryDim, c.eps, c.ropeTheta};
+    QsaPoolPush pl{rawK, addr("mtp.layers.0.indexer.k_norm"), pooledK, prevPools, c.rotaryDim, c.eps, c.ropeTheta,
+                   rpBuf, 0, 0u};
     gpu_.dispatch(pipe_["q4_qsa_pool"], pl, newPools - prevPools);
     gpu_.barrier();
   }
@@ -1529,6 +1540,13 @@ void Model::qwen4_mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useCha
   const bool doShort = useShortlist && !mtpVocabIds_.empty() && mtpHeadCore_.buffer != VK_NULL_HANDLE;
   const uint32_t outRows = doShort ? uint32_t(mtpVocabIds_.size()) : c.vocab;
   ensure_kv(mtpPos + 1);
+  if (mropeActive_) {
+    uint32_t rp = uint32_t(int64_t(mtpPos) + ropeDelta_);
+    std::array<uint32_t, 4> c4{rp, rp, rp, 0u};
+    if (ropeCoords_.size() <= mtpPos) ropeCoords_.resize(mtpPos + 1u);
+    ropeCoords_[mtpPos] = c4;
+    gpu_.upload(ropePosBuf_, uint64_t(mtpPos) * 16u, c4.data(), 16u);
+  }
 
   gpu_.begin();
   stamps_.clear();
@@ -1665,6 +1683,13 @@ std::vector<float> Model::qwen4_step(uint32_t token, int stopAfter) {
   if (pos_ >= opt_.capacity) throw sq::Error("context capacity exhausted");
   ensure_kv(pos_ + 1);
   const uint32_t H = c.hidden, HC = c.hcCount, HCD = HC * H;
+  if (mropeActive_) {
+    uint32_t rp = uint32_t(int64_t(pos_) + ropeDelta_);
+    std::array<uint32_t, 4> c4{rp, rp, rp, 0u};
+    if (ropeCoords_.size() <= pos_) ropeCoords_.resize(pos_ + 1u);
+    ropeCoords_[pos_] = c4;
+    gpu_.upload(ropePosBuf_, uint64_t(pos_) * 16u, c4.data(), 16u);
+  }
 
   // Prepare token embedding (replicated across 4 HC streams) + PLE n-gram embedding
   float *ioBase = reinterpret_cast<float *>(io_.map);
@@ -1752,7 +1777,7 @@ std::vector<float> Model::qwen4_step(uint32_t token, int stopAfter) {
   return logits;
 }
 
-void Model::qwen4_prefill(const std::vector<uint32_t> &ids) {
+void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<ImageSpan> *images) {
   if (ids.empty()) return;
   const auto &c = ck_.config();
   const uint32_t H = c.hidden, HC = c.hcCount, HCD = HC * H;
@@ -1760,11 +1785,61 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids) {
   ensure_kv(pos_ + uint32_t(ids.size()));
 
   const uint32_t nAll = uint32_t(ids.size());
+  const bool hasImages = images && !images->empty();
   if (lpTargets_) lpOut_.assign(nAll, 0.0f);
-  // For tiny prefills without logprobs, step sequentially (avoids GEMM overhead)
-  if (nAll == 1 && !lpTargets_) {
+  // For tiny prefills without images or logprobs, step sequentially (avoids GEMM overhead)
+  if (nAll == 1 && !hasImages && !lpTargets_) {
     qwen4_step(ids[0], -1);
     return;
+  }
+
+  std::vector<const ImageSpan *> sortedImgs;
+  if (hasImages) {
+    sortedImgs.reserve(images->size());
+    for (const auto &im : *images) {
+      if (im.nx == 0 || im.ny == 0 || uint64_t(im.tokenOffset) + uint64_t(im.nx) * im.ny > nAll)
+        throw sq::Error("image span out of range of prefill tokens");
+      if (im.emb.size() != size_t(im.nx) * im.ny * H)
+        throw sq::Error("image span embedding size mismatch");
+      sortedImgs.push_back(&im);
+    }
+    std::sort(sortedImgs.begin(), sortedImgs.end(),
+              [](const ImageSpan *a, const ImageSpan *b) { return a->tokenOffset < b->tokenOffset; });
+    for (size_t i = 1; i < sortedImgs.size(); ++i) {
+      uint32_t prevEnd = sortedImgs[i - 1]->tokenOffset + sortedImgs[i - 1]->nx * sortedImgs[i - 1]->ny;
+      if (sortedImgs[i]->tokenOffset < prevEnd)
+        throw sq::Error("overlapping image spans in prefill");
+    }
+    if (!mropeActive_) {
+      if (!ropePosBuf_.buffer)
+        ropePosBuf_ = gpu_.alloc(uint64_t(opt_.capacity) * 16u, "qwen4 rope pos");
+      mropeActive_ = true;
+      ropeCoords_.resize(pos_);
+      for (uint32_t i = 0; i < pos_; ++i) ropeCoords_[i] = {i, i, i, 0u};
+      if (pos_ > 0) gpu_.upload(ropePosBuf_, 0, ropeCoords_.data(), uint64_t(pos_) * 16u);
+    }
+  }
+
+  if (mropeActive_) {
+    uint32_t curRp = uint32_t(int64_t(pos_) + ropeDelta_);
+    size_t imgCursor = 0;
+    ropeCoords_.resize(pos_ + nAll);
+    for (uint32_t k = 0; k < nAll;) {
+      if (imgCursor < sortedImgs.size() && sortedImgs[imgCursor]->tokenOffset == k) {
+        const auto *im = sortedImgs[imgCursor++];
+        const uint32_t nImg = im->nx * im->ny;
+        for (uint32_t j = 0; j < nImg; ++j)
+          ropeCoords_[pos_ + k + j] = {curRp, curRp + j / im->nx, curRp + j % im->nx, 0u};
+        curRp += std::max(im->nx, im->ny);
+        k += nImg;
+      } else {
+        ropeCoords_[pos_ + k] = {curRp, curRp, curRp, 0u};
+        ++curRp;
+        ++k;
+      }
+    }
+    ropeDelta_ = int32_t(curRp) - int32_t(pos_ + nAll);
+    gpu_.upload(ropePosBuf_, uint64_t(pos_) * 16u, ropeCoords_.data() + pos_, uint64_t(nAll) * 16u);
   }
 
   timing_.clear();
@@ -1804,10 +1879,22 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids) {
     const bool lastChunk = (c0 + Tn == nAll);
     const uint32_t slot = chunkIdx & 1u;
 
-    // 1. CPU embed runs concurrently with async NVMe PLE gather
+    // 1. CPU embed runs concurrently with async NVMe PLE gather (with vision overrides)
     float *embHost = reinterpret_cast<float *>(static_cast<char *>(io_.map) + ioEmbedOff_);
     for (uint32_t t = 0; t < Tn; ++t)
       embed_token(ids[c0 + t], embHost + uint64_t(t) * H);
+    for (const ImageSpan *im : sortedImgs) {
+      const uint32_t imStart = im->tokenOffset;
+      const uint32_t imEnd = imStart + im->nx * im->ny;
+      const uint32_t ovStart = std::max(c0, imStart);
+      const uint32_t ovEnd = std::min(c0 + Tn, imEnd);
+      if (ovStart < ovEnd) {
+        const uint32_t cnt = ovEnd - ovStart;
+        std::memcpy(embHost + uint64_t(ovStart - c0) * H,
+                    im->emb.data() + uint64_t(ovStart - imStart) * H,
+                    uint64_t(cnt) * H * 4u);
+      }
+    }
 
     // If PLE is already finished (typical for chunk 1+ or warm cache) or needed at layer 0,
     // upload it in the initial command buffer and immediately start prefetching the next chunk.
@@ -1947,6 +2034,14 @@ void Model::qwen4_verify_forward(const std::vector<uint32_t> &tokens,
   const uint32_t H = c.hidden, HC = c.hcCount, HCD = HC * H;
   if (pos_ + Tn > opt_.capacity) throw sq::Error("context capacity exhausted");
   ensure_kv(pos_ + Tn);
+  if (mropeActive_) {
+    if (ropeCoords_.size() < pos_ + Tn) ropeCoords_.resize(pos_ + Tn);
+    for (uint32_t t = 0; t < Tn; ++t) {
+      uint32_t rp = uint32_t(int64_t(pos_ + t) + ropeDelta_);
+      ropeCoords_[pos_ + t] = {rp, rp, rp, 0u};
+    }
+    gpu_.upload(ropePosBuf_, uint64_t(pos_) * 16u, ropeCoords_.data() + pos_, uint64_t(Tn) * 16u);
+  }
 
   float *embHost = reinterpret_cast<float *>(static_cast<char *>(io_.map) + ioEmbedOff_);
   for (uint32_t t = 0; t < Tn; ++t)
@@ -2097,6 +2192,7 @@ void Model::qwen4_verify_commit(const std::vector<uint32_t> &tokens, uint32_t ke
     pleTokenRing_[1] = int32_t(tokens[k]);
   }
   pos_ += keep;
+  if (mropeActive_) ropeCoords_.resize(pos_);
   lastLogits_ = finalLogits;
   lastVerifyT_ = 0;
 }

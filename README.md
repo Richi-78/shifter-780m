@@ -5,7 +5,7 @@ on the **AMD Radeon 780M (gfx1103)** integrated GPU — zero ROCm or CUDA build
 dependencies. Supports three model architectures through one unified binary and server
 (listed most-recently-added first):
 
-1. **Qwen4-35B-A3B (SHI4 + SQ6 head + SSD PLE + built-in MTP)** — 4-stream Hyper-Connections, GDN-sigmoid + QSA Lightning Indexer block-sparse attention (`O(1)` KV beyond 2K), SSD-backed `Q8_0` n-gram engram table
+1. **Qwen4-35B-A3B (SHI4 + SQ6 head + SSD PLE + built-in MTP + vision)** — 4-stream Hyper-Connections, GDN-sigmoid + QSA Lightning Indexer block-sparse attention (`O(1)` KV beyond 2K), SSD-backed `Q8_0` n-gram engram table, and F16 ViT + 3D interleaved MRoPE image input (`--mmproj`)
 2. **Inkling-2-Mini (SHI4 + DSpark drafter)** — looped-MoE (`24` physical / `48` virtual layers) + `DSpark` 3-layer block/Markov drafter
 3. **Qwen3.6-35B-A3B (SQ4 + built-in MTP)** — [`hif1000/Qwen3.6-35B-A3B-SQ4-GGUF`](https://huggingface.co/hif1000/Qwen3.6-35B-A3B-SQ4-GGUF)
 
@@ -98,16 +98,17 @@ Requirements: a C++20 compiler, `glslc`, `libvulkan` (Mesa RADV on Linux), and P
 
 ```sh
 make                                   # pure Vulkan: build/engine + build/spv/*.spv
-uv venv .venv && uv pip install --python .venv/bin/python numpy tokenizers jinja2
+uv venv .venv && uv pip install --python .venv/bin/python numpy tokenizers jinja2 pillow
 ```
 
-**Serve Qwen4-35B-A3B (SHI4 + SSD PLE + MTP):**
+**Serve Qwen4-35B-A3B (SHI4 + SSD PLE + MTP + vision):**
 ```sh
 ./scripts/serve-qwen4.sh
-# or directly:
+# or directly (auto-detects mmproj-F16.gguf next to --model; pass --mmproj none to disable):
 .venv/bin/python serve.py \
   --model models/qwen4/Qwen4-35B-A3B-SHI4-SQ6Head.gguf \
   --engram models/qwen4/Qwen4-35B-A3B-engram-Q8_0.gguf_file \
+  --mmproj models/qwen4/mmproj-F16.gguf \
   --port 8000
 ```
 
@@ -147,6 +148,13 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
 - **Multi-turn thinking preservation:** `preserve_thinking` (top-level or in `chat_template_kwargs`, defaults to `true`; disable globally with `--no-preserve-thinking`).
 - **Sampling parameters** (supported on `/v1/chat/completions` and `/v1/completions`, lossless with speculative decoding):
   - `temperature` (default `0.6`, `<= 0` for greedy), `top_p` (default `0.95`), `top_k` (default `20`), `min_p` (default `0.0`), `presence_penalty` (default `0.0`), `repetition_penalty` (default `1.0`, applied over generated tokens), and `seed`.
+
+### Image input (Qwen4-35B-A3B)
+
+With `mmproj-F16.gguf` placed next to the Qwen4 checkpoint (or passed explicitly via `--mmproj PATH`), `serve.py` loads the 27-layer F16 ViT + 2×2 `qwen3vl_merger` on Vulkan (`~889 MB` VRAM) and accepts OpenAI multimodal `messages[].content` parts (`{"type": "image_url", "image_url": {"url": ...}}` or `{"type": "image", "image_url": ...}`):
+
+- Supported image URLs: `data:image/...;base64,...` data URIs, `http(s)://` URLs, and (when `--host` is loopback) `file://` URLs or local file paths.
+- Images are resized with `smart_resize` (`32×32` patch-merge grid alignment, capped at `--image-max-tokens`, default `4096`), encoded on Vulkan via `vit_*.comp`, spliced directly into layer-0 embeddings across `<|image_pad|>` tokens with 3D interleaved MRoPE (`sections=[11, 11, 10]`, `freq_base=1e7`), and keyed in the in-memory/live KV prefix cache by `(image_token_id, sha256)` so distinct same-size images never collide. Pass `--mmproj none` to disable vision loading.
 
 Recommended Qwen3.6-35B-A3B presets from Hugging Face:
 
@@ -349,8 +357,8 @@ build/engine --model models/inkling2/Inkling-2-Mini-SHI4.gguf --draft models/ink
 build/engine --model models/Qwen3.6-35B-A3B-SQ4.gguf --ids 760,6511,314,9338,369 --gen 32
 ```
 
-Flags: `[--engram PATH] [--draft PATH] [--prefill] [--gen N] [--spec-k K] [--mtp-vocab V] [--capacity N] [--chunk 4096] [--layers-per-submit 2] [--timing]`.
-Verification gates: `--check-decode`, `--check-mtp`, `--check-verify`, `--trace`, `--layers`, `--probe`.
+Flags: `[--engram PATH] [--mmproj PATH] [--draft PATH] [--prefill] [--gen N] [--spec-k K] [--mtp-vocab V] [--capacity N] [--chunk 4096] [--layers-per-submit 2] [--timing]`.
+Verification gates: `--check-decode`, `--check-mtp`, `--check-verify`, `--probe-vision`, `--trace`, `--layers`, `--probe`.
 
 By default the engine runs on a dedicated **async-compute** Vulkan queue at **`VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR`** (off the compositor's GFX ring, so the desktop stays responsive during prefill and decode; override with `ENGINE_GPU_QUEUE=gfx` or `ENGINE_GPU_PRIORITY=medium`). Prefill defaults to `--chunk 4096` (clamped to `--capacity`) and `--layers-per-submit 2`, keeping each GPU submission short without hurting throughput.
 

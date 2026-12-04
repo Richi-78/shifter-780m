@@ -1,0 +1,50 @@
+#version 460
+// Vision transformer LayerNorm: y[t, d] = ((x[t, d] - mean) / sqrt(var + eps)) * w[d] + b[d].
+// Grid = (T, 1, 1), local_size_x = 256.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t x, w, b, y;
+  uint D;
+  float eps;
+} p;
+
+shared float red[8];
+
+void main() {
+  uint t = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  F32 X = F32(p.x + uint64_t(t) * p.D * 4u);
+  F32 Y = F32(p.y + uint64_t(t) * p.D * 4u);
+  F32 W = F32(p.w);
+  F32 B = F32(p.b);
+
+  float sum = 0.0;
+  for (uint d = tid; d < p.D; d += 256u) sum += X.v[d];
+  float s = subgroupAdd(sum);
+  if (subgroupElect()) red[gl_SubgroupID] = s;
+  barrier();
+  float mean = 0.0;
+  if (tid < 8u) mean = red[tid];
+  mean = subgroupAdd(tid < 8u ? mean : 0.0);
+  if (tid == 0u) red[0] = mean / float(p.D);
+  barrier();
+  mean = red[0];
+
+  float sq = 0.0;
+  for (uint d = tid; d < p.D; d += 256u) {
+    float v = X.v[d] - mean;
+    sq += v * v;
+  }
+  float vs = subgroupAdd(sq);
+  if (subgroupElect()) red[gl_SubgroupID] = vs;
+  barrier();
+  float vsum = subgroupAdd(tid < 8u ? red[tid] : 0.0);
+  if (tid == 0u) red[0] = inversesqrt(vsum / float(p.D) + p.eps);
+  barrier();
+  float inv = red[0];
+
+  for (uint d = tid; d < p.D; d += 256u)
+    Y.v[d] = ((X.v[d] - mean) * inv) * W.v[d] + B.v[d];
+}

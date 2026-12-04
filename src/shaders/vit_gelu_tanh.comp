@@ -1,0 +1,24 @@
+#version 460
+// In-place GELU (tanh approximation: 0.5*x*(1 + tanh(sqrt(2/pi)*(x + 0.044715*x^3))))
+// over [T, padD] FP32 elements (with cols [D .. padD) forced to 0.0).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t buf;
+  uint D, padD, T;
+} p;
+
+void main() {
+  uint d = gl_GlobalInvocationID.x;
+  uint t = gl_WorkGroupID.y;
+  if (d >= p.padD || t >= p.T) return;
+  uint64_t byteOff = (uint64_t(t) * p.padD + d) * 4ul;
+  if (d >= p.D) {
+    F32(p.buf + byteOff).v[0] = 0.0;
+    return;
+  }
+  float x = F32(p.buf + byteOff).v[0];
+  float u = clamp(0.7978845608028654 * (x + 0.044715 * x * x * x), -15.0, 15.0);
+  F32(p.buf + byteOff).v[0] = 0.5 * x * (1.0 + tanh(u));
+}

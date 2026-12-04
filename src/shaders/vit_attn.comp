@@ -1,0 +1,80 @@
+#version 460
+// ViT bidirectional FlashAttention (no causal mask).
+// Q, K, V are [T, nHeads, dHead] FP16 (dHead <= 96); output O is [T, nHeads, dHead] FP32.
+// Grid = ((T + 3) / 4, nHeads, 1), local_size_x = 128 (4 subgroups of 32 = 4 queries per WG).
+#include "common.glsl"
+layout(local_size_x = 128) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t q, k, v, o;
+  uint T, nHeads, dHead;
+  float scale;
+} p;
+
+const uint BK = 32;
+const uint STRIDE = 76; // >= 72, avoids 32-bank conflicts for FP16 loads
+shared float16_t Ks[BK][STRIDE];
+shared float16_t Vs[BK][STRIDE];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint qIdx = gl_WorkGroupID.x * 4u + sg;
+  uint h = gl_WorkGroupID.y;
+  bool qValid = qIdx < p.T;
+
+  uint d0 = lane, d1 = lane + 32u, d2 = lane + 64u;
+  float q0 = 0.0, q1 = 0.0, q2 = 0.0;
+  if (qValid) {
+    uint64_t qBase = p.q + ((uint64_t(qIdx) * p.nHeads + h) * p.dHead) * 2ul;
+    q0 = (d0 < p.dHead) ? float(F16(qBase).v[d0]) : 0.0;
+    q1 = (d1 < p.dHead) ? float(F16(qBase).v[d1]) : 0.0;
+    q2 = (d2 < p.dHead) ? float(F16(qBase).v[d2]) : 0.0;
+  }
+
+  float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0;
+  float m = -1e30, l = 0.0;
+
+  for (uint k0 = 0u; k0 < p.T; k0 += BK) {
+    uint nk = min(BK, p.T - k0);
+    // Cooperative load of K/V tile [nk, dHead] across all 128 threads
+    for (uint e = tid; e < BK * p.dHead; e += 128u) {
+      uint r = e / p.dHead, c = e % p.dHead;
+      float16_t kv = float16_t(0.0), vv = float16_t(0.0);
+      if (r < nk) {
+        uint64_t srcByteOff = ((uint64_t(k0 + r) * p.nHeads + h) * p.dHead + c) * 2ul;
+        kv = F16(p.k + srcByteOff).v[0];
+        vv = F16(p.v + srcByteOff).v[0];
+      }
+      Ks[r][c] = kv;
+      Vs[r][c] = vv;
+    }
+    barrier();
+
+    if (qValid) {
+      for (uint j = 0u; j < nk; ++j) {
+        float dotp = q0 * float(Ks[j][d0]) + q1 * float(Ks[j][d1]) +
+                     ((d2 < p.dHead) ? (q2 * float(Ks[j][d2])) : 0.0);
+        float score = subgroupAdd(dotp) * p.scale;
+        float mn = max(m, score);
+        float alpha = exp(m - mn);
+        float pv = exp(score - mn);
+        acc0 = acc0 * alpha + pv * float(Vs[j][d0]);
+        acc1 = acc1 * alpha + pv * float(Vs[j][d1]);
+        if (d2 < p.dHead) acc2 = acc2 * alpha + pv * float(Vs[j][d2]);
+        l = l * alpha + pv;
+        m = mn;
+      }
+    }
+    barrier();
+  }
+
+  if (qValid && l > 0.0) {
+    float invL = 1.0 / l;
+    uint64_t oBase = p.o + ((uint64_t(qIdx) * p.nHeads + h) * p.dHead) * 4ul;
+    if (d0 < p.dHead) F32(oBase).v[d0] = acc0 * invL;
+    if (d1 < p.dHead) F32(oBase).v[d1] = acc1 * invL;
+    if (d2 < p.dHead) F32(oBase).v[d2] = acc2 * invL;
+  }
+}

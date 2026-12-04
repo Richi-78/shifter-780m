@@ -34,6 +34,8 @@ int main(int argc, char **argv) try {
   uint32_t pplCtx = 512;
   int pplChunks = 0;
   std::string layersIn, layersOut, probeA4;
+  std::string probeVisIn, probeVisOut;
+  uint32_t probeVisW = 0, probeVisH = 0;
   std::vector<uint32_t> ids;
   int gen = 0, hiddenLayer = -1;
   eng::Options o;
@@ -69,6 +71,13 @@ int main(int argc, char **argv) try {
     else if (a == "--mtp") o.mtp = true;
     else if (a == "--draft") { o.draft = next(); o.mtp = true; }
     else if (a == "--engram") o.engram = next();
+    else if (a == "--mmproj") o.mmproj = next();
+    else if (a == "--probe-vision") {
+      probeVisIn = next();
+      probeVisW = uint32_t(std::stoul(next()));
+      probeVisH = uint32_t(std::stoul(next()));
+      probeVisOut = next();
+    }
     else if (a == "--spec-k") { o.specK = uint32_t(std::stoul(next())); if (o.specK) o.mtp = true; }
     else if (a == "--mtp-vocab") { o.mtpVocab = uint32_t(std::stoul(next())); o.mtpVocabSet = true; }
     else if (a == "--check-mtp") { checkMtp = true; o.mtp = true; }
@@ -136,6 +145,29 @@ int main(int argc, char **argv) try {
     in.read(reinterpret_cast<char *>(x.data()), std::streamsize(x.size() * 4));
     auto y = pm.probe_a4(probeA4, x, Tn);
     std::ofstream(probeOut, std::ios::binary).write(reinterpret_cast<const char *>(y.data()), std::streamsize(y.size() * 4));
+    return 0;
+  }
+  if (!probeVisIn.empty()) {
+    if (o.mmproj.empty()) throw std::runtime_error("--probe-vision requires --mmproj");
+    if (spv.empty()) spv = (std::filesystem::path(argv[0]).parent_path() / "spv").string();
+    vk::Gpu gpu(o.verbose);
+    eng::VisionModel vm(gpu, o.mmproj, spv, o.verbose);
+    std::ifstream in(probeVisIn, std::ios::binary | std::ios::ate);
+    if (!in) throw std::runtime_error("cannot open " + probeVisIn);
+    size_t sz = size_t(in.tellg());
+    if (sz != size_t(probeVisW) * probeVisH * 3u)
+      throw std::runtime_error("raw RGB file size mismatch");
+    std::vector<uint8_t> rgb(sz);
+    in.seekg(0);
+    in.read(reinterpret_cast<char *>(rgb.data()), std::streamsize(sz));
+    std::vector<float> emb;
+    auto t0 = std::chrono::steady_clock::now();
+    vm.encode_rgb_u8(rgb.data(), probeVisW, probeVisH, emb);
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "vision encode %ux%u -> %zu floats in %.2f ms\n",
+                 probeVisW, probeVisH, emb.size(), ms);
+    std::ofstream(probeVisOut, std::ios::binary).write(reinterpret_cast<const char *>(emb.data()),
+                                                       std::streamsize(emb.size() * 4u));
     return 0;
   }
   if (!probeW.empty()) {

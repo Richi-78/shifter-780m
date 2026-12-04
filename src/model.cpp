@@ -20,7 +20,7 @@ struct NormPush { uint64_t x, w, y, gate; uint32_t n, offset; float eps; };
 struct Bf16Push { uint64_t w, x, y; uint32_t K, rows; };
 struct ConvPush { uint64_t x, w, ring, y; uint32_t C, qkHeads, dk; float eps; };
 struct RecPush { uint64_t qkv, ab, alog, dtb, state, out, normW, gate; uint32_t qkHeads, vHeads; float eps; };
-struct PrepPush { uint64_t x, qnorm, knorm, q, kcache, vcache, qh; uint32_t nh, nkv, pos0, capacity, rot, xStride; float eps, theta; };
+struct PrepPush { uint64_t x, qnorm, knorm, q, kcache, vcache, qh; uint32_t nh, nkv, pos0, capacity, rot, xStride; float eps, theta; uint64_t ropePosBuf = 0; int32_t ropeOffset = 0; uint32_t ropeBufBase = 0; };
 struct AttnPush { uint64_t q, kcache, vcache, part; uint32_t nh, nkv, n, capacity, chunks; };
 struct MergePush { uint64_t part, gate, out; uint32_t chunks, n0, gateStride, nh, chunkSize; };
 struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K; };
@@ -273,6 +273,7 @@ Model::~Model() {
   gpu_.free(qsaRawK_);
   gpu_.free(qsaPooledK_);
   gpu_.free(specPleNorm_);
+  gpu_.free(ropePosBuf_);
 }
 
 void Model::upload_weights() {
@@ -1071,6 +1072,9 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
   sn.hasKv = saveKv && pos_ > 0;
   sn.pleTokenRing[0] = pleTokenRing_[0];
   sn.pleTokenRing[1] = pleTokenRing_[1];
+  sn.mropeActive = mropeActive_;
+  sn.ropeDelta = ropeDelta_;
+  sn.ropeCoords = mropeActive_ ? ropeCoords_ : std::vector<std::array<uint32_t, 4>>{};
   sn.logits = lastLogits_;
   if (dspark_ && pos_ > 0) {
     dspark_->save_last_taps(sn.lastHidden);
@@ -1125,6 +1129,12 @@ bool Model::restore(uint32_t slot) {
   pos_ = sn.pos;
   pleTokenRing_[0] = sn.pleTokenRing[0];
   pleTokenRing_[1] = sn.pleTokenRing[1];
+  mropeActive_ = sn.mropeActive;
+  ropeDelta_ = sn.ropeDelta;
+  ropeCoords_ = sn.ropeCoords;
+  if (mropeActive_ && !ropeCoords_.empty() && ropePosBuf_.buffer) {
+    gpu_.upload(ropePosBuf_, 0, ropeCoords_.data(), ropeCoords_.size() * 16u);
+  }
   lastLogits_ = sn.logits;
   return true;
 }
@@ -1145,7 +1155,7 @@ constexpr char kKvSnapMagic[8] = {'S', 'H', 'F', 'T', 'K', 'V', '0', '1'};
 
 bool Model::save_snapshot(uint32_t slot, const std::filesystem::path &path) {
   if (slot >= snapshots_.size() || !snapshots_[slot].valid || !snapshots_[slot].hasKv ||
-      snapshots_[slot].pos == 0)
+      snapshots_[slot].pos == 0 || snapshots_[slot].mropeActive)
     return false;
   auto &sn = snapshots_[slot];
   const uint32_t nSlices = kv_slice_count();
