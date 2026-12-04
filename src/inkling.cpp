@@ -1409,16 +1409,13 @@ void Model::inkling_prefill(const std::vector<uint32_t> &ids) {
       for (std::size_t b = 0; b < blocks.size(); ++b) mp.states[b] = blocks[b];
       mp.states[blocks.size()] = B("x");
       mp.queries = addr("output_res_query.weight");
-      mp.out_[0] = B("xn");
+      mp.out_[0] = dspark_->prefill_taps_buf().address + 3ull * prefillTapStride * 4;
       mp.normW[0] = addr("output_norm.weight");
       mp.M = uint32_t(blocks.size() + 1);
       mp.Q = 1u;
       mp.H = H;
       mp.eps = c.eps;
       gpu_.dispatch(pipe_["inkling_mix_1_norm"], mp, Tn);
-      gpu_.barrier();
-      gpu_.copy(batch_, boff_["xn"], dspark_->prefill_taps_buf(), 3ull * prefillTapStride * 4,
-                uint64_t(Tn) * H * 4);
       gpu_.barrier();
       dspark_->store_context_kv(Tn, pos_, dspark_->prefill_taps_buf(), 0, prefillTapStride, false);
     }

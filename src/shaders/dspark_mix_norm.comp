@@ -4,6 +4,7 @@
 //   out[row] = RMSNorm(mixed[row], weight, eps)
 // Grid: (T), local_size_x = 192. H % 4 == 0.
 #include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 192) in;
 layout(push_constant, scalar) uniform P {
   uint64_t t0, t1, t2, t3, weight, out_;
@@ -26,6 +27,29 @@ void main() {
   F4 W = F4(p.weight);
   F4 O = F4(p.out_ + uint64_t(row) * p.H * 4u);
 
+  if (n4 <= 576u) {
+    vec4 mv[3];
+    float ss = 0.0;
+    [[unroll]] for (uint k = 0u; k < 3u; ++k) {
+      uint i = tid + k * 192u;
+      if (i < n4) {
+        vec4 m = p.a0 * T0.v[i] + p.a1 * T1.v[i] + p.a2 * T2.v[i] + p.a3 * T3.v[i];
+        mv[k] = m;
+        ss += dot(m, m);
+      }
+    }
+    ss = subgroupAdd(ss);
+    if (subgroupElect()) red[sg] = ss;
+    barrier();
+    float tot = subgroupAdd(lane < 6u ? red[lane] : 0.0);
+    float inv = inversesqrt(tot / float(p.H) + p.eps);
+    [[unroll]] for (uint k = 0u; k < 3u; ++k) {
+      uint i = tid + k * 192u;
+      if (i < n4) O.v[i] = mv[k] * inv * W.v[i];
+    }
+    return;
+  }
+
   float ss = 0.0;
   for (uint i = tid; i < n4; i += 192u) {
     vec4 m = p.a0 * T0.v[i] + p.a1 * T1.v[i] + p.a2 * T2.v[i] + p.a3 * T3.v[i];
@@ -34,12 +58,8 @@ void main() {
   ss = subgroupAdd(ss);
   if (subgroupElect()) red[sg] = ss;
   barrier();
-  if (sg == 0u) {
-    float tot = subgroupAdd(lane < 6u ? red[lane] : 0.0);
-    if (lane == 0u) red[0] = inversesqrt(tot / float(p.H) + p.eps);
-  }
-  barrier();
-  float inv = red[0];
+  float tot = subgroupAdd(lane < 6u ? red[lane] : 0.0);
+  float inv = inversesqrt(tot / float(p.H) + p.eps);
   for (uint i = tid; i < n4; i += 192u) {
     vec4 m = p.a0 * T0.v[i] + p.a1 * T1.v[i] + p.a2 * T2.v[i] + p.a3 * T3.v[i];
     O.v[i] = m * inv * W.v[i];

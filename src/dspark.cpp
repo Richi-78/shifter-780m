@@ -18,6 +18,9 @@ using json = nlohmann::json;
 struct QuantPush { uint64_t x, signs, scaleIn, sel, scaleMap, tok, out; uint32_t K, xStride, rowBase, rowStride, outStride; float beta, lb; };
 struct GemvI8Push { uint64_t w, a8, scaleOut, out, sel; uint32_t K, rows, a8Stride, outStride; };
 struct GemvI8BPush { uint64_t w, a8, scaleOut, out_; uint32_t K, rows, a8Stride, outStride; };
+struct GemmPush { uint64_t w, a8, scaleOut, y, cnt, off, corr, tiles; uint32_t K, rows, rowsPerExpert, rowBase, T, ldy, yCol, wuStride, wuRow0; };
+struct OutlierUnionPush { uint64_t a8, ucols; uint32_t T, K; };
+struct OutlierGatherPush { uint64_t w, ucols, wu; uint32_t K, row0, rows; };
 struct NormPush { uint64_t x, w, y, gate; uint32_t n, offset; float eps; };
 struct CombineNormPush { uint64_t x, add, w, y; uint32_t n, offset; float eps; };
 struct Bf16BPush { uint64_t w, x, y, yBias; uint32_t K, wStride, xStride, rows, yStride; };
@@ -32,7 +35,7 @@ struct ArgmaxPush { uint64_t wgVal, wgSum, wgIdx, shortlist, draftOut, peaksOut,
 constexpr uint32_t Rec2k = 4608;
 constexpr uint32_t Rec9k = 9728;
 constexpr uint32_t AttnChunk = 128;
-constexpr uint32_t CtxChunk = 256;
+constexpr uint32_t CtxChunk = 512;
 
 struct Cursor {
   const uint8_t *p, *end;
@@ -196,6 +199,10 @@ DsparkEngine::DsparkEngine(const std::filesystem::path &ggufPath, const std::fil
   pipe_["quant_swiglu_9216"] = mk("quant", sizeof(QuantPush), {9216u / 12u, 1u, 0u, 128u, 3u});
   pipe_["gemv_i8"] = mk("gemv_i8", sizeof(GemvI8Push));
   pipe_["gemv_i8_16"] = mk("gemv_i8", sizeof(GemvI8Push), {16u});
+  pipe_["outlier_union"] = mk("outlier_union", sizeof(OutlierUnionPush));
+  pipe_["outlier_gather"] = mk("outlier_gather", sizeof(OutlierGatherPush));
+  pipe_["gemm_i8_128"] = mk("gemm_i8", sizeof(GemmPush), {2u, 0u});
+  pipe_["gemm8_32"] = mk("gemm", sizeof(GemmPush), {8u, 32u, 0u});
   for (uint32_t bt = 2; bt <= 8; ++bt) {
     pipe_["gemv_i8_b" + std::to_string(bt)] = mk("gemv_i8_b", sizeof(GemvI8BPush), {bt});
     pipe_["gemv_i8_bt" + std::to_string(bt)] = mk("gemv_i8_b_tile", sizeof(GemvI8BPush), {bt});
@@ -345,6 +352,8 @@ DsparkEngine::DsparkEngine(const std::filesystem::path &ggufPath, const std::fil
   reg("ctxMix", uint64_t(CtxChunk) * H * 4);
   reg("ctxKv", uint64_t(CtxChunk) * 2u * kvDim * 4);
   reg("ctxA8", uint64_t(CtxChunk) * Rec2k);
+  reg("ctxUcols", 4097ull * 4ull);
+  reg("ctxWu", uint64_t(2u * kvDim) * H);
   reg("fRnn", uint64_t(H) * 4);
   reg("fOut", uint64_t(3u * R) * 4);
   reg("fixedOut", uint64_t(B - 1u) * 3u * R * 4);
@@ -509,19 +518,37 @@ void DsparkEngine::store_context_kv(uint32_t T, uint32_t pos0, const vk::Buffer 
       gpu_.dispatch(pipe_["quant_2304"], qp, cnt);
       gpu_.barrier();
 
-      // Project cnt tokens to ctxKv [cnt, 2*kvDim] in chunks of up to 8 using gemv_i8_b{bt}.
-      for (uint32_t off = 0; off < cnt; off += 8u) {
-        uint32_t bt = std::min(8u, cnt - off);
-        uint64_t a8Addr = W + woff_["ctxA8"] + uint64_t(off) * Rec2k;
-        uint64_t outAddr = W + woff_["ctxKv"] + uint64_t(off) * (2u * kvDim) * 4ull;
-        if (bt == 1u) {
-          GemvI8Push gp{addr(lp + "kv_proj_ctx.weight"), a8Addr, addr(lp + "kv_proj_ctx.scale"),
-                        outAddr, 0, H, 2u * kvDim, Rec2k, 2u * kvDim};
-          gpu_.dispatch(pipe_["gemv_i8"], gp, (2u * kvDim + 3u) / 4u, 1u);
-        } else {
-          GemvI8BPush gp{addr(lp + "kv_proj_ctx.weight"), a8Addr, addr(lp + "kv_proj_ctx.scale"),
-                         outAddr, H, 2u * kvDim, Rec2k, 2u * kvDim};
-          gpu_.dispatch(pipe_.at("gemv_i8_b" + std::to_string(bt)), gp, (2u * kvDim + 3u) / 4u);
+      // Project cnt tokens to ctxKv [cnt, 2*kvDim]: WMMA GEMM for batches >= 16, batched GEMV for small T.
+      if (cnt >= 16u) {
+        gpu_.dispatch(pipe_["outlier_union"],
+                      OutlierUnionPush{W + woff_["ctxA8"], W + woff_["ctxUcols"], cnt, H}, 1u);
+        gpu_.barrier();
+        gpu_.dispatch(pipe_["outlier_gather"],
+                      OutlierGatherPush{addr(lp + "kv_proj_ctx.weight"), W + woff_["ctxUcols"],
+                                        W + woff_["ctxWu"], H, 0u, 2u * kvDim},
+                      (2u * kvDim + 31u) / 32u, H / 32u);
+        gpu_.barrier();
+        GemmPush gp{addr(lp + "kv_proj_ctx.weight"), W + woff_["ctxA8"], addr(lp + "kv_proj_ctx.scale"),
+                    W + woff_["ctxKv"], 0, 0, W + woff_["ctxWu"], 0,
+                    H, 2u * kvDim, 0, 0, cnt, 2u * kvDim, 0, 2u * kvDim, 0};
+        if (cnt >= 128u)
+          gpu_.dispatch(pipe_["gemm_i8_128"], gp, (2u * kvDim + 127u) / 128u, (cnt + 127u) / 128u, 1u);
+        else
+          gpu_.dispatch(pipe_["gemm8_32"], gp, (2u * kvDim + 127u) / 128u, (cnt + 63u) / 64u, 1u);
+      } else {
+        for (uint32_t off = 0; off < cnt; off += 8u) {
+          uint32_t bt = std::min(8u, cnt - off);
+          uint64_t a8Addr = W + woff_["ctxA8"] + uint64_t(off) * Rec2k;
+          uint64_t outAddr = W + woff_["ctxKv"] + uint64_t(off) * (2u * kvDim) * 4ull;
+          if (bt == 1u) {
+            GemvI8Push gp{addr(lp + "kv_proj_ctx.weight"), a8Addr, addr(lp + "kv_proj_ctx.scale"),
+                          outAddr, 0, H, 2u * kvDim, Rec2k, 2u * kvDim};
+            gpu_.dispatch(pipe_["gemv_i8"], gp, (2u * kvDim + 3u) / 4u, 1u);
+          } else {
+            GemvI8BPush gp{addr(lp + "kv_proj_ctx.weight"), a8Addr, addr(lp + "kv_proj_ctx.scale"),
+                           outAddr, H, 2u * kvDim, Rec2k, 2u * kvDim};
+            gpu_.dispatch(pipe_.at("gemv_i8_b" + std::to_string(bt)), gp, (2u * kvDim + 3u) / 4u);
+          }
         }
       }
       gpu_.barrier();

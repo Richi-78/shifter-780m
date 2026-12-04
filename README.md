@@ -48,7 +48,7 @@ Measured on the same **Radeon 780M (Ryzen 7 8745HS, DDR5-5600, RADV)** with `Ink
 
 | Workload | Baseline (1-tok decode) | With DSpark (`K=7`, full vocab) | Speedup |
 |---|---:|---:|---:|
-| **Prefill, 4,000 tokens** | **707 – 715 tok/s** (`5.60 – 5.66 s`) | **688.5 tok/s** (`5.81 s`) | — |
+| **Prefill, 4,000 tokens** | **707 – 715 tok/s** (`5.60 – 5.66 s`) | **702.1 tok/s** (`5.70 s`) | — |
 | **Code (`255 tokens`, short ctx)** | 18.9 tok/s (`52.9 ms/tok`) | **41.7 tok/s** (`6.38 tok/rnd`, 78.5% accept) | **2.21×** |
 | **Math (`255 tokens`, short ctx)** | — | **34.2 tok/s** (`4.55 tok/rnd`, 58.5% accept) | **1.81×** |
 | **Prose (`255 tokens`, short ctx)** | 18.9 tok/s (`53.0 ms/tok`) | **21.2 tok/s** (`2.30 tok/rnd`, 38.2% accept) | **1.12×** |
