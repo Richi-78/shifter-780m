@@ -5,6 +5,7 @@
 #include "common.glsl"
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 512) in;
+layout(constant_id = 0) const uint QWEN4 = 0;
 layout(push_constant, scalar) uniform P {
   uint64_t qkv, ab, alog, dtb, stateIn, stateOut, out_, normW, gate;
   uint qkHeads, vHeads, T, C, gateStride;
@@ -20,7 +21,7 @@ void main() {
   uint jl = lane & 7u, part = lane >> 3;
   uint j = sg * 8u + jl;
   uint i0 = part * 32u;
-  uint kh = h / (p.vHeads / p.qkHeads);
+  uint kh = (QWEN4 != 0u) ? (h % p.qkHeads) : (h / (p.vHeads / p.qkHeads));
 
   float alog = exp(F32(p.alog).v[h]);
   float dtb = F32(p.dtb).v[h];
@@ -98,7 +99,8 @@ void main() {
         uint64_t gOff = uint64_t(t) * p.gateStride * 4u + uint64_t(h) * 128u * 4u;
         uint64_t oOff = uint64_t(t) * p.vHeads * 128u * 4u + uint64_t(h) * 128u * 4u;
         vec4 gv = F4(p.gate + gOff).v[lane];
-        vec4 sgv = gv / (vec4(1.0) + exp(-gv));
+        vec4 sgv = (QWEN4 != 0u) ? (vec4(1.0) / (vec4(1.0) + exp(-gv)))
+                                 : (gv / (vec4(1.0) + exp(-gv)));
         F4(p.out_ + oOff).v[lane] = xv * inv * w4 * sgv;
       }
     }

@@ -61,6 +61,15 @@ struct Config {
   float situBeta = 0, situLinearBeta = 0, routeScale = 1.0f, logitSoftcap = 0;
   std::vector<bool> fullAttention; // per layer
   std::vector<bool> isSwa;         // per layer (Inkling 2)
+  // Qwen4 fields
+  uint32_t hcCount = 0, hcLowrank = 0;
+  uint32_t indexerHeads = 0, indexerHeadDim = 0, indexerBudget = 0, indexerPool = 0;
+  std::vector<uint32_t> pleLayers;
+  uint32_t pleNgramSize = 0, pleHeadsPerNgram = 0, pleHeadDim = 0, pleConvKernel = 0;
+  int32_t pleEosTokenId = 0;
+  std::vector<uint64_t> pleMultipliers;
+  std::vector<int64_t> pleHeadOffsets;
+  std::vector<int64_t> pleHeadVocabSizes;
 };
 
 class Checkpoint {

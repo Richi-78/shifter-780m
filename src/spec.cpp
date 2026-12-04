@@ -219,6 +219,10 @@ void Model::verify_forward(const std::vector<uint32_t> &tokens,
     inkling_verify_forward(tokens, outLogits);
     return;
   }
+  if (isQwen4_) {
+    qwen4_verify_forward(tokens, outLogits);
+    return;
+  }
   const uint32_t Tn = uint32_t(tokens.size());
   if (Tn < 2 || Tn > max_verify())
     throw sq::Error("verify_forward: tokens.size()=" + std::to_string(Tn) +
@@ -280,6 +284,10 @@ void Model::verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
                           const std::vector<float> &finalLogits, bool mtpHasFirst) {
   if (isInkling_) {
     inkling_verify_commit(tokens, keep, finalLogits);
+    return;
+  }
+  if (isQwen4_) {
+    qwen4_verify_commit(tokens, keep, finalLogits, mtpHasFirst);
     return;
   }
   const uint32_t Tn = uint32_t(tokens.size());

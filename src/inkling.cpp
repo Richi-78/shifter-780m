@@ -1328,18 +1328,21 @@ void Model::inkling_prefill(const std::vector<uint32_t> &ids) {
     gpu_.barrier();
 
     uint32_t subCount = 0;
+    const uint32_t totalVisits =
+        c.loopStart + c.loopPasses * (c.loopEnd - c.loopStart) + (c.layers - c.loopEnd);
+    uint32_t visit = 0;
     auto maybe_flush = [&](bool forceEnd) {
       ++subCount;
       if (!forceEnd && (subCount % opt_.layersPerSubmit == 0)) {
         gpu_.submit_wait();
         collect_timing();
+        emit_prefill_progress(uint32_t(s), Tn, uint32_t(ids.size()), visit, totalVisits);
         gpu_.begin();
         stamp("start");
       }
     };
 
     const uint64_t traceOff = ioLogitsOff_ + uint64_t(c.vocab) * 4;
-    uint32_t visit = 0;
     const uint64_t prefillTapStride = uint64_t(std::max<uint32_t>(opt_.chunk, 8u)) * H;
     auto capture_prefill_tap = [&](uint32_t v) {
       if (dspark_ && (v == 5u || v == 23u || v == 41u)) {
@@ -1441,6 +1444,7 @@ void Model::inkling_prefill(const std::vector<uint32_t> &ids) {
       std::memcpy(trace_.data(), static_cast<const char *>(io_.map) + traceOff, trace_.size() * 4);
     }
     collect_timing();
+    emit_prefill_progress(uint32_t(s), Tn, uint32_t(ids.size()), visit, totalVisits);
     pos_ += Tn;
   }
 

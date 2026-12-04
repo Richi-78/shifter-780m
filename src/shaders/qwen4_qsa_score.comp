@@ -1,0 +1,36 @@
+#version 460
+// Qwen4 QSA Lightning Indexer pool scorer:
+//   For query token t = gl_WorkGroupID.y and pool p = gl_WorkGroupID.x * 4 + sg:
+//     score[t, p] = sum_{h=0..3} max(0.0, dot(iqr[t, h], pooledK[p])) * rsqrt(128.0)
+// Grid = ((maxPools + 3) / 4, T), local_size_x = 128 (4 waves = 4 pools/WG).
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t iqr, pooledK, scores;
+  uint pos0, scoreStride;
+} p;
+
+void main() {
+  uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  uint pool = gl_WorkGroupID.x * 4u + sg;
+  uint t = gl_WorkGroupID.y;
+  uint realPools = (p.pos0 + t + 1u) >> 2;
+  if (pool >= realPools) return;
+
+  // Each lane holds 4 consecutive FP16 values of pooledK[pool] (128 / 32 = 4)
+  uvec2 pk2 = V2U(p.pooledK + uint64_t(pool) * 256u).v[lane];
+  vec4 kv = vec4(unpackHalf2x16(pk2.x), unpackHalf2x16(pk2.y));
+
+  uint64_t qBase = p.iqr + uint64_t(t) * 4u * 256u;
+  float sc = 0.0;
+  [[unroll]] for (uint h = 0u; h < 4u; ++h) {
+    uvec2 q2 = V2U(qBase + uint64_t(h) * 256u).v[lane];
+    vec4 qv = vec4(unpackHalf2x16(q2.x), unpackHalf2x16(q2.y));
+    float d = subgroupAdd(dot(qv, kv));
+    sc += max(d, 0.0);
+  }
+  if (lane == 0u) {
+    F32(p.scores + uint64_t(t) * p.scoreStride * 4u).v[pool] = sc * inversesqrt(128.0);
+  }
+}

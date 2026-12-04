@@ -1,0 +1,50 @@
+#version 460
+// Qwen4 QSA Lightning Indexer prep:
+//   Input qk [T, 640] FP32 = 4 Q heads (128) + 1 K head (128).
+//   Heads 0..3: RMSNorm(iq, qNorm [128] F32 folded) + NEOX RoPE (first rot=64 dims) -> iqr [T, 4, 128] FP16.
+//   Head 4:     raw unnormalized unrotated ik -> rawK[pos0 + t, 128] FP16.
+// Grid = (5, T), local_size_x = 128.
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t qk, qNorm, iqr, rawK;
+  uint pos0, rot, qkStride;
+  float eps, theta;
+} p;
+
+shared float red[4];
+shared float vals[128];
+
+void main() {
+  uint h = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  uint d = gl_LocalInvocationID.x;
+  uint pos = p.pos0 + t;
+  F32 X = F32(p.qk + uint64_t(t) * p.qkStride * 4u);
+
+  if (h == 4u) {
+    float v = X.v[512u + d];
+    F16(p.rawK + uint64_t(pos) * 128u * 2u).v[d] = float16_t(v);
+    return;
+  }
+
+  float a = X.v[h * 128u + d];
+  float s = subgroupAdd(a * a);
+  if (subgroupElect()) red[gl_SubgroupID] = s;
+  barrier();
+  float ss = red[0] + red[1] + red[2] + red[3];
+  a = a * inversesqrt(ss / 128.0 + p.eps) * F32(p.qNorm).v[d];
+  vals[d] = a;
+  barrier();
+
+  uint half_ = p.rot >> 1;
+  if (d < p.rot) {
+    uint i = d % half_;
+    float freq = pow(p.theta, -2.0 * float(i) / float(p.rot));
+    float ang = float(pos) * freq;
+    float c = cos(ang), sn = sin(ang);
+    a = (d < half_) ? (vals[d] * c - vals[d + half_] * sn)
+                    : (vals[d] * c + vals[d - half_] * sn);
+  }
+  F16(p.iqr + (uint64_t(t) * 4u + h) * 128u * 2u).v[d] = float16_t(a);
+}

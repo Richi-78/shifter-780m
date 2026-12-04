@@ -1,0 +1,86 @@
+#version 460
+// Qwen4 QSA per-16-token-tile exact pool union builder:
+// For each tile of up to 16 query tokens, collects the exact sorted union of
+// selPools[t0..t0+rows-1, 0..topK-1] into uvec2(poolId, mask16) entries where
+// bit q of mask16 is 1 iff query token t0+q selected poolId.
+// Grid = ((bt + 15) / 16), local_size_x = 512.
+// Works for arbitrary context lengths by sweeping 8,192-pool windows in 16 KB LDS.
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 512) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t selPools, unionBuf, unionCnt;
+  uint pos0, bt, topK, maxUnion;
+} p;
+
+shared uint sMask[4096]; // 16 KB: 2 x 16-bit masks packed per uint -> 8,192 pools/window
+shared uint sWcnt[16];
+
+void main() {
+  uint tile = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  uint t0 = tile * 16u;
+  if (t0 >= p.bt) return;
+  uint rows = min(16u, p.bt - t0);
+  uint maxPool = (p.pos0 + t0 + rows) >> 2;
+  uint totalEntries = rows * p.topK;
+
+  uint64_t outAddr = p.unionBuf + uint64_t(tile) * p.maxUnion * 8u;
+  V2U OUT = V2U(outAddr);
+  uint outBase = 0u;
+
+  for (uint wBase = 0u; wBase < maxPool; wBase += 8192u) {
+    uint wEnd = min(8192u, maxPool - wBase);
+    uint wWords = (wEnd + 1u) >> 1;
+    for (uint i = tid; i < wWords; i += 512u) sMask[i] = 0u;
+    barrier();
+
+    for (uint idx = tid; idx < totalEntries; idx += 512u) {
+      uint q = idx / p.topK;
+      uint k = idx - q * p.topK;
+      uint realP = (p.pos0 + t0 + q + 1u) >> 2;
+      if (k < min(realP, p.topK)) {
+        uint pid = U32(p.selPools + uint64_t(t0 + q) * p.topK * 4u).v[k];
+        if (pid >= wBase && pid < wBase + wEnd) {
+          uint rel = pid - wBase;
+          uint bit = (1u << q) << ((rel & 1u) * 16u);
+          atomicOr(sMask[rel >> 1], bit);
+        }
+      }
+    }
+    barrier();
+
+    for (uint off = 0u; off < wEnd; off += 512u) {
+      uint rel = off + tid;
+      uint m = 0u;
+      if (rel < wEnd) {
+        uint w = sMask[rel >> 1];
+        m = ((rel & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16);
+      }
+      bool hasPool = (m != 0u);
+      uvec4 bal = subgroupBallot(hasPool);
+      uint wCnt = subgroupBallotBitCount(bal);
+      uint wRank = subgroupBallotExclusiveBitCount(bal);
+      if (lane == 0u) sWcnt[sg] = wCnt;
+      barrier();
+      uint wOff = 0u, blockTot = 0u;
+      [[unroll]] for (uint w = 0u; w < 16u; ++w) {
+        uint c = sWcnt[w];
+        if (w < sg) wOff += c;
+        blockTot += c;
+      }
+      if (hasPool) {
+        OUT.v[outBase + wOff + wRank] = uvec2(wBase + rel, m);
+      }
+      outBase += blockTot;
+      barrier();
+    }
+  }
+
+  if (tid == 0u) {
+    U32(p.unionCnt).v[tile] = outBase;
+  }
+}

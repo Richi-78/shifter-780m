@@ -1,0 +1,20 @@
+#version 460
+// Qwen4 replicate token embeddings [T, H] -> HC residual streams [T, 4, H] in 1 dispatch
+// (replaces T * 4 individual vkCmdCopyBuffer calls).
+// Grid = (T), local_size_x = 512 (H = 2048 -> 1 vec4/thread).
+#include "common.glsl"
+layout(local_size_x = 512) in;
+layout(push_constant, scalar) uniform P { uint64_t src, dst; uint H, pad_; } p;
+
+void main() {
+  uint t = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint H4 = p.H >> 2;
+  if (tid >= H4) return;
+  vec4 v = F4(p.src + uint64_t(t) * p.H * 4u).v[tid];
+  uint64_t dBase = p.dst + uint64_t(t) * 4u * p.H * 4u;
+  F4(dBase + uint64_t(0u) * p.H * 4u).v[tid] = v;
+  F4(dBase + uint64_t(1u) * p.H * 4u).v[tid] = v;
+  F4(dBase + uint64_t(2u) * p.H * 4u).v[tid] = v;
+  F4(dBase + uint64_t(3u) * p.H * 4u).v[tid] = v;
+}

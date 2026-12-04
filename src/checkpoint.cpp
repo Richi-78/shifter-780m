@@ -143,7 +143,7 @@ void Checkpoint::parse_header() {
     }
   }
   if (schema != "shifter-ggml-0.1" ||
-      (profile != "qwen35-mapped-sq" && profile != "inkling2-mapped-sq"))
+      (profile != "qwen35-mapped-sq" && profile != "inkling2-mapped-sq" && profile != "qwen4-mapped-sq"))
     throw Error("unsupported Shifter profile '" + profile + "' / schema '" + schema + "'");
   for (uint64_t i = 0; i < nt; ++i) {
     auto name = c.str();
@@ -160,7 +160,7 @@ void Checkpoint::parse_header() {
 void Checkpoint::parse_map(const std::string &text) {
   json m = json::parse(text);
   const std::string fmt = m["contract"]["format_version"];
-  if ((fmt != "ggml-qwen35-mapped-0.1" && fmt != "ggml-inkling2-mapped-0.1") ||
+  if ((fmt != "ggml-qwen35-mapped-0.1" && fmt != "ggml-inkling2-mapped-0.1" && fmt != "ggml-qwen4-mapped-0.1") ||
       m["contract"]["execution_profile"] != "protected-a8")
     throw Error("unsupported model-map contract");
   const json &c = m["model_components"]["text"]["config"];
@@ -213,6 +213,25 @@ void Checkpoint::parse_map(const std::string &text) {
     k.sharedFf = c["shared_expert_intermediate_size"];
     for (auto &t : c["layer_types"])
       k.fullAttention.push_back(t == "full_attention");
+    if (fmt == "ggml-qwen4-mapped-0.1") {
+      k.hcCount = c["hc_count"];
+      k.hcLowrank = c["hc_lowrank"];
+      k.indexerHeads = c["indexer_n_heads"];
+      k.indexerHeadDim = c["indexer_head_dim"];
+      k.indexerBudget = c["indexer_budget"];
+      k.indexerPool = c["indexer_compress_ratio"];
+      if (c.contains("ple_layers")) {
+        for (auto &v : c["ple_layers"]) k.pleLayers.push_back(v.get<uint32_t>());
+        k.pleNgramSize = c.value("ple_ngram_size", 3u);
+        k.pleHeadsPerNgram = c.value("ple_heads_per_ngram", 8u);
+        k.pleHeadDim = c.value("ple_head_dim", 128u);
+        k.pleConvKernel = c.value("ple_conv_kernel", 4u);
+        k.pleEosTokenId = c.value("ple_eos_token_id", 248044);
+        for (auto &v : c["ple_layer_multipliers"]) k.pleMultipliers.push_back(v.get<uint64_t>());
+        for (auto &v : c["ple_head_offsets"]) k.pleHeadOffsets.push_back(v.get<int64_t>());
+        for (auto &v : c["ple_head_vocab_sizes"]) k.pleHeadVocabSizes.push_back(v.get<int64_t>());
+      }
+    }
   }
 
   for (auto &e : m["storage"]) {

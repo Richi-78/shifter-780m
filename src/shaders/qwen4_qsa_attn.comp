@@ -1,0 +1,161 @@
+#version 460
+// Qwen4 QSA block-sparse GQA attention (8 Q heads per KV head, head_dim = 256, scale = 1/16):
+// Attends to topPools (<= 512) selected 4-token blocks from selPools[t, 0..topPools-1]
+// plus the incomplete tail [realPools*4 .. pos0+t] (0..3 tokens).
+//
+// Two modes via spec constant DECODE_SPLIT:
+// - DECODE_SPLIT == 1 (decode/verify T = 1..5):
+//     Grid = (nkv = 2, chunks = 16, T), local_size_x = 256 (8 waves = 8 Q heads per KV head).
+//     Each chunk covers 32 selected pools (128 cells; last chunk also covers tail 0..3 cells).
+//     Writes (m, l, o[256]) into `part` in attn_merge.comp's exact format!
+// - DECODE_SPLIT == 0 (prefill T > 5):
+//     Grid = (nkv = 2, T), local_size_x = 256 (8 waves = 8 Q heads per KV head).
+//     Processes all topPools + tail in one WG, applies sigmoid(gate), writes `out_` (FP32 or FP16).
+//
+// K/V cells are staged into 4 KB LDS (4 cells of a pool at once) so all 8 Q heads share 1 DRAM load!
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint DECODE_SPLIT = 1;
+layout(constant_id = 1) const uint OUT_FP16 = 0;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t q, kcache, vcache, selPools, partOrOut, gate;
+  uint nh, nkv, pos0, capacity, chunks, topK, gateStride;
+} p;
+
+shared float16_t sK[4][256];
+shared float16_t sV[4][256];
+shared uint sPools[32];
+
+void main() {
+  uint kvh = gl_WorkGroupID.x;
+  uint chunk = (DECODE_SPLIT != 0u) ? gl_WorkGroupID.y : 0u;
+  uint t = (DECODE_SPLIT != 0u) ? gl_WorkGroupID.z : gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  uint qh = kvh * 8u + sg; // 8 Q heads per KV head
+  uint pos = p.pos0 + t;
+  uint realPools = (pos + 1u) >> 2;
+  uint topPools = min(realPools, p.topK);
+  uint tail = (pos + 1u) & 3u;
+
+  // Load this wave's Q head (256 floats -> 8 floats/lane = 2 vec4s/lane, scaled by 1/16)
+  uint64_t qAddr = p.q + (uint64_t(t) * p.nh + qh) * 256u * 4u;
+  vec4 q0 = F4(qAddr).v[lane] * (1.0 / 16.0);
+  vec4 q1 = F4(qAddr).v[lane + 32u] * (1.0 / 16.0);
+
+  vec4 o0 = vec4(0.0), o1 = vec4(0.0);
+  float m = -1e30, l = 0.0;
+
+  uint64_t kBase = p.kcache + uint64_t(kvh) * p.capacity * 512u;
+  uint64_t vBase = p.vcache + uint64_t(kvh) * p.capacity * 512u;
+  U32 SEL = U32(p.selPools + uint64_t(t) * p.topK * 4u);
+
+  uint pStart = (DECODE_SPLIT != 0u) ? (chunk * 32u) : 0u;
+  uint pEnd = (DECODE_SPLIT != 0u) ? min(topPools, (chunk + 1u) * 32u) : topPools;
+  bool doTail = (DECODE_SPLIT == 0u) || (chunk + 1u == p.chunks);
+
+  // Process pools in batches of up to 32 (preload pool IDs into LDS)
+  for (uint pb = pStart; pb < pEnd; pb += 32u) {
+    uint bCnt = min(32u, pEnd - pb);
+    if (tid < bCnt) sPools[tid] = SEL.v[pb + tid];
+    barrier();
+
+    for (uint bi = 0u; bi < bCnt; ++bi) {
+      uint cell0 = sPools[bi] * 4u;
+      // All 256 threads cooperatively load 4 cells x 256 halfs (4 halfs/thread)
+      uint cIdx = tid >> 6;          // 0..3
+      uint d4 = (tid & 63u) << 2;    // 0, 4, ..., 252
+      uint64_t cellOff = uint64_t(cell0 + cIdx) * 512u;
+      uvec2 kp = V2U(kBase + cellOff).v[tid & 63u];
+      uvec2 vp = V2U(vBase + cellOff).v[tid & 63u];
+      vec2 k01 = unpackHalf2x16(kp.x), k23 = unpackHalf2x16(kp.y);
+      vec2 v01 = unpackHalf2x16(vp.x), v23 = unpackHalf2x16(vp.y);
+      sK[cIdx][d4 + 0u] = float16_t(k01.x); sK[cIdx][d4 + 1u] = float16_t(k01.y);
+      sK[cIdx][d4 + 2u] = float16_t(k23.x); sK[cIdx][d4 + 3u] = float16_t(k23.y);
+      sV[cIdx][d4 + 0u] = float16_t(v01.x); sV[cIdx][d4 + 1u] = float16_t(v01.y);
+      sV[cIdx][d4 + 2u] = float16_t(v23.x); sV[cIdx][d4 + 3u] = float16_t(v23.y);
+      barrier();
+
+      [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+        uint d0 = lane * 4u, d1 = (lane + 32u) * 4u;
+        vec4 kv0 = vec4(float(sK[j][d0]), float(sK[j][d0 + 1u]), float(sK[j][d0 + 2u]), float(sK[j][d0 + 3u]));
+        vec4 kv1 = vec4(float(sK[j][d1]), float(sK[j][d1 + 1u]), float(sK[j][d1 + 2u]), float(sK[j][d1 + 3u]));
+        float s = subgroupAdd(dot(q0, kv0) + dot(q1, kv1));
+        float mNew = max(m, s);
+        float alpha = exp(m - mNew);
+        float p_ = exp(s - mNew);
+        vec4 vv0 = vec4(float(sV[j][d0]), float(sV[j][d0 + 1u]), float(sV[j][d0 + 2u]), float(sV[j][d0 + 3u]));
+        vec4 vv1 = vec4(float(sV[j][d1]), float(sV[j][d1 + 1u]), float(sV[j][d1 + 2u]), float(sV[j][d1 + 3u]));
+        o0 = fma(vec4(p_), vv0, o0 * alpha);
+        o1 = fma(vec4(p_), vv1, o1 * alpha);
+        l = fma(l, alpha, p_);
+        m = mNew;
+      }
+      barrier();
+    }
+  }
+
+  // Incomplete tail cells [realPools*4 .. pos] (0..3 tokens)
+  if (doTail && tail > 0u) {
+    uint cell0 = realPools * 4u;
+    uint cIdx = tid >> 6;
+    uint d4 = (tid & 63u) << 2;
+    if (cIdx < tail) {
+      uint64_t cellOff = uint64_t(cell0 + cIdx) * 512u;
+      uvec2 kp = V2U(kBase + cellOff).v[tid & 63u];
+      uvec2 vp = V2U(vBase + cellOff).v[tid & 63u];
+      vec2 k01 = unpackHalf2x16(kp.x), k23 = unpackHalf2x16(kp.y);
+      vec2 v01 = unpackHalf2x16(vp.x), v23 = unpackHalf2x16(vp.y);
+      sK[cIdx][d4 + 0u] = float16_t(k01.x); sK[cIdx][d4 + 1u] = float16_t(k01.y);
+      sK[cIdx][d4 + 2u] = float16_t(k23.x); sK[cIdx][d4 + 3u] = float16_t(k23.y);
+      sV[cIdx][d4 + 0u] = float16_t(v01.x); sV[cIdx][d4 + 1u] = float16_t(v01.y);
+      sV[cIdx][d4 + 2u] = float16_t(v23.x); sV[cIdx][d4 + 3u] = float16_t(v23.y);
+    }
+    barrier();
+    for (uint j = 0u; j < tail; ++j) {
+      uint d0 = lane * 4u, d1 = (lane + 32u) * 4u;
+      vec4 kv0 = vec4(float(sK[j][d0]), float(sK[j][d0 + 1u]), float(sK[j][d0 + 2u]), float(sK[j][d0 + 3u]));
+      vec4 kv1 = vec4(float(sK[j][d1]), float(sK[j][d1 + 1u]), float(sK[j][d1 + 2u]), float(sK[j][d1 + 3u]));
+      float s = subgroupAdd(dot(q0, kv0) + dot(q1, kv1));
+      float mNew = max(m, s);
+      float alpha = exp(m - mNew);
+      float p_ = exp(s - mNew);
+      vec4 vv0 = vec4(float(sV[j][d0]), float(sV[j][d0 + 1u]), float(sV[j][d0 + 2u]), float(sV[j][d0 + 3u]));
+      vec4 vv1 = vec4(float(sV[j][d1]), float(sV[j][d1 + 1u]), float(sV[j][d1 + 2u]), float(sV[j][d1 + 3u]));
+      o0 = fma(vec4(p_), vv0, o0 * alpha);
+      o1 = fma(vec4(p_), vv1, o1 * alpha);
+      l = fma(l, alpha, p_);
+      m = mNew;
+    }
+  }
+
+  if (DECODE_SPLIT != 0u) {
+    uint64_t pAddr = p.partOrOut + ((uint64_t(t) * p.nh + qh) * p.chunks + chunk) * 258u * 4u;
+    F32 P = F32(pAddr);
+    if (lane == 0u) {
+      P.v[0] = m;
+      P.v[1] = l;
+    }
+    uint d0 = 2u + lane * 4u, d1 = 2u + (lane + 32u) * 4u;
+    P.v[d0 + 0u] = o0.x; P.v[d0 + 1u] = o0.y; P.v[d0 + 2u] = o0.z; P.v[d0 + 3u] = o0.w;
+    P.v[d1 + 0u] = o1.x; P.v[d1 + 1u] = o1.y; P.v[d1 + 2u] = o1.z; P.v[d1 + 3u] = o1.w;
+  } else {
+    float invL = 1.0 / l;
+    uint64_t gAddr = p.gate + (uint64_t(t) * p.gateStride + qh * 256u) * 4u;
+    vec4 g0 = F4(gAddr).v[lane];
+    vec4 g1 = F4(gAddr).v[lane + 32u];
+    vec4 r0 = (o0 * invL) / (vec4(1.0) + exp(-g0));
+    vec4 r1 = (o1 * invL) / (vec4(1.0) + exp(-g1));
+    if (OUT_FP16 != 0u) {
+      uint64_t oAddr = p.partOrOut + (uint64_t(t) * p.nh + qh) * 256u * 2u;
+      V2U(oAddr).v[lane] = uvec2(packHalf2x16(r0.xy), packHalf2x16(r0.zw));
+      V2U(oAddr).v[lane + 32u] = uvec2(packHalf2x16(r1.xy), packHalf2x16(r1.zw));
+    } else {
+      uint64_t oAddr = p.partOrOut + (uint64_t(t) * p.nh + qh) * 256u * 4u;
+      F4(oAddr).v[lane] = r0;
+      F4(oAddr).v[lane + 32u] = r1;
+    }
+  }
+}

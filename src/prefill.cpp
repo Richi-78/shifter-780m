@@ -523,6 +523,10 @@ void Model::prefill(const std::vector<uint32_t> &ids) {
     inkling_prefill(ids);
     return;
   }
+  if (isQwen4_) {
+    qwen4_prefill(ids);
+    return;
+  }
   const auto &c = ck_.config();
   const uint32_t H = c.hidden;
   if (pos_ + ids.size() > opt_.capacity)
@@ -578,6 +582,7 @@ void Model::prefill(const std::vector<uint32_t> &ids) {
       if ((i + 1) % opt_.layersPerSubmit == 0 && i + 1 < c.layers) {
         gpu_.submit_wait();
         collect_timing();
+        emit_prefill_progress(uint32_t(s), Tn, uint32_t(ids.size()), i + 1, c.layers);
         gpu_.begin();
         stamp("start");
       }
@@ -644,6 +649,7 @@ void Model::prefill(const std::vector<uint32_t> &ids) {
     gpu_.host_barrier();
     gpu_.submit_wait();
     collect_timing();
+    emit_prefill_progress(uint32_t(s), Tn, uint32_t(ids.size()), c.layers, c.layers);
     pos_ += Tn;
   }
   lastLogits_.resize(c.vocab);

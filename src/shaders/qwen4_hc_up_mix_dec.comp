@@ -1,0 +1,92 @@
+#version 460
+// Qwen4 FUSED HC up-projection + sigmoid gate + 4-stream xn collapse for decode (BT=1) & verify (BT=2..5)!
+//   gate[t, s, c] = (W_up[s*H + c] @ a8_lo[t]) * scaleOut[s*H + c]   (K = 256, N = 4*H = 8192)
+//   cur[t, c]     = 0.25 * sum_{s=0..3} xn[t, s, c] * sigmoid(gate[t, s, c])
+//
+// - LANES = 16 (100% lane utilization for K=256 = 16 uvec4s -> 1 single coalesced V4 load per stream!).
+// - Stages all BT compact Rec256 A8 vectors in <= 1.28 KB LDS, reuses W_up across all BT tokens!
+// - Eliminates hc_gate DRAM buffer, q4_hc_mix kernel, and 1 barrier per HC sublayer!
+// Grid = (H / 8), local_size_x = 128 (8 channels/WG).
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint BT = 1;
+layout(constant_id = 1) const uint XN_FP16 = 1;
+layout(constant_id = 2) const uint A8_REC_STRIDE = 768;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t w, a8, scaleOut, xn, out_;
+  uint H, pad_;
+} p;
+
+const float LOG2E = 1.4426950408889634;
+shared uvec4 sX[BT][16];
+shared float sScale[BT];
+shared uint sNo[BT];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint lane = gl_SubgroupInvocationID;
+  uint sub = lane >> 4u, l = lane & 15u;
+  uint c = gl_WorkGroupID.x * 8u + gl_SubgroupID * 2u + sub;
+
+  for (uint e = tid; e < BT * 16u; e += 128u) {
+    uint t = e >> 4u;
+    uint wi = e & 15u;
+    sX[t][wi] = V4(p.a8 + uint64_t(t) * A8_REC_STRIDE + A8_CODES).v[wi];
+  }
+  if (tid < BT) {
+    uint64_t a8 = p.a8 + uint64_t(tid) * A8_REC_STRIDE;
+    sScale[tid] = F32(a8).v[0];
+    sNo[tid] = U32(a8).v[1];
+  }
+  barrier();
+
+  if (c >= p.H) return;
+
+  float sumAcc[BT];
+  [[unroll]] for (uint t = 0u; t < BT; ++t) sumAcc[t] = 0.0;
+
+  [[unroll]] for (uint s = 0u; s < 4u; ++s) {
+    uint wRow = s * p.H + c;
+    uint64_t wAddr = p.w + uint64_t(wRow) * 256u;
+    uvec4 w = V4(wAddr).v[l];
+    float so = bf16_at(p.scaleOut, wRow);
+
+    [[unroll]] for (uint t = 0u; t < BT; ++t) {
+      uvec4 x = sX[t][l];
+      int acc = dotPacked4x8EXT(int(w.x), int(x.x)) + dotPacked4x8EXT(int(w.y), int(x.y)) +
+                dotPacked4x8EXT(int(w.z), int(x.z)) + dotPacked4x8EXT(int(w.w), int(x.w));
+      acc = subgroupClusteredAdd(acc, 16u);
+
+      float sparse = 0.0;
+      uint no = sNo[t];
+      if (no > 0u) {
+        uint64_t a8 = p.a8 + uint64_t(t) * A8_REC_STRIDE;
+        for (uint k = l; k < no; k += 16u) {
+          uint col = U32(a8).v[2u + k];
+          sparse += float(I8(wAddr).v[col]) * F32(a8).v[34u + k];
+        }
+        sparse = subgroupClusteredAdd(sparse, 16u);
+      }
+
+      if (l == 0u) {
+        float g = (float(acc) * sScale[t] + sparse) * so;
+        float xv;
+        if (XN_FP16 != 0u) {
+          xv = float(F16(p.xn + ((uint64_t(t) * 4u + s) * p.H + c) * 2u).v[0]);
+        } else {
+          xv = F32(p.xn + ((uint64_t(t) * 4u + s) * p.H + c) * 4u).v[0];
+        }
+        sumAcc[t] += xv / (1.0 + exp2(-g * LOG2E));
+      }
+    }
+  }
+
+  if (l == 0u) {
+    [[unroll]] for (uint t = 0u; t < BT; ++t) {
+      F32(p.out_ + (uint64_t(t) * p.H + c) * 4u).v[0] = 0.25 * sumAcc[t];
+    }
+  }
+}

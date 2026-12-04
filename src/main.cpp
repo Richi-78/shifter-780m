@@ -68,6 +68,7 @@ int main(int argc, char **argv) try {
     else if (a == "--check-decode") checkDecode = true;
     else if (a == "--mtp") o.mtp = true;
     else if (a == "--draft") { o.draft = next(); o.mtp = true; }
+    else if (a == "--engram") o.engram = next();
     else if (a == "--spec-k") { o.specK = uint32_t(std::stoul(next())); if (o.specK) o.mtp = true; }
     else if (a == "--mtp-vocab") { o.mtpVocab = uint32_t(std::stoul(next())); o.mtpVocabSet = true; }
     else if (a == "--check-mtp") { checkMtp = true; o.mtp = true; }

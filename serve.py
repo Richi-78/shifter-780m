@@ -61,10 +61,12 @@ def prefix_key(model_fp, tokens):
 class Engine:
     """The C++ worker process and the token sequence its state holds."""
 
-    def __init__(self, model, capacity, engine, cache_dir=None, draft="", spec_k=3, mtp_vocab=65536, eos=QWEN_EOS):
+    def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", spec_k=3, mtp_vocab=65536, eos=QWEN_EOS):
         cmd = [engine, "--model", model, "--serve", "--capacity", str(capacity)]
         if draft:
             cmd += ["--draft", draft]
+        if engram:
+            cmd += ["--engram", engram]
         if spec_k > 0:
             cmd += ["--spec-k", str(spec_k), "--mtp-vocab", str(mtp_vocab)]
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
@@ -77,6 +79,8 @@ class Engine:
         self.model_fp = model_fingerprint(model)
         if draft:
             self.model_fp = hashlib.sha256((self.model_fp + ":" + model_fingerprint(draft)).encode()).hexdigest()[:32]
+        if engram:
+            self.model_fp = hashlib.sha256((self.model_fp + ":" + model_fingerprint(engram)).encode()).hexdigest()[:32]
         self.cache_dir = cache_dir or ""
         self.tokens = []      # sequence the engine state has consumed
         self.active = {}      # slot -> tokens strictly along the current valid KV prefix
@@ -84,18 +88,41 @@ class Engine:
         self.disk_pins = {}   # key -> {"tokens": [...], "kv_path": str, "meta_path": str, "updated": float}
         self.last_cache = "miss"
         self.last_spec = (0, 0, 0)  # (rounds, accepted, drafted)
+        self._progress_ctx = None
         self.lock = threading.Lock()
         if self.cache_dir:
             self._load_disk_cache()
 
+    def _on_progress(self, msg):
+        ctx = self._progress_ctx
+        done = int(msg.get("done", 0))
+        total = int(msg.get("total", 0))
+        if ctx is not None:
+            done += ctx["base"]
+            total = ctx["total"]
+            elapsed = max(1e-3, time.monotonic() - ctx["t0"])
+        else:
+            elapsed = max(1e-3, float(msg.get("seconds", 0.0)))
+        pct = (100.0 * done / total) if total > 0 else 0.0
+        tok_s = done / elapsed
+        eta = ((total - done) / tok_s) if (tok_s > 0.0 and total >= done) else 0.0
+        sys.stderr.write(
+            f"prefill: {done}/{total} tokens ({pct:.0f}%, {tok_s:.0f} tok/s, {elapsed:.1f}s, ETA {eta:.1f}s)\n"
+        )
+        sys.stderr.flush()
+
     def read(self):
-        line = self.p.stdout.readline()
-        if not line:
-            raise RuntimeError("engine exited")
-        msg = json.loads(line)
-        if "error" in msg:
-            raise RuntimeError(msg["error"])
-        return msg
+        while True:
+            line = self.p.stdout.readline()
+            if not line:
+                raise RuntimeError("engine exited")
+            msg = json.loads(line)
+            if msg.get("progress"):
+                self._on_progress(msg)
+                continue
+            if "error" in msg:
+                raise RuntimeError(msg["error"])
+            return msg
 
     def call(self, **req):
         self.p.stdin.write(json.dumps(req) + "\n")
@@ -299,32 +326,37 @@ class Engine:
             checkpoints[split] = "active_split"
 
         fed = 0
-        for pos in sorted(checkpoints):
-            kind = checkpoints[pos]
-            if done < pos:
-                self.call(op="feed", ids=prompt[done:pos])
-                fed += pos - done
-                done = pos
-            if kind == "pin":
-                slot = self._choose_pin_slot()
-                toks = list(prompt[:done])
-                key = prefix_key(self.model_fp, toks)
-                self.call(op="snapshot", slot=slot, kv=True)
-                self.pinned[slot] = {"tokens": toks, "key": key, "last_used": time.monotonic()}
-                self._save_pin_to_disk(slot, toks, key)
-            elif kind == "active_sys":
-                self.call(op="snapshot", slot=ACTIVE_SYS_SLOT, kv=False)
-                self.active[ACTIVE_SYS_SLOT] = list(prompt[:done])
-            elif kind == "active_query":
-                self.call(op="snapshot", slot=ACTIVE_QUERY_SLOT, kv=False)
-                self.active[ACTIVE_QUERY_SLOT] = list(prompt[:done])
-            elif kind == "active_split":
-                self.call(op="snapshot", slot=ACTIVE_SPLIT_SLOT, kv=False)
-                self.active[ACTIVE_SPLIT_SLOT] = list(prompt[:done])
+        self._progress_ctx = {"base": 0, "total": max(0, len(prompt) - done), "t0": time.monotonic()}
+        try:
+            for pos in sorted(checkpoints):
+                kind = checkpoints[pos]
+                if done < pos:
+                    self.call(op="feed", ids=prompt[done:pos])
+                    fed += pos - done
+                    self._progress_ctx["base"] = fed
+                    done = pos
+                if kind == "pin":
+                    slot = self._choose_pin_slot()
+                    toks = list(prompt[:done])
+                    key = prefix_key(self.model_fp, toks)
+                    self.call(op="snapshot", slot=slot, kv=True)
+                    self.pinned[slot] = {"tokens": toks, "key": key, "last_used": time.monotonic()}
+                    self._save_pin_to_disk(slot, toks, key)
+                elif kind == "active_sys":
+                    self.call(op="snapshot", slot=ACTIVE_SYS_SLOT, kv=False)
+                    self.active[ACTIVE_SYS_SLOT] = list(prompt[:done])
+                elif kind == "active_query":
+                    self.call(op="snapshot", slot=ACTIVE_QUERY_SLOT, kv=False)
+                    self.active[ACTIVE_QUERY_SLOT] = list(prompt[:done])
+                elif kind == "active_split":
+                    self.call(op="snapshot", slot=ACTIVE_SPLIT_SLOT, kv=False)
+                    self.active[ACTIVE_SPLIT_SLOT] = list(prompt[:done])
 
-        if done < len(prompt):
-            self.call(op="feed", ids=prompt[done:])
-            fed += len(prompt) - done
+            if done < len(prompt):
+                self.call(op="feed", ids=prompt[done:])
+                fed += len(prompt) - done
+        finally:
+            self._progress_ctx = None
         self.tokens = list(prompt)
         return fed
 
@@ -343,7 +375,11 @@ class Engine:
         try:
             self.call(op="reset")
             self.last_cache = "ephemeral"
-            self.call(op="feed", ids=prompt)
+            self._progress_ctx = {"base": 0, "total": len(prompt), "t0": time.monotonic()}
+            try:
+                self.call(op="feed", ids=prompt)
+            finally:
+                self._progress_ctx = None
             self.call(op="begin", stop=list(self.eos), **sampling)
             if self.spec_k > 0 and allow_spec:
                 emitted = rounds = accepted = drafted = 0
@@ -672,6 +708,7 @@ class Model:
         g = sqref.Gguf(args.model)
         arch = g.meta.get("general.architecture", "")
         self.is_inkling = (arch == "inkling2_loop")
+        self.is_qwen4 = (arch == "qwen4exp")
         self.eos = INKLING_EOS if self.is_inkling else QWEN_EOS
         self.tok = _load_tokenizer(g, args.model)
         from jinja2.sandbox import ImmutableSandboxedEnvironment
@@ -691,14 +728,14 @@ class Model:
             tmpl_src = g.meta["tokenizer.chat_template"]
         tmpl_src = re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", tmpl_src)
         self.template = env.from_string(tmpl_src)
-        default_name = "inkling-2-mini" if self.is_inkling else "qwen3.6-35b-a3b-sq4"
+        default_name = "inkling-2-mini" if self.is_inkling else ("qwen4-35b-a3b-shi4" if self.is_qwen4 else "qwen3.6-35b-a3b-sq4")
         self.name = args.name or default_name
         self.default_thinking = False if args.no_thinking else None
         self.preserve_thinking = not args.no_preserve_thinking
         spec_k = (7 if args.draft else 3) if args.spec_k is None else args.spec_k
         mtp_vocab = (0 if args.draft else 65536) if args.mtp_vocab is None else args.mtp_vocab
         self.engine = Engine(args.model, args.capacity, args.engine, cache_dir=args.cache_dir,
-                             draft=args.draft, spec_k=spec_k, mtp_vocab=mtp_vocab, eos=self.eos)
+                             draft=args.draft, engram=args.engram, spec_k=spec_k, mtp_vocab=mtp_vocab, eos=self.eos)
         del g
 
     def template_kwargs(self, body, ephemeral=False):
@@ -757,6 +794,37 @@ class Model:
             if re_eff is not None:
                 keep["reasoning_effort"] = re_eff
             return keep
+
+        if self.is_qwen4:
+            if kwargs.get("preserve_thinking") is None:
+                kwargs.pop("preserve_thinking", None)
+                if body.get("preserve_thinking") is not None:
+                    kwargs["preserve_thinking"] = as_bool(body["preserve_thinking"], "preserve_thinking")
+                elif self.preserve_thinking:
+                    kwargs["preserve_thinking"] = True
+            else:
+                kwargs["preserve_thinking"] = as_bool(kwargs["preserve_thinking"], "preserve_thinking")
+            if effort is not None:
+                if not isinstance(effort, str):
+                    raise ValueError("reasoning_effort must be a string")
+                norm = effort.strip().lower()
+                q4_map = {"none": "off", "off": "off", "disabled": "off", "false": "off",
+                          "minimal": "low", "low": "low", "medium": "high", "high": "high",
+                          "on": "high", "true": "high", "xhigh": "xhigh", "max": "xhigh"}
+                if norm not in q4_map:
+                    raise ValueError(f"unsupported reasoning_effort: {effort!r}")
+                kwargs["reasoning_effort"] = q4_map[norm]
+            elif kwargs.get("enable_thinking") is None:
+                kwargs.pop("enable_thinking", None)
+                if body.get("enable_thinking") is not None:
+                    kwargs["enable_thinking"] = as_bool(body["enable_thinking"], "enable_thinking")
+                elif ephemeral:
+                    kwargs["reasoning_effort"] = "off"
+                elif self.default_thinking is not None:
+                    kwargs["enable_thinking"] = self.default_thinking
+            else:
+                kwargs["enable_thinking"] = as_bool(kwargs["enable_thinking"], "enable_thinking")
+            return kwargs
 
         if kwargs.get("preserve_thinking") is None:
             kwargs.pop("preserve_thinking", None)
@@ -890,7 +958,7 @@ class Model:
             skip_special_tokens=None):
         """Yield (delta_text, finish) pieces; holds the engine lock throughout."""
         if skip_special_tokens is None:
-            skip_special_tokens = not self.is_inkling
+            skip_special_tokens = not (self.is_inkling or self.is_qwen4)
         max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or 4096)
         stops = body.get("stop") or []
         if isinstance(stops, str):
@@ -1007,7 +1075,7 @@ class Handler(BaseHTTPRequestHandler):
         m = self.model
         ephemeral = is_ephemeral_request(body)
         prompt = m.render(body, ephemeral=ephemeral)
-        thinking = prompt.endswith("<think>\n")
+        thinking = prompt.endswith(("<think>\n", "<think>"))
         ids = m.tok.encode(prompt, add_special_tokens=False).ids
         cid, created = "chatcmpl-" + uuid.uuid4().hex, int(time.time())
         base = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": m.name}
@@ -1152,6 +1220,8 @@ def main():
     ap.add_argument("--model", default=os.path.join(HERE, "models/Qwen3.6-35B-A3B-SQ4.gguf"))
     ap.add_argument("--draft", default="",
                     help="Optional DSpark drafter GGUF (e.g. models/inkling2/Inkling-2-Mini-DSpark.gguf)")
+    ap.add_argument("--engram", default="",
+                    help="Optional PLE engram GGUF for Qwen4 (auto-detected next to --model if omitted)")
     ap.add_argument("--engine", default=os.path.join(HERE, "build/engine"))
     ap.add_argument("--name", default=None,
                     help="Model id reported by /v1/models (default: inferred from checkpoint)")

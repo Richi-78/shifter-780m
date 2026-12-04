@@ -1,0 +1,26 @@
+#version 460
+// Qwen4 HC low-rank activation & inject scaling:
+//   lo[t, r]     = silu(in_[t, r] * invHc)       for r in [0, lr)
+//   inject[t, s] = in_[t, lr + s] * invHc        for s in [0, hc)  (when inject != 0)
+// Grid = (T), local_size_x = 256 (supports lr <= 256; loops if lr > 256).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t in_, lo, inject;
+  uint lr, hc, inStride;
+} p;
+
+void main() {
+  uint t = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  float invHc = 1.0 / float(p.hc);
+  F32 IN = F32(p.in_ + uint64_t(t) * p.inStride * 4u);
+  F32 LO = F32(p.lo + uint64_t(t) * p.lr * 4u);
+  for (uint r = tid; r < p.lr; r += 256u) {
+    float v = IN.v[r] * invHc;
+    LO.v[r] = v / (1.0 + exp(-v));
+  }
+  if (p.inject != 0u && tid < p.hc) {
+    F32(p.inject + uint64_t(t) * p.hc * 4u).v[tid] = IN.v[p.lr + tid] * invHc;
+  }
+}

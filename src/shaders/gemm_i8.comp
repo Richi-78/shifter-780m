@@ -10,6 +10,7 @@
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint SW = 4;
 layout(constant_id = 1) const uint OUT_FP16 = 0;
+layout(constant_id = 2) const uint A8_REC_STRIDE = 4608;
 
 layout(push_constant, scalar) uniform P {
   uint64_t w, a8, scaleOut, y, cnt, off, corr, tiles;
@@ -43,7 +44,7 @@ void main() {
   if (tid < TM) {
     uint rec = t0 + min(tid, nt - 1);
     tokRec[tid] = rec;
-    uint64_t a8 = p.a8 + uint64_t(rec) * 4608;
+    uint64_t a8 = p.a8 + uint64_t(rec) * A8_REC_STRIDE;
     tokScale[tid] = F32(a8).v[0];
     tokNo[tid] = U32(a8).v[1];
   }
@@ -58,8 +59,8 @@ void main() {
   uint lr = tid >> 2, lq = tid & 3u;
   uint64_t wbase0 = p.w + (uint64_t(p.rowBase) + min(n0 + lr, p.rows - 1)) * p.K + lq * 16;
   uint64_t wbase1 = p.w + (uint64_t(p.rowBase) + min(n0 + lr + 64, p.rows - 1)) * p.K + lq * 16;
-  uint64_t abase0 = p.a8 + uint64_t(tokRec[lr]) * 4608 + A8_CODES + lq * 16;
-  uint64_t abase1 = p.a8 + uint64_t(tokRec[lr + 64]) * 4608 + A8_CODES + lq * 16;
+  uint64_t abase0 = p.a8 + uint64_t(tokRec[lr]) * A8_REC_STRIDE + A8_CODES + lq * 16;
+  uint64_t abase1 = p.a8 + uint64_t(tokRec[lr + 64]) * A8_REC_STRIDE + A8_CODES + lq * 16;
 
   uvec4 nw0 = V4(wbase0).v[0];
   uvec4 nw1 = V4(wbase1).v[0];
@@ -126,7 +127,7 @@ void main() {
       uint maxNo = subgroupMax(no);
       float spA = 0.0, spB = 0.0;
       if (maxNo != 0u) {
-        uint64_t a8 = p.a8 + uint64_t(tOk ? tokRec[t] : 0u) * 4608u;
+        uint64_t a8 = p.a8 + uint64_t(tOk ? tokRec[t] : 0u) * A8_REC_STRIDE;
         if (p.corr != 0) {
           for (uint q0 = 0; q0 < maxNo; q0 += 16u) {
             bool qIn = tOk && (q0 + col < no);

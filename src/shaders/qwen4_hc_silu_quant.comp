@@ -1,0 +1,125 @@
+#version 460
+// Qwen4 fused HC SiLU + inject scaling + protected-A8 quantization (lr = 256):
+//   lo[t, r]     = silu(in_[t, r] * invHc)       for r in [0, 256)
+//   inject[t, s] = in_[t, 256 + s] * invHc       for s in [0, 4)   (when inject != 0)
+//   Quantizes lo[t, 0..255] directly into A8 record at a8Out + t * a8Stride (zero DRAM round-trip!).
+// 4 tokens per 128-thread WG (1 independent 32-lane subgroup per token -> ZERO barriers!).
+// Grid = ((T + 3) / 4), local_size_x = 128.
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t in_, inject, a8Out;
+  uint T, hc, inStride, a8Stride;
+} p;
+
+shared uint sSlots[4];
+shared uint sOcol[4][32];
+shared float sOval[4][32];
+
+void main() {
+  uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  uint t = gl_WorkGroupID.x * 4u + sg;
+  if (t >= p.T) return;
+
+  float invHc = 1.0 / float(p.hc);
+  uint64_t inAddr = p.in_ + uint64_t(t) * p.inStride * 4u;
+  F4 IN4 = F4(inAddr);
+  vec4 v0 = IN4.v[lane] * invHc;
+  vec4 v1 = IN4.v[lane + 32u] * invHc;
+  v0 = v0 / (vec4(1.0) + exp(-v0));
+  v1 = v1 / (vec4(1.0) + exp(-v1));
+
+  if (p.inject != 0u && lane < p.hc) {
+    F32(p.inject + uint64_t(t) * p.hc * 4u).v[lane] = F32(inAddr).v[256u + lane] * invHc;
+  }
+
+  float e = subgroupAdd(dot(v0, v0) + dot(v1, v1));
+  if (lane == 0u) sSlots[sg] = 0u;
+  float lthr = 6.0 * sqrt(e * (1.0 / 256.0));
+  float lscl = 1e-30;
+  uint totalOut = 0u;
+
+  for (int it = 0; it < 32; ++it) {
+    uint n = 0u;
+    float peak = 0.0;
+    vec4 av0 = abs(v0), av1 = abs(v1);
+    if (av0.x > lthr) ++n; else peak = max(peak, av0.x);
+    if (av0.y > lthr) ++n; else peak = max(peak, av0.y);
+    if (av0.z > lthr) ++n; else peak = max(peak, av0.z);
+    if (av0.w > lthr) ++n; else peak = max(peak, av0.w);
+    if (av1.x > lthr) ++n; else peak = max(peak, av1.x);
+    if (av1.y > lthr) ++n; else peak = max(peak, av1.y);
+    if (av1.z > lthr) ++n; else peak = max(peak, av1.z);
+    if (av1.w > lthr) ++n; else peak = max(peak, av1.w);
+    n = subgroupAdd(n);
+    peak = subgroupMax(peak);
+    lscl = max(peak / 127.0, 1e-30);
+    totalOut = n;
+    if (n <= 32u) break;
+    lthr *= 2.0;
+  }
+
+  float invScl = 1.0 / lscl;
+  uint64_t base = p.a8Out + uint64_t(t) * p.a8Stride;
+  U32 codes4 = U32(base + A8_CODES);
+  if (totalOut > 0u) subgroupMemoryBarrierShared();
+
+  // Pack & write 256 int8 codes (2 uvec4 / lane -> 64 uint32s)
+  bvec4 o0 = greaterThan(abs(v0), vec4(lthr));
+  ivec4 q0 = mix(ivec4(clamp(roundEven(v0 * invScl), vec4(-127.0), vec4(127.0))), ivec4(0), o0);
+  codes4.v[lane] = (uint(q0.x) & 0xFFu) | ((uint(q0.y) & 0xFFu) << 8) |
+                   ((uint(q0.z) & 0xFFu) << 16) | ((uint(q0.w) & 0xFFu) << 24);
+  if (totalOut > 0u && any(o0)) {
+    uint cbase = lane * 4u;
+    if (o0.x) { uint sl = atomicAdd(sSlots[sg], 1u); sOcol[sg][sl] = cbase + 0u; sOval[sg][sl] = v0.x; }
+    if (o0.y) { uint sl = atomicAdd(sSlots[sg], 1u); sOcol[sg][sl] = cbase + 1u; sOval[sg][sl] = v0.y; }
+    if (o0.z) { uint sl = atomicAdd(sSlots[sg], 1u); sOcol[sg][sl] = cbase + 2u; sOval[sg][sl] = v0.z; }
+    if (o0.w) { uint sl = atomicAdd(sSlots[sg], 1u); sOcol[sg][sl] = cbase + 3u; sOval[sg][sl] = v0.w; }
+  }
+
+  bvec4 o1 = greaterThan(abs(v1), vec4(lthr));
+  ivec4 q1 = mix(ivec4(clamp(roundEven(v1 * invScl), vec4(-127.0), vec4(127.0))), ivec4(0), o1);
+  codes4.v[32u + lane] = (uint(q1.x) & 0xFFu) | ((uint(q1.y) & 0xFFu) << 8) |
+                         ((uint(q1.z) & 0xFFu) << 16) | ((uint(q1.w) & 0xFFu) << 24);
+  if (totalOut > 0u && any(o1)) {
+    uint cbase = (32u + lane) * 4u;
+    if (o1.x) { uint sl = atomicAdd(sSlots[sg], 1u); sOcol[sg][sl] = cbase + 0u; sOval[sg][sl] = v1.x; }
+    if (o1.y) { uint sl = atomicAdd(sSlots[sg], 1u); sOcol[sg][sl] = cbase + 1u; sOval[sg][sl] = v1.y; }
+    if (o1.z) { uint sl = atomicAdd(sSlots[sg], 1u); sOcol[sg][sl] = cbase + 2u; sOval[sg][sl] = v1.z; }
+    if (o1.w) { uint sl = atomicAdd(sSlots[sg], 1u); sOcol[sg][sl] = cbase + 3u; sOval[sg][sl] = v1.w; }
+  }
+
+  if (totalOut == 0u) {
+    if (lane == 0u) {
+      F32(base).v[0] = lscl;
+      U32(base).v[1] = 0u;
+    }
+    return;
+  }
+
+  subgroupMemoryBarrierShared();
+  subgroupBarrier();
+  if (lane == 0u) {
+    uint n = sSlots[sg];
+    for (uint i = 1u; i < n; ++i) {
+      uint c = sOcol[sg][i];
+      float a = sOval[sg][i];
+      uint j = i;
+      while (j > 0u && sOcol[sg][j - 1u] > c) {
+        sOcol[sg][j] = sOcol[sg][j - 1u];
+        sOval[sg][j] = sOval[sg][j - 1u];
+        --j;
+      }
+      sOcol[sg][j] = c;
+      sOval[sg][j] = a;
+    }
+    F32(base).v[0] = lscl;
+    U32(base).v[1] = n;
+    for (uint i = 0u; i < n; ++i) {
+      U32(base).v[2u + i] = sOcol[sg][i];
+      F32(base).v[34u + i] = sOval[sg][i];
+    }
+  }
+}

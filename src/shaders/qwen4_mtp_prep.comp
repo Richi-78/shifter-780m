@@ -1,0 +1,67 @@
+#version 460
+// Qwen4 MTP input prep: per token t:
+//   e_norm = rms_norm(emb[t], enorm)                 (over H=2048, folded F32 gamma)
+//   h_norm = rms_norm(hid[t, 0..hc-1], hnorm)        (over hc*H=8192, folded F32 gamma)
+//   for s in 0..hc-1:
+//     out[(t * hc + s) * 2H + 0..H-1]  = e_norm
+//     out[(t * hc + s) * 2H + H..2H-1] = h_norm[s]
+// Grid = (T), local_size_x = 256 (H = 2048 -> 2 vec4s/thread, hc = 4).
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t emb, hid, enorm, hnorm, out_;
+  uint H, hc;
+  float eps;
+} p;
+
+shared float redE[8];
+shared float redH[8];
+
+void main() {
+  uint t = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  uint H = p.H, H4 = H >> 2, hc = p.hc;
+
+  F4 E4 = F4(p.emb + uint64_t(t) * H * 4u);
+  vec4 e0 = (tid < H4) ? E4.v[tid] : vec4(0.0);
+  vec4 e1 = (tid + 256u < H4) ? E4.v[tid + 256u] : vec4(0.0);
+
+  vec4 h0[4], h1[4];
+  float shLocal = 0.0;
+  for (uint s = 0u; s < hc; ++s) {
+    F4 Hin = F4(p.hid + (uint64_t(t) * hc + s) * uint64_t(H) * 4u);
+    vec4 v0 = (tid < H4) ? Hin.v[tid] : vec4(0.0);
+    vec4 v1 = (tid + 256u < H4) ? Hin.v[tid + 256u] : vec4(0.0);
+    h0[s] = v0;
+    h1[s] = v1;
+    shLocal += dot(v0, v0) + dot(v1, v1);
+  }
+
+  float se = subgroupAdd(dot(e0, e0) + dot(e1, e1));
+  float sh = subgroupAdd(shLocal);
+  if (subgroupElect()) { redE[sg] = se; redH[sg] = sh; }
+  barrier();
+  float invE = inversesqrt(subgroupAdd(lane < 8u ? redE[lane] : 0.0) / float(H) + p.eps);
+  float invH = inversesqrt(subgroupAdd(lane < 8u ? redH[lane] : 0.0) / float(hc * H) + p.eps);
+
+  F4 WE = F4(p.enorm);
+  vec4 en0 = (tid < H4) ? (e0 * invE * WE.v[tid]) : vec4(0.0);
+  vec4 en1 = (tid + 256u < H4) ? (e1 * invE * WE.v[tid + 256u]) : vec4(0.0);
+
+  for (uint s = 0u; s < hc; ++s) {
+    F4 WH = F4(p.hnorm + uint64_t(s) * H * 4u);
+    uint64_t oBase = p.out_ + (uint64_t(t) * hc + s) * uint64_t(2u * H) * 4u;
+    F4 OE = F4(oBase);
+    F4 OH = F4(oBase + uint64_t(H) * 4u);
+    if (tid < H4) {
+      OE.v[tid] = en0;
+      OH.v[tid] = h0[s] * invH * WH.v[tid];
+    }
+    if (tid + 256u < H4) {
+      OE.v[tid + 256u] = en1;
+      OH.v[tid + 256u] = h1[s] * invH * WH.v[tid + 256u];
+    }
+  }
+}

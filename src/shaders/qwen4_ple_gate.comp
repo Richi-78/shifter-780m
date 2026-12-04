@@ -1,0 +1,80 @@
+#version 460
+// Qwen4 PLE fused gate + norms (layer 1):
+//   key_n   = rms_norm(key[t, s], ple_norm_key[s])
+//   query_n = rms_norm(res_hc[t, s], ple_norm_query[s])
+//   dot     = sum_i(key_n[i] * query_n[i]) / sqrt(H)
+//   gate    = sigmoid(sign(dot) * sqrt(|dot|))
+//   gated   = value[t] * gate
+//   norm    = rms_norm(gated, ple_norm_conv[s])
+// Grid = (hc=4, T), local_size_x = 256 (H = 2048 -> 2 vec4s/thread, register-resident!).
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t key, res, val, normK, normQ, normC, gated, normOut;
+  uint H, hc;
+  float eps;
+} p;
+
+shared float redK[8];
+shared float redQ[8];
+shared float redD[8];
+shared float redC[8];
+
+void main() {
+  uint s = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  uint H = p.H;
+  uint H4 = H >> 2;
+  uint64_t stOff = (uint64_t(t) * p.hc + s) * uint64_t(H) * 4u;
+  uint64_t wOff = uint64_t(s) * uint64_t(H) * 4u;
+  uint64_t vOff = uint64_t(t) * uint64_t(H) * 4u;
+
+  F4 K4 = F4(p.key + stOff);
+  F4 R4 = F4(p.res + stOff);
+  F4 V4 = F4(p.val + vOff);
+
+  vec4 k0 = (tid < H4) ? K4.v[tid] : vec4(0.0);
+  vec4 k1 = (tid + 256u < H4) ? K4.v[tid + 256u] : vec4(0.0);
+  vec4 r0 = (tid < H4) ? R4.v[tid] : vec4(0.0);
+  vec4 r1 = (tid + 256u < H4) ? R4.v[tid + 256u] : vec4(0.0);
+
+  float sk = subgroupAdd(dot(k0, k0) + dot(k1, k1));
+  float sq = subgroupAdd(dot(r0, r0) + dot(r1, r1));
+  if (subgroupElect()) { redK[sg] = sk; redQ[sg] = sq; }
+  barrier();
+  float invK = inversesqrt(subgroupAdd(lane < 8u ? redK[lane] : 0.0) / float(H) + p.eps);
+  float invQ = inversesqrt(subgroupAdd(lane < 8u ? redQ[lane] : 0.0) / float(H) + p.eps);
+
+  F4 WK = F4(p.normK + wOff);
+  F4 WQ = F4(p.normQ + wOff);
+  vec4 kn0 = (tid < H4) ? (k0 * invK * WK.v[tid]) : vec4(0.0);
+  vec4 kn1 = (tid + 256u < H4) ? (k1 * invK * WK.v[tid + 256u]) : vec4(0.0);
+  vec4 qn0 = (tid < H4) ? (r0 * invQ * WQ.v[tid]) : vec4(0.0);
+  vec4 qn1 = (tid + 256u < H4) ? (r1 * invQ * WQ.v[tid + 256u]) : vec4(0.0);
+
+  float dp = subgroupAdd(dot(kn0, qn0) + dot(kn1, qn1));
+  if (subgroupElect()) redD[sg] = dp;
+  barrier();
+  float totDot = subgroupAdd(lane < 8u ? redD[lane] : 0.0) * inversesqrt(float(H));
+  float sdot = (totDot >= 0.0 ? 1.0 : -1.0) * sqrt(abs(totDot));
+  float g = sigmoid(sdot);
+
+  vec4 g0 = (tid < H4) ? (V4.v[tid] * g) : vec4(0.0);
+  vec4 g1 = (tid + 256u < H4) ? (V4.v[tid + 256u] * g) : vec4(0.0);
+  F4 G4 = F4(p.gated + stOff);
+  if (tid < H4) G4.v[tid] = g0;
+  if (tid + 256u < H4) G4.v[tid + 256u] = g1;
+
+  float sc = subgroupAdd(dot(g0, g0) + dot(g1, g1));
+  if (subgroupElect()) redC[sg] = sc;
+  barrier();
+  float invC = inversesqrt(subgroupAdd(lane < 8u ? redC[lane] : 0.0) / float(H) + p.eps);
+
+  F4 WC = F4(p.normC + wOff);
+  F4 N4 = F4(p.normOut + stOff);
+  if (tid < H4) N4.v[tid] = g0 * invC * WC.v[tid];
+  if (tid + 256u < H4) N4.v[tid + 256u] = g1 * invC * WC.v[tid + 256u];
+}

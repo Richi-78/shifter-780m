@@ -15,6 +15,7 @@ layout(local_size_x = 512) in;
 layout(constant_id = 0) const uint CONV_FP16 = 0;
 layout(constant_id = 1) const uint OUT_FP16 = 0;
 layout(constant_id = 2) const uint GATE_FP16 = 0;
+layout(constant_id = 3) const uint QWEN4 = 0;
 layout(push_constant, scalar) uniform P {
   uint64_t qkv, ab, alog, dtb, state, out_, normW, gate;
   uint qkHeads, vHeads, T, C;
@@ -40,7 +41,7 @@ void main() {
   uint h = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
   uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
   uint sgR = sg >> 2, sgC = sg & 3u;
-  uint kh = h / (p.vHeads / p.qkHeads);
+  uint kh = (QWEN4 != 0u) ? (h % p.qkHeads) : (h / (p.vHeads / p.qkHeads));
 
   if (tid < 128u) wS[tid] = bf16_at(p.normW, tid);
   float alog2 = -exp(F32(p.alog).v[h]) * LOG2E, dtb = F32(p.dtb).v[h];
@@ -344,7 +345,8 @@ void main() {
         } else {
           gv = F4(p.gate + rowOff).v[lane];
         }
-        vec4 sgv = gv / (vec4(1.0) + exp(-gv));
+        vec4 sgv = (QWEN4 != 0u) ? (vec4(1.0) / (vec4(1.0) + exp(-gv)))
+                                 : (gv / (vec4(1.0) + exp(-gv)));
         vec4 out4 = xv * inv * w4 * sgv;
         if (OUT_FP16 != 0u) {
           V2U(p.out_ + rowOff2).v[lane] = uvec2(packHalf2x16(out4.xy), packHalf2x16(out4.zw));

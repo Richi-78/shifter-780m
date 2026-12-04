@@ -1,0 +1,101 @@
+#version 460
+// Qwen4 QSA Lightning Indexer WMMA pool scorer (prefill batch):
+//   score[t, p] = sum_{h=0..3} max(0.0, dot(iqr[t, h], pooledK[p])) * rsqrt(128.0)
+// Grid = ((maxRealPools + 63) / 64, (bt + 15) / 16), local_size_x = 128 (4 waves).
+// Each WG tiles 64 pools x 16 query tokens: 16x reuse of pooledK and 64x reuse of iqr!
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t iqr, pooledK, scores;
+  uint pos0, scoreStride, bt, maxRealPools;
+} p;
+
+const uint RS = 17; // 16 uvec4 (128 halfs) + 1 padding uvec4 -> conflict-free LDS
+shared uvec4 sK[64 * RS]; // 17,408 B (reused in epilogue for 4 waves x 16x16 float = 4,096 B)
+shared uvec4 sQ[16 * RS]; //  4,352 B (1 head of 16 query tokens at a time) -> 21,760 B total
+
+void main() {
+  uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  uint p0 = gl_WorkGroupID.x * 64u;
+  uint tok0 = gl_WorkGroupID.y * 16u;
+  if (tok0 >= p.bt || p0 >= p.maxRealPools) return;
+  uint rowsT = min(16u, p.bt - tok0);
+  uint rowsP = min(64u, p.maxRealPools - p0);
+
+  // Load 64 pooledK rows (64 x 16 uvec4 = 1024 uvec4 -> 8 uvec4/thread)
+  V4 PK = V4(p.pooledK);
+  uint kr = tid >> 4;   // 0..7
+  uint kc = tid & 15u;  // 0..15
+  [[unroll]] for (uint u = 0u; u < 8u; ++u) {
+    uint lr = u * 8u + kr;
+    uint gp = p0 + min(lr, rowsP - 1u);
+    sK[lr * RS + kc] = PK.v[gp * 16u + kc];
+  }
+
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> sumAcc =
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+  V4 IQ = V4(p.iqr);
+  [[unroll]] for (uint h = 0u; h < 4u; ++h) {
+    // Load 16 query tokens for head h (16 x 16 uvec4 = 256 uvec4 -> 2 uvec4/thread)
+    [[unroll]] for (uint u = 0u; u < 2u; ++u) {
+      uint lr = u * 8u + kr;
+      uint gt = tok0 + min(lr, rowsT - 1u);
+      sQ[lr * RS + kc] = IQ.v[(gt * 4u + h) * 16u + kc];
+    }
+    barrier();
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ak;
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bq;
+      coopMatLoad(ak, sK, (sg * 16u) * RS + k * 2u, RS, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(bq, sQ, k * 2u, RS, gl_CooperativeMatrixLayoutColumnMajor);
+      acc = coopMatMulAdd(ak, bq, acc);
+    }
+    [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+      sumAcc[r] += max(acc[r], 0.0);
+    }
+    barrier();
+  }
+
+  float scale = inversesqrt(128.0);
+  [[unroll]] for (uint r = 0u; r < 8u; ++r) sumAcc[r] *= scale;
+
+  // Store 16 pools x 16 tokens in column-major order -> sK[sg * 64 + tok * 4 + 0..3] holds 16 floats for tok
+  coopMatStore(sumAcc, sK, sg * 64u, 4u, gl_CooperativeMatrixLayoutColumnMajor);
+  subgroupMemoryBarrierShared();
+  subgroupBarrier();
+
+  uint tok = lane >> 1;          // 0..15
+  uint halfIdx = lane & 1u;      // 0..1 (8 pools each)
+  if (tok < rowsT) {
+    uint gt = tok0 + tok;
+    uint realPools = (p.pos0 + gt + 1u) >> 2;
+    uint poolBase = p0 + sg * 16u + halfIdx * 8u;
+    if (poolBase < realPools) {
+      vec4 v0 = uintBitsToFloat(sK[sg * 64u + tok * 4u + halfIdx * 2u + 0u]);
+      vec4 v1 = uintBitsToFloat(sK[sg * 64u + tok * 4u + halfIdx * 2u + 1u]);
+      uint64_t dstBase = p.scores + (uint64_t(gt) * p.scoreStride + poolBase) * 4u;
+      if (poolBase + 8u <= realPools) {
+        F4(dstBase).v[0] = v0;
+        F4(dstBase + 16u).v[0] = v1;
+      } else {
+        F32 D = F32(dstBase);
+        uint rem = realPools - poolBase;
+        if (rem > 0u) D.v[0] = v0.x;
+        if (rem > 1u) D.v[1] = v0.y;
+        if (rem > 2u) D.v[2] = v0.z;
+        if (rem > 3u) D.v[3] = v0.w;
+        if (rem > 4u) D.v[4] = v1.x;
+        if (rem > 5u) D.v[5] = v1.y;
+        if (rem > 6u) D.v[6] = v1.z;
+      }
+    }
+  }
+}

@@ -75,6 +75,19 @@ int serve_stdio(Model &m) {
           throw std::runtime_error("context capacity exceeded");
         pendingTok.reset();
         auto t0 = std::chrono::steady_clock::now();
+        auto lastEmit = t0;
+        struct ProgressGuard {
+          Model &m;
+          ~ProgressGuard() { m.set_progress_cb({}); }
+        } pg{m};
+        m.set_progress_cb([&](uint32_t done, uint32_t total) {
+          auto now = std::chrono::steady_clock::now();
+          if (std::chrono::duration<double>(now - lastEmit).count() >= 1.0) {
+            double elapsed = std::chrono::duration<double>(now - t0).count();
+            reply({{"progress", true}, {"done", done}, {"total", total}, {"seconds", elapsed}});
+            lastEmit = now;
+          }
+        });
         m.prefill(ids);
         double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         if (auto tm = m.last_timing(); !tm.empty()) {

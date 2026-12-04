@@ -1,0 +1,29 @@
+#version 460
+// Merge QSA split-K partials for head h of token t (gl_WorkGroupID.y), apply sigmoid gate.
+// Chunk 0 holds the incomplete tail; chunks 1..used-1 hold 32 union pools each (used = 1 + ceil(nUnion/32)).
+// Skips all empty chunks beyond `used` (zero wasted DRAM writes or reads!).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t part, gate, out_, unionCnt;
+  uint chunks, gateStride, nh, pad_;
+} p;
+void main() {
+  uint h = gl_WorkGroupID.x, d = gl_LocalInvocationID.x, t = gl_WorkGroupID.y;
+  uint nUnion = U32(p.unionCnt).v[0];
+  uint used = min(p.chunks, 1u + ((nUnion + 31u) >> 5));
+  F32 part = F32(p.part + (uint64_t(t) * p.nh + h) * p.chunks * 258u * 4u);
+  float m = -1e30;
+  for (uint c = 0u; c < used; ++c) m = max(m, part.v[c * 258u]);
+  float l = 0.0, o = 0.0;
+  for (uint c = 0u; c < used; ++c) {
+    float cm = part.v[c * 258u];
+    if (cm > -1e29) {
+      float f = exp(cm - m);
+      l += part.v[c * 258u + 1u] * f;
+      o += part.v[c * 258u + 2u + d] * f;
+    }
+  }
+  F32(p.out_ + uint64_t(t) * p.nh * 256u * 4u).v[h * 256u + d] =
+      o / l * sigmoid(F32(p.gate + uint64_t(t) * p.gateStride * 4u).v[h * 256u + d]);
+}

@@ -1,0 +1,63 @@
+#version 460
+// Qwen4 PLE dilated-3 causal depthwise conv (kernel 4, history 9) + SiLU + add to res_hc:
+//   conv[t, c] = silu(sum_{k=0..3} w[k, c] * norm[t - (3 - k) * 3, c])
+//   res_hc[t, c] += gated[t, c] + conv[t, c]
+// Updates 9-token chronological history ring (writes to ringOut if != 0, else ring in-place).
+// Grid = (C / 128), local_size_x = 256 (8 waves, 128 channels per WG -> 4 channels/lane).
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t norm, gated, res, w, ring, ringOut;
+  uint C, T;
+} p;
+
+vec4 load_hist(int idx, uint c4, uint C4) {
+  if (idx >= 0) return F4(p.norm + uint64_t(idx) * p.C * 4u).v[c4];
+  return F4(p.ring + uint64_t(9 + idx) * p.C * 4u).v[c4];
+}
+
+void main() {
+  uint blk = gl_WorkGroupID.x;
+  uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  uint c4 = blk * 32u + lane;
+  uint C4 = p.C >> 2;
+
+  vec4 w0 = F4(p.w + uint64_t(0u) * p.C * 4u).v[c4];
+  vec4 w1 = F4(p.w + uint64_t(1u) * p.C * 4u).v[c4];
+  vec4 w2 = F4(p.w + uint64_t(2u) * p.C * 4u).v[c4];
+  vec4 w3 = F4(p.w + uint64_t(3u) * p.C * 4u).v[c4];
+
+  uint tStart = (sg * p.T) >> 3;
+  uint tEnd = ((sg + 1u) * p.T) >> 3;
+
+  for (uint t = tStart; t < tEnd; ++t) {
+    int ti = int(t);
+    vec4 x0 = load_hist(ti - 9, c4, C4);
+    vec4 x1 = load_hist(ti - 6, c4, C4);
+    vec4 x2 = load_hist(ti - 3, c4, C4);
+    vec4 x3 = F4(p.norm + uint64_t(t) * p.C * 4u).v[c4];
+    vec4 u = fma(w3, x3, fma(w2, x2, fma(w1, x1, w0 * x0)));
+    vec4 cv = u / (vec4(1.0) + exp(-u));
+    uint64_t off = uint64_t(t) * p.C * 4u;
+    vec4 gt = F4(p.gated + off).v[c4];
+    F4 R = F4(p.res + off);
+    R.v[c4] = R.v[c4] + gt + cv;
+  }
+
+  // Wait for all waves to finish reading old ring before updating it.
+  vec4 newRing[9];
+  if (sg == 0u) {
+    [[unroll]] for (uint m = 0u; m < 9u; ++m) {
+      int idx = int(p.T) - 9 + int(m);
+      newRing[m] = load_hist(idx, c4, C4);
+    }
+  }
+  barrier();
+  if (sg == 0u) {
+    uint64_t rDst = (p.ringOut != 0u) ? p.ringOut : p.ring;
+    [[unroll]] for (uint m = 0u; m < 9u; ++m) {
+      F4(rDst + uint64_t(m) * p.C * 4u).v[c4] = newRing[m];
+    }
+  }
+}

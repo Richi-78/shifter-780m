@@ -56,12 +56,17 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
     opt_.chunk = opt_.capacity;
   const auto &c = ck_.config();
   isInkling_ = (c.modelType == "inkling2_loop_text");
+  isQwen4_ = (c.modelType == "qwen4_moe_text");
   if (isInkling_) {
     if (opt_.draft.empty() && (opt_.mtp || opt_.specK > 0)) {
       auto cand = gguf.parent_path() / "Inkling-2-Mini-DSpark.gguf";
       if (std::filesystem::exists(cand)) opt_.draft = cand;
     }
     inkling_init(spv);
+    return;
+  }
+  if (isQwen4_) {
+    qwen4_init(spv);
     return;
   }
   auto mk = [&](const char *name, uint32_t push, std::vector<uint32_t> spec = {}) {
@@ -244,6 +249,8 @@ Model::~Model() {
     gpu_.free(sn.state);
     gpu_.free(sn.kv);
     gpu_.free(sn.dsparkKv);
+    gpu_.free(sn.qsaRawK);
+    gpu_.free(sn.qsaPooledK);
   }
   for (auto &b : arenas_)
     gpu_.free(b);
@@ -263,6 +270,9 @@ Model::~Model() {
   gpu_.free(specGdnAb_);
   gpu_.free(specHiddens_);
   gpu_.free(specTaps_);
+  gpu_.free(qsaRawK_);
+  gpu_.free(qsaPooledK_);
+  gpu_.free(specPleNorm_);
 }
 
 void Model::upload_weights() {
@@ -445,6 +455,7 @@ uint64_t Model::scale_map(const sq::Weight &w) {
 
 void Model::ensure_kv(uint32_t needPositions) {
   if (dspark_) dspark_->ensure_kv(needPositions);
+  if (isQwen4_) qwen4_ensure_qsa(needPositions);
   if (!kv_.sparse || needPositions <= kvCommitted_)
     return;
   constexpr uint32_t SlabTokens = 1024;
@@ -460,6 +471,10 @@ void Model::ensure_kv(uint32_t needPositions) {
 }
 
 void Model::reset() {
+  if (isQwen4_) {
+    qwen4_reset();
+    return;
+  }
   pos_ = 0;
   lastLogits_.clear();
   gpu_.fill_zero(state_);
@@ -815,6 +830,10 @@ void Model::record_mtp_kv_single(uint64_t embAddr, uint64_t hidAddr, uint32_t mt
 
 void Model::mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useChainHidden,
                               bool useShortlist, bool gpuArgmax) {
+  if (isQwen4_) {
+    qwen4_mtp_draft_forward(token, mtpPos, useChainHidden, useShortlist, gpuArgmax);
+    return;
+  }
   if (!mtpEnabled_)
     throw sq::Error("mtp_draft called with MTP disabled");
   if (mtpPos >= opt_.capacity)
@@ -1009,8 +1028,21 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
         sn.dsparkKv = gpu_.alloc(dNeed, "snapshot dspark kv");
       }
     }
+    if (isQwen4_ && qsaLayers_ > 0) {
+      uint64_t rNeed = uint64_t(qsaLayers_) * pos_ * 256u;
+      uint64_t pNeed = uint64_t(qsaLayers_) * std::max<uint32_t>(1u, pos_ / 4u) * 256u;
+      if (sn.qsaRawK.size < rNeed) {
+        gpu_.free(sn.qsaRawK);
+        sn.qsaRawK = gpu_.alloc(rNeed, "snapshot qsa raw");
+      }
+      if (sn.qsaPooledK.size < pNeed) {
+        gpu_.free(sn.qsaPooledK);
+        sn.qsaPooledK = gpu_.alloc(pNeed, "snapshot qsa pooled");
+      }
+    }
   }
   const uint32_t H = ck_.config().hidden;
+  const uint32_t hidElems = isQwen4_ ? (ck_.config().hcCount * H) : H;
   gpu_.begin();
   gpu_.copy(state_, 0, sn.state, 0, state_.size);
   if (saveKv && pos_ > 0) {
@@ -1018,20 +1050,33 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
       gpu_.copy(kv_, uint64_t(s) * sliceStride, sn.kv, uint64_t(s) * sliceBytes, sliceBytes);
     if (dspark_)
       dspark_->record_snapshot_kv(pos_, sn.dsparkKv);
+    if (isQwen4_ && qsaLayers_ > 0) {
+      const uint64_t rawStride = uint64_t(opt_.capacity) * 256u;
+      const uint64_t rawBytes = uint64_t(pos_) * 256u;
+      const uint64_t poolStride = uint64_t(opt_.capacity / 4u) * 256u;
+      const uint64_t poolBytes = uint64_t(pos_ / 4u) * 256u;
+      for (uint32_t l = 0; l < qsaLayers_; ++l) {
+        gpu_.copy(qsaRawK_, uint64_t(l) * rawStride, sn.qsaRawK, uint64_t(l) * rawBytes, rawBytes);
+        if (poolBytes > 0)
+          gpu_.copy(qsaPooledK_, uint64_t(l) * poolStride, sn.qsaPooledK, uint64_t(l) * poolBytes, poolBytes);
+      }
+    }
   }
   if (mtpEnabled_ && !isInkling_ && pos_ > 0) {
-    gpu_.copy(scratch_, off_["mtp_last_h"], io_, 0, H * 4);
+    gpu_.copy(scratch_, off_["mtp_last_h"], io_, 0, uint64_t(hidElems) * 4u);
     gpu_.host_barrier();
   }
   gpu_.submit_wait();
   sn.pos = pos_;
   sn.hasKv = saveKv && pos_ > 0;
+  sn.pleTokenRing[0] = pleTokenRing_[0];
+  sn.pleTokenRing[1] = pleTokenRing_[1];
   sn.logits = lastLogits_;
   if (dspark_ && pos_ > 0) {
     dspark_->save_last_taps(sn.lastHidden);
   } else if (mtpEnabled_ && pos_ > 0 && !isInkling_) {
-    sn.lastHidden.resize(H);
-    std::memcpy(sn.lastHidden.data(), io_.map, H * 4);
+    sn.lastHidden.resize(hidElems);
+    std::memcpy(sn.lastHidden.data(), io_.map, uint64_t(hidElems) * 4u);
   } else {
     sn.lastHidden.clear();
   }
@@ -1046,10 +1091,11 @@ bool Model::restore(uint32_t slot) {
   const uint64_t sliceStride = uint64_t(opt_.capacity) * kvElemBytes_;
   const uint64_t sliceBytes = uint64_t(sn.pos) * kvElemBytes_;
   const uint32_t H = ck_.config().hidden;
+  const uint32_t hidElems = isQwen4_ ? (ck_.config().hcCount * H) : H;
   if (sn.hasKv && sn.pos > 0)
     ensure_kv(sn.pos);
-  if (!dspark_ && mtpEnabled_ && !isInkling_ && sn.lastHidden.size() == H)
-    std::memcpy(io_.map, sn.lastHidden.data(), H * 4);
+  if (!dspark_ && mtpEnabled_ && !isInkling_ && sn.lastHidden.size() == hidElems)
+    std::memcpy(io_.map, sn.lastHidden.data(), uint64_t(hidElems) * 4u);
   gpu_.begin();
   gpu_.copy(sn.state, 0, state_, 0, state_.size);
   if (sn.hasKv && sn.pos > 0) {
@@ -1057,15 +1103,28 @@ bool Model::restore(uint32_t slot) {
       gpu_.copy(sn.kv, uint64_t(s) * sliceBytes, kv_, uint64_t(s) * sliceStride, sliceBytes);
     if (dspark_ && sn.dsparkKv.buffer)
       dspark_->record_restore_kv(sn.pos, sn.dsparkKv);
+    if (isQwen4_ && qsaLayers_ > 0) {
+      const uint64_t rawStride = uint64_t(opt_.capacity) * 256u;
+      const uint64_t rawBytes = uint64_t(sn.pos) * 256u;
+      const uint64_t poolStride = uint64_t(opt_.capacity / 4u) * 256u;
+      const uint64_t poolBytes = uint64_t(sn.pos / 4u) * 256u;
+      for (uint32_t l = 0; l < qsaLayers_; ++l) {
+        gpu_.copy(sn.qsaRawK, uint64_t(l) * rawBytes, qsaRawK_, uint64_t(l) * rawStride, rawBytes);
+        if (poolBytes > 0)
+          gpu_.copy(sn.qsaPooledK, uint64_t(l) * poolBytes, qsaPooledK_, uint64_t(l) * poolStride, poolBytes);
+      }
+    }
   }
-  if (!dspark_ && mtpEnabled_ && !isInkling_ && sn.lastHidden.size() == H)
-    gpu_.copy(io_, 0, scratch_, off_["mtp_last_h"], H * 4);
+  if (!dspark_ && mtpEnabled_ && !isInkling_ && sn.lastHidden.size() == hidElems)
+    gpu_.copy(io_, 0, scratch_, off_["mtp_last_h"], uint64_t(hidElems) * 4u);
   gpu_.submit_wait();
   if (dspark_ && !sn.lastHidden.empty())
     dspark_->load_last_taps(sn.lastHidden);
   // KV entries at positions >= sn.pos are stale but never read: attention
   // only covers [0, pos] and each step overwrites its own position.
   pos_ = sn.pos;
+  pleTokenRing_[0] = sn.pleTokenRing[0];
+  pleTokenRing_[1] = sn.pleTokenRing[1];
   lastLogits_ = sn.logits;
   return true;
 }
@@ -1139,6 +1198,17 @@ bool Model::save_snapshot(uint32_t slot, const std::filesystem::path &path) {
       return false;
     }
   }
+  if (isQwen4_ && qsaLayers_ > 0) {
+    uint64_t rawBytes = uint64_t(qsaLayers_) * sn.pos * 256u;
+    uint64_t poolBytes = uint64_t(qsaLayers_) * (sn.pos / 4u) * 256u;
+    if (sn.qsaRawK.size < rawBytes || !write_buf(sn.qsaRawK, rawBytes) ||
+        (poolBytes > 0 && (sn.qsaPooledK.size < poolBytes || !write_buf(sn.qsaPooledK, poolBytes)))) {
+      out.close();
+      std::filesystem::remove(tmp, ec);
+      return false;
+    }
+    out.write(reinterpret_cast<const char *>(sn.pleTokenRing), sizeof(sn.pleTokenRing));
+  }
   if (!sn.logits.empty()) {
     out.write(reinterpret_cast<const char *>(sn.logits.data()),
               std::streamsize(sn.logits.size() * sizeof(float)));
@@ -1173,8 +1243,14 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
 
   const auto &c = ck_.config();
   const uint32_t nSlices = kv_slice_count();
-  const uint32_t needHidden = dspark_ ? (4u * c.hidden) : ((mtpEnabled_ && !isInkling_) ? c.hidden : 0u);
+  const uint32_t needHidden = dspark_ ? (4u * c.hidden)
+                                      : ((mtpEnabled_ && !isInkling_)
+                                             ? (isQwen4_ ? (c.hcCount * c.hidden) : c.hidden)
+                                             : 0u);
   const uint64_t dsBytes = dspark_ ? dspark_->kv_snapshot_bytes(hdr.pos) : 0ull;
+  const uint64_t qsaRawBytes = (isQwen4_ && qsaLayers_ > 0) ? (uint64_t(qsaLayers_) * hdr.pos * 256u) : 0ull;
+  const uint64_t qsaPoolBytes = (isQwen4_ && qsaLayers_ > 0) ? (uint64_t(qsaLayers_) * (hdr.pos / 4u) * 256u) : 0ull;
+  const uint64_t pleRingBytes = (isQwen4_ && qsaLayers_ > 0) ? sizeof(int32_t) * 2u : 0ull;
   if (hdr.modelSize != ck_.file_size() || hdr.stateBytes != state_.size ||
       hdr.nSlices != nSlices || hdr.pos == 0 || hdr.pos >= opt_.capacity ||
       hdr.kvBytes != uint64_t(nSlices) * hdr.pos * kvElemBytes_ ||
@@ -1184,6 +1260,7 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
 
   std::error_code ec;
   uint64_t expectedSize = sizeof(hdr) + hdr.stateBytes + hdr.kvBytes + dsBytes +
+                          qsaRawBytes + qsaPoolBytes + pleRingBytes +
                           uint64_t(hdr.logitsCount) * 4 + uint64_t(hdr.hiddenCount) * 4;
   if (std::filesystem::file_size(path, ec) != expectedSize || ec)
     return false;
@@ -1200,6 +1277,14 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
   if (dsBytes > 0 && sn.dsparkKv.size < dsBytes) {
     gpu_.free(sn.dsparkKv);
     sn.dsparkKv = gpu_.alloc(dsBytes, "snapshot dspark kv");
+  }
+  if (qsaRawBytes > 0 && sn.qsaRawK.size < qsaRawBytes) {
+    gpu_.free(sn.qsaRawK);
+    sn.qsaRawK = gpu_.alloc(qsaRawBytes, "snapshot qsa raw");
+  }
+  if (qsaPoolBytes > 0 && sn.qsaPooledK.size < qsaPoolBytes) {
+    gpu_.free(sn.qsaPooledK);
+    sn.qsaPooledK = gpu_.alloc(qsaPoolBytes, "snapshot qsa pooled");
   }
 
   constexpr std::size_t kChunk = 16u << 20;
@@ -1218,6 +1303,15 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
     return false;
   if (dsBytes > 0 && !read_buf(sn.dsparkKv, dsBytes))
     return false;
+  if (qsaRawBytes > 0 && !read_buf(sn.qsaRawK, qsaRawBytes))
+    return false;
+  if (qsaPoolBytes > 0 && !read_buf(sn.qsaPooledK, qsaPoolBytes))
+    return false;
+  if (pleRingBytes > 0) {
+    in.read(reinterpret_cast<char *>(sn.pleTokenRing), std::streamsize(pleRingBytes));
+    if (!in)
+      return false;
+  }
 
   std::vector<float> logits(hdr.logitsCount);
   if (hdr.logitsCount) {
@@ -1247,6 +1341,8 @@ void Model::U32Set(uint32_t expert) {
 std::vector<float> Model::step(uint32_t token, int stopAfter) {
   if (isInkling_)
     return inkling_step(token, stopAfter);
+  if (isQwen4_)
+    return qwen4_step(token, stopAfter);
   const auto &c = ck_.config();
   if (pos_ >= opt_.capacity)
     throw sq::Error("context capacity exhausted");

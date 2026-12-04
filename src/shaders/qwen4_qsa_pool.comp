@@ -1,0 +1,47 @@
+#version 460
+// Qwen4 QSA Lightning Indexer pool builder:
+//   For each completed 4-token pool id = firstPool + gl_WorkGroupID.x (firstPos = 4 * id):
+//     mean = 0.25 * sum_{m=0..3} rawK[firstPos + m]
+//     norm = rms_norm(mean, kNorm [128] F32 folded)
+//     rot  = NEOX RoPE(norm, pos = firstPos, first rot=64 dims)
+//     pooledK[id] = float16(rot)
+// Grid = (numPools), local_size_x = 128.
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t rawK, kNorm, pooledK;
+  uint firstPool, rot;
+  float eps, theta;
+} p;
+
+shared float red[4];
+shared float vals[128];
+
+void main() {
+  uint id = p.firstPool + gl_WorkGroupID.x;
+  uint firstPos = id * 4u;
+  uint d = gl_LocalInvocationID.x;
+
+  float m = 0.25 * (float(F16(p.rawK + uint64_t(firstPos + 0u) * 256u).v[d]) +
+                    float(F16(p.rawK + uint64_t(firstPos + 1u) * 256u).v[d]) +
+                    float(F16(p.rawK + uint64_t(firstPos + 2u) * 256u).v[d]) +
+                    float(F16(p.rawK + uint64_t(firstPos + 3u) * 256u).v[d]));
+  float s = subgroupAdd(m * m);
+  if (subgroupElect()) red[gl_SubgroupID] = s;
+  barrier();
+  float ss = red[0] + red[1] + red[2] + red[3];
+  float a = m * inversesqrt(ss / 128.0 + p.eps) * F32(p.kNorm).v[d];
+  vals[d] = a;
+  barrier();
+
+  uint half_ = p.rot >> 1;
+  if (d < p.rot) {
+    uint i = d % half_;
+    float freq = pow(p.theta, -2.0 * float(i) / float(p.rot));
+    float ang = float(firstPos) * freq;
+    float c = cos(ang), sn = sin(ang);
+    a = (d < half_) ? (vals[d] * c - vals[d + half_] * sn)
+                    : (vals[d] * c + vals[d - half_] * sn);
+  }
+  F16(p.pooledK + uint64_t(id) * 256u).v[d] = float16_t(a);
+}

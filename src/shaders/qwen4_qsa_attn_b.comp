@@ -1,0 +1,296 @@
+#version 460
+// Two-phase barrier-free wave-split FP16 WMMA QSA sparse attention for verify (BT = 2..5):
+// - Shares KV cache loads across ALL BT tokens x 8 Q heads using the exact union of selected pools
+//   from qwen4_qsa_union (tile 0)!
+// - Chunks 0 .. chunks-2 each process 32 union pools (128 cells = 8 waves x 4 pools/wave).
+// - Last chunk (chunks - 1) processes the <= 8 incomplete tail cells [tailBase .. pos0+BT-1].
+// - Empty chunks write (m = -1e30, l = 0, o = 0) and exit immediately.
+// - Output `part` matches attn_merge.comp's exact format!
+// Grid = (nkv = 2, chunks), local_size_x = 256.
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint BT = 4;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t q, kcache, vcache, unionBuf, unionCnt, part;
+  uint nh, nkv, pos0, capacity, chunks, pad_;
+} p;
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer F2 { vec2 v[]; };
+
+const uint G = 8u;
+const uint NQ = BT * G;
+const uint NQT = (NQ + 15u) / 16u;
+const uint RS = 33u;
+const uint KS = 5u;
+const uint PS = 3u;
+const uint PB = 16u * PS;
+const float LOG2E = 1.4426950408889634;
+const float LN2   = 0.6931471805599453;
+
+const uint QP_SZ = (NQ * RS > NQT * 8u * PB) ? (NQ * RS) : (NQT * 8u * PB);
+shared uvec4 QP[QP_SZ];
+shared uvec4 KVw[8u][16u * KS];
+shared float mOut[NQT][16u];
+shared float lOut[NQT][16u];
+shared uint sCell[128];
+
+void write_empty(uint kvh, uint chunk, uint tid) {
+  for (uint qIdx = 0u; qIdx < NQ; ++qIdx) {
+    uint t = qIdx / G, hl = qIdx % G;
+    uint64_t partAddr = p.part + ((uint64_t(t) * p.nh + kvh * G + hl) * p.chunks + chunk) * 258u * 4u;
+    F32 P32 = F32(partAddr);
+    if (tid == 0u) { P32.v[0] = -1e30; P32.v[1] = 0.0; }
+    P32.v[2u + tid] = 0.0;
+  }
+}
+
+void main() {
+  uint kvh = gl_WorkGroupID.x, chunk = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  bool isTail = (chunk == 0u);
+
+  uint nUnion = U32(p.unionCnt).v[0];
+  uint poolBase = (chunk > 0u) ? ((chunk - 1u) * 32u) : 0u;
+  uint tailBase = (p.pos0 + 1u) & ~3u;
+  uint lastPos = p.pos0 + BT - 1u;
+
+  if (!isTail && poolBase >= nUnion) {
+    return;
+  }
+  if (isTail && lastPos < tailBase) {
+    write_empty(kvh, chunk, tid);
+    return;
+  }
+
+  // Stage Q (FP32 -> FP16) into QP[0..NQ-1][0..31]
+  uint qr0 = tid >> 4, qc = tid & 15u;
+  [[unroll]] for (uint qt = 0u; qt < NQT; ++qt) {
+    uint qIdx = qt * 16u + qr0;
+    if (qIdx < NQ) {
+      uint t = qIdx / G, hl = qIdx % G;
+      uint64_t qAddr = p.q + ((uint64_t(t) * p.nh + kvh * G + hl) * 256u + qc * 16u) * 4u;
+      F4 Q4 = F4(qAddr);
+      vec4 a0 = Q4.v[0], a1 = Q4.v[1], a2 = Q4.v[2], a3 = Q4.v[3];
+      QP[qIdx * RS + qc * 2u + 0u] = uvec4(packHalf2x16(a0.xy), packHalf2x16(a0.zw),
+                                           packHalf2x16(a1.xy), packHalf2x16(a1.zw));
+      QP[qIdx * RS + qc * 2u + 1u] = uvec4(packHalf2x16(a2.xy), packHalf2x16(a2.zw),
+                                           packHalf2x16(a3.xy), packHalf2x16(a3.zw));
+    }
+  }
+
+  // Populate sCell[0..127] and per-wave pool masks
+  uint pMask[4] = uint[4](0u, 0u, 0u, 0u);
+  bool waveActive = false;
+  uint nkb = 1u;
+  if (!isTail) {
+    uint countPools = min(32u, nUnion - poolBase);
+    nkb = (countPools + 3u) >> 2;
+    uint wPool0 = poolBase + sg * 4u;
+    waveActive = (wPool0 < nUnion);
+    V2U UN = V2U(p.unionBuf);
+    uint wPid[4];
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+      if (wPool0 + j < nUnion) {
+        uvec2 e = UN.v[wPool0 + j];
+        wPid[j] = e.x;
+        pMask[j] = e.y;
+      } else {
+        wPid[j] = 0u;
+        pMask[j] = 0u;
+      }
+    }
+    if (lane < 16u) {
+      sCell[sg * 16u + lane] = wPid[lane >> 2] * 4u + (lane & 3u);
+    }
+  } else {
+    nkb = 1u;
+    waveActive = (sg == 0u);
+    if (sg == 0u && lane < 16u) {
+      sCell[lane] = min(tailBase + lane, lastPos);
+    }
+  }
+  barrier(); // Barrier #1: Q in QP & cell IDs in sCell
+
+  V4 K = V4(p.kcache + uint64_t(kvh) * p.capacity * 512u);
+  V4 V = V4(p.vcache + uint64_t(kvh) * p.capacity * 512u);
+
+  uint q_local = lane & 15u;
+  uint halfId = lane >> 4;
+  const float scale = (1.0 / 16.0) * LOG2E;
+  uint lr = lane >> 2;  // 0..7
+  uint lc = lane & 3u;  // 0..3
+
+  // ===================== PHASE 1: S^T = K @ Q^T =====================
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s[NQT];
+  [[unroll]] for (uint qt = 0u; qt < NQT; ++qt)
+    s[qt] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+  if (waveActive) {
+    uint r0 = sCell[sg * 16u + lr];
+    uint r1 = sCell[sg * 16u + 8u + lr];
+    uvec4 nk0 = K.v[r0 * 32u + lc];
+    uvec4 nk1 = K.v[r1 * 32u + lc];
+
+    [[unroll]] for (uint d = 0u; d < 8u; ++d) {
+      KVw[sg][lr * KS + lc] = nk0;
+      KVw[sg][(8u + lr) * KS + lc] = nk1;
+      subgroupMemoryBarrierShared();
+      subgroupBarrier();
+
+      if (d + 1u < 8u) {
+        uint nextOff = (d + 1u) * 4u + lc;
+        nk0 = K.v[r0 * 32u + nextOff];
+        nk1 = K.v[r1 * 32u + nextOff];
+      }
+
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ak0, ak1;
+      coopMatLoad(ak0, KVw[sg], 0u, KS, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(ak1, KVw[sg], 2u, KS, gl_CooperativeMatrixLayoutRowMajor);
+
+      [[unroll]] for (uint qt = 0u; qt < NQT; ++qt) {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bq0, bq1;
+        coopMatLoad(bq0, QP, qt * 16u * RS + d * 4u + 0u, RS, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(bq1, QP, qt * 16u * RS + d * 4u + 2u, RS, gl_CooperativeMatrixLayoutColumnMajor);
+        s[qt] = coopMatMulAdd(ak0, bq0, s[qt]);
+        s[qt] = coopMatMulAdd(ak1, bq1, s[qt]);
+      }
+      subgroupBarrier();
+    }
+  }
+
+  // Exact masked local max per query
+  float sv[NQT][8];
+  [[unroll]] for (uint qt = 0u; qt < NQT; ++qt) {
+    uint qIdx = qt * 16u + q_local;
+    bool qOk = waveActive && (qIdx < NQ);
+    uint tTok = qIdx / G;
+    uint qBit = qOk ? (1u << tTok) : 0u;
+    uint qpos = p.pos0 + tTok;
+    uint qTailStart = (qpos + 1u) & ~3u;
+    float mx = -1e30;
+    if (!isTail) {
+      [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+        bool valid = ((pMask[r >> 1] & qBit) != 0u);
+        float val = valid ? (s[qt][r] * scale) : -1e30;
+        sv[qt][r] = val;
+        mx = max(mx, val);
+      }
+    } else {
+      [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+        uint key = tailBase + 2u * r + halfId;
+        float val = (qOk && key >= qTailStart && key <= qpos) ? (s[qt][r] * scale) : -1e30;
+        sv[qt][r] = val;
+        mx = max(mx, val);
+      }
+    }
+    mx = max(mx, subgroupShuffleXor(mx, 16));
+    if (halfId == 0u) KVw[sg][qt * 16u + q_local].x = floatBitsToUint(mx);
+  }
+  barrier(); // Barrier #2
+
+  // Exact chunk-wide max, pack FP16 P^T into QP
+  float mc_arr[NQT];
+  [[unroll]] for (uint qt = 0u; qt < NQT; ++qt) {
+    uint slot = qt * 16u + q_local;
+    float mc = max(max(max(uintBitsToFloat(KVw[0][slot].x), uintBitsToFloat(KVw[1][slot].x)),
+                       max(uintBitsToFloat(KVw[2][slot].x), uintBitsToFloat(KVw[3][slot].x))),
+                   max(max(uintBitsToFloat(KVw[4][slot].x), uintBitsToFloat(KVw[5][slot].x)),
+                       max(uintBitsToFloat(KVw[6][slot].x), uintBitsToFloat(KVw[7][slot].x))));
+    mc_arr[qt] = mc;
+    float rs = 0.0;
+    uint pk[8];
+    [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+      float p_r = (sv[qt][r] <= -1e29 || mc <= -1e29) ? 0.0 : exp2(sv[qt][r] - mc);
+      rs += p_r;
+      float p_odd = subgroupShuffleXor(p_r, 16);
+      pk[r] = packHalf2x16(vec2(p_r, p_odd));
+    }
+    if (halfId == 0u) {
+      uint base = (qt * 8u + sg) * PB + q_local * PS;
+      QP[base + 0u] = uvec4(pk[0], pk[1], pk[2], pk[3]);
+      QP[base + 1u] = uvec4(pk[4], pk[5], pk[6], pk[7]);
+    }
+    rs += subgroupShuffleXor(rs, 16);
+    if (halfId == 0u) KVw[sg][slot].y = floatBitsToUint(rs);
+  }
+  barrier(); // Barrier #3
+
+  if (sg == 0u && halfId == 0u) {
+    [[unroll]] for (uint qt = 0u; qt < NQT; ++qt) {
+      uint slot = qt * 16u + q_local;
+      mOut[qt][q_local] = (mc_arr[qt] <= -1e29) ? -1e30 : (mc_arr[qt] * LN2);
+      lOut[qt][q_local] = ((uintBitsToFloat(KVw[0][slot].y) + uintBitsToFloat(KVw[1][slot].y)) +
+                           (uintBitsToFloat(KVw[2][slot].y) + uintBitsToFloat(KVw[3][slot].y))) +
+                          ((uintBitsToFloat(KVw[4][slot].y) + uintBitsToFloat(KVw[5][slot].y)) +
+                           (uintBitsToFloat(KVw[6][slot].y) + uintBitsToFloat(KVw[7][slot].y)));
+    }
+  }
+  barrier(); // Barrier #4
+
+  // ===================== PHASE 2: O^T = V^T @ P^T =====================
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o[NQT][2];
+  [[unroll]] for (uint qt = 0u; qt < NQT; ++qt) {
+    o[qt][0] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    o[qt][1] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+  }
+
+  uint vCol = sg * 4u + lc;
+  uvec4 nv0 = V.v[sCell[lr] * 32u + vCol];
+  uvec4 nv1 = V.v[sCell[8u + lr] * 32u + vCol];
+
+  for (uint kb = 0u; kb < nkb; ++kb) {
+    KVw[sg][lr * KS + lc] = nv0;
+    KVw[sg][(8u + lr) * KS + lc] = nv1;
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+
+    if (kb + 1u < nkb) {
+      uint nb = (kb + 1u) * 16u;
+      nv0 = V.v[sCell[nb + lr] * 32u + vCol];
+      nv1 = V.v[sCell[nb + 8u + lr] * 32u + vCol];
+    }
+
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> av0, av1;
+    coopMatLoad(av0, KVw[sg], 0u, KS, gl_CooperativeMatrixLayoutColumnMajor);
+    coopMatLoad(av1, KVw[sg], 2u, KS, gl_CooperativeMatrixLayoutColumnMajor);
+
+    [[unroll]] for (uint qt = 0u; qt < NQT; ++qt) {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bp;
+      coopMatLoad(bp, QP, (qt * 8u + kb) * PB, PS, gl_CooperativeMatrixLayoutColumnMajor);
+      o[qt][0] = coopMatMulAdd(av0, bp, o[qt][0]);
+      o[qt][1] = coopMatMulAdd(av1, bp, o[qt][1]);
+    }
+    subgroupBarrier();
+  }
+
+  // Epilogue: store O via KVw[sg] -> global p.part
+  uint rr = lane >> 1, cc0 = (lane & 1u) * 8u;
+  [[unroll]] for (uint qt = 0u; qt < NQT; ++qt) {
+    [[unroll]] for (uint d = 0u; d < 2u; ++d) {
+      subgroupBarrier();
+      coopMatStore(o[qt][d], KVw[sg], 0u, 4u, gl_CooperativeMatrixLayoutColumnMajor);
+      subgroupMemoryBarrierShared();
+      subgroupBarrier();
+      uint qIdx = qt * 16u + rr;
+      if (qIdx < NQ) {
+        uint t = qIdx / G, hl = qIdx % G;
+        uint64_t partAddr = p.part + ((uint64_t(t) * p.nh + kvh * G + hl) * p.chunks + chunk) * 258u * 4u;
+        F2 part2 = F2(partAddr);
+        if (sg == 0u && d == 0u && (lane & 1u) == 0u) {
+          part2.v[0] = vec2(mOut[qt][rr], lOut[qt][rr]);
+        }
+        uint dim2 = (sg * 32u + d * 16u + cc0) >> 1;
+        uvec4 v0 = KVw[sg][rr * 4u + (lane & 1u) * 2u + 0u];
+        uvec4 v1 = KVw[sg][rr * 4u + (lane & 1u) * 2u + 1u];
+        part2.v[1u + dim2 + 0u] = vec2(uintBitsToFloat(v0.x), uintBitsToFloat(v0.y));
+        part2.v[1u + dim2 + 1u] = vec2(uintBitsToFloat(v0.z), uintBitsToFloat(v0.w));
+        part2.v[1u + dim2 + 2u] = vec2(uintBitsToFloat(v1.x), uintBitsToFloat(v1.y));
+        part2.v[1u + dim2 + 3u] = vec2(uintBitsToFloat(v1.z), uintBitsToFloat(v1.w));
+      }
+    }
+  }
+}

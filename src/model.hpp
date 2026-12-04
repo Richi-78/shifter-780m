@@ -3,11 +3,13 @@
 
 #include "checkpoint.hpp"
 #include "dspark.hpp"
+#include "ple.hpp"
 #ifdef WITH_HSA
 #include "hsa_rt.hpp"
 #endif
 #include "vk.hpp"
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -31,6 +33,7 @@ struct Options {
   uint32_t mtpVocab = 32768;    // MTP draft shortlist size (0 = full vocab)
   bool mtpVocabSet = false;
   std::filesystem::path draft;  // optional DSpark draft GGUF for Inkling-2-Mini
+  std::filesystem::path engram; // optional PLE engram GGUF for Qwen4-35B-A3B
 };
 
 class Model {
@@ -50,6 +53,8 @@ public:
   bool save_snapshot(uint32_t slot, const std::filesystem::path &path);
   bool load_snapshot(uint32_t slot, const std::filesystem::path &path);
   void prefill(const std::vector<uint32_t> &ids);
+  using ProgressFn = std::function<void(uint32_t doneTokens, uint32_t totalTokens)>;
+  void set_progress_cb(ProgressFn cb) { progressCb_ = std::move(cb); }
   // Prefill `ids`, returning log p(targets[i] | ids[0..i]) for every position.
   std::vector<float> prefill_logprobs(const std::vector<uint32_t> &ids,
                                       const std::vector<uint32_t> &targets);
@@ -79,6 +84,7 @@ public:
   static constexpr uint32_t MaxVerify = 8;
   uint32_t max_verify() const { return isInkling_ ? 8u : 5u; }
   bool is_inkling() const { return isInkling_; }
+  bool is_qwen4() const { return isQwen4_; }
   void verify_forward(const std::vector<uint32_t> &tokens,
                       std::vector<std::vector<float>> &outLogits);
   // Commit the first `keep` tokens (1 <= keep <= tokens.size()) from the last
@@ -179,6 +185,40 @@ private:
                           bool useGemm, uint32_t K, uint32_t N, bool f32W, bool inFp16 = false);
   void inkling_quant_linear(const std::string &weight, uint64_t in, uint32_t T, uint64_t y,
                             bool batchMode);
+  // ---- Qwen4-35B-A3B (HC + GDN-sigmoid + QSA + PLE + MTP), see qwen4.cpp
+  void qwen4_init(const std::filesystem::path &spv);
+  void qwen4_upload_weights();
+  void qwen4_alloc_batch();
+  void qwen4_reset();
+  void qwen4_ensure_qsa(uint32_t needPositions);
+  void qwen4_hc_mix(const std::string &prefix, bool hasInject, uint64_t xn, uint32_t T,
+                    uint64_t curOut, uint64_t injOut, bool batchMode, bool verifyMode,
+                    bool a8Ready = true);
+  void qwen4_linear(const std::string &weight, uint64_t in, uint32_t T, uint64_t y,
+                    uint32_t ldy, uint32_t split, uint64_t y2, uint32_t ldy2,
+                    bool batchMode, bool verifyMode, bool inFp16 = false, bool outFp16 = false,
+                    bool swiglu = false, uint32_t xStride = 0);
+  void qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint64_t cur, uint32_t T,
+                              uint32_t pos0, uint64_t outAddr, bool batchMode, bool verifyMode,
+                              bool outFp16);
+  void qwen4_layer_decode(uint32_t i, uint32_t pos0, uint32_t gdnIdx, uint32_t attnIdx,
+                          bool normDone, uint64_t nextNormW);
+  void qwen4_layer_batch(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t gdnIdx, uint32_t attnIdx,
+                         bool normDone, uint64_t nextNormW);
+  void qwen4_layer_verify(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t gdnIdx, uint32_t attnIdx,
+                          bool normDone, uint64_t nextNormW);
+  void qwen4_head(uint64_t xnAddr, uint32_t T, uint64_t outLogits, bool batchMode, bool verifyMode,
+                  bool a8Ready = true);
+  void qwen4_mtp_kv(uint64_t embAddr, uint64_t hidAddr, uint32_t T, uint32_t mtpPos0,
+                    bool batchMode, bool verifyMode);
+  void qwen4_mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useChainHidden,
+                               bool useShortlist, bool gpuArgmax);
+  std::vector<float> qwen4_step(uint32_t token, int stopAfter);
+  void qwen4_prefill(const std::vector<uint32_t> &ids);
+  void qwen4_verify_forward(const std::vector<uint32_t> &tokens,
+                            std::vector<std::vector<float>> &outLogits);
+  void qwen4_verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
+                           const std::vector<float> &finalLogits, bool mtpHasFirst);
   void U32Set(uint32_t expert);
   const vk::Pipeline &sq_pipe(const sq::Weight &w);
   const vk::Pipeline &quant_pipe(uint32_t K, bool swiglu = false, bool inFp16 = false);
@@ -211,8 +251,15 @@ private:
   uint32_t lastVerifyT_ = 0;
   std::vector<uint32_t> mtpVocabIds_;
   std::unique_ptr<DsparkEngine> dspark_;
+  std::unique_ptr<ple::EngramTable> pleTable_;
   bool isInkling_ = false;
+  bool isQwen4_ = false;
   uint32_t inkSlots_ = 0;
+  uint32_t qsaLayers_ = 0;
+  uint64_t pleRingOff_ = 0;
+  int32_t pleTokenRing_[2] = {-1, -1};
+  vk::Buffer qsaRawK_, qsaPooledK_, specPleNorm_;
+  uint32_t qsaCommitted_ = 0;
   uint32_t kvElemBytes_ = 512;
   bool mtpEnabled_ = false;
   uint32_t mtpKvLayer_ = 0;
@@ -226,14 +273,24 @@ private:
   std::map<std::string, double> timing_;
   std::vector<float> trace_;
   std::vector<float> lastLogits_;
+  void emit_prefill_progress(uint32_t chunkStart, uint32_t chunkLen, uint32_t total,
+                             uint32_t stepDone, uint32_t stepTotal) const {
+    if (!progressCb_ || !total || !stepTotal) return;
+    uint32_t done = chunkStart + uint32_t((uint64_t(chunkLen) * stepDone) / stepTotal);
+    progressCb_(std::min(done, total), total);
+  }
   const std::vector<uint32_t> *lpTargets_ = nullptr;
   std::vector<float> lpOut_;
+  ProgressFn progressCb_;
   struct Snapshot {
     vk::Buffer state;
     vk::Buffer kv;
     vk::Buffer dsparkKv;
+    vk::Buffer qsaRawK;
+    vk::Buffer qsaPooledK;
     uint32_t pos = 0;
     bool hasKv = false;
+    int32_t pleTokenRing[2] = {-1, -1};
     std::vector<float> logits;
     std::vector<float> lastHidden;
     bool valid = false;

@@ -1,0 +1,43 @@
+#version 460
+// Qwen4 HC gated stream collapse:
+//   mixed[t, i] = (1 / hc) * sum_{s=0..hc-1} xn[t, s, i] * sigmoid(gate[t, s, i])
+// Grid = (T), local_size_x = 512 (H = 2048 -> 1 vec4/thread, coalesced F4).
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 512) in;
+layout(constant_id = 0) const uint GATE_FP16 = 0;
+layout(constant_id = 1) const uint OUT_FP16 = 0;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t xn, gate, out_;
+  uint H, hc;
+} p;
+
+void main() {
+  uint t = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint H4 = p.H >> 2;
+  uint hcDim = p.hc * p.H;
+  float invHc = 1.0 / float(p.hc);
+  for (uint i4 = tid; i4 < H4; i4 += 512u) {
+    vec4 acc = vec4(0.0);
+    for (uint s = 0u; s < p.hc; ++s) {
+      uint64_t elemOff = uint64_t(t) * hcDim + uint64_t(s) * p.H;
+      vec4 xv = F4(p.xn + elemOff * 4u).v[i4];
+      vec4 gv;
+      if (GATE_FP16 != 0u) {
+        uvec2 gp = V2U(p.gate + elemOff * 2u).v[i4];
+        gv = vec4(unpackHalf2x16(gp.x), unpackHalf2x16(gp.y));
+      } else {
+        gv = F4(p.gate + elemOff * 4u).v[i4];
+      }
+      acc += xv / (vec4(1.0) + exp(-gv));
+    }
+    acc *= invHc;
+    if (OUT_FP16 != 0u) {
+      V2U(p.out_ + uint64_t(t) * p.H * 2u).v[i4] = uvec2(packHalf2x16(acc.xy), packHalf2x16(acc.zw));
+    } else {
+      F4(p.out_ + uint64_t(t) * p.H * 4u).v[i4] = acc;
+    }
+  }
+}
