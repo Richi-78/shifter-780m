@@ -6,11 +6,12 @@ Reference guide for `serve.py` (OpenAI-compatible HTTP server) and `build/engine
 
 ## Supported model IDs and defaults
 
-`serve.py` auto-detects the GGUF architecture, embedded/local tokenizer, Jinja chat template, EOS tokens, and tool-call / reasoning-tag parsers:
+`serve.py` auto-detects the GGUF or EXL3 safetensors architecture, embedded/local tokenizer, Jinja chat template, EOS tokens, and tool-call / reasoning-tag parsers:
 
 | Model checkpoint | Default `--name` | Drafter defaults | Companion files auto-detected next to `--model` |
 |---|---|---|---|
-| **Qwen4-35B-A3B** ([`chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF`](https://huggingface.co/chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF)) | `qwen4-35b-a3b-shi4` | `--spec-k 3 --mtp-vocab 65536` | `Qwen4-35B-A3B-engram-Q8_0.gguf_file` (`--engram`), `mmproj-F16.gguf` (`--mmproj`, disable with `--mmproj none`) |
+| **Qwen4-35B-A3B (`EXL3`)** ([`turboderp/Qwen4-35B-A3B-exl3`](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3)) | directory basename *(e.g. `qwen4-exl3-4.17bpw`)* | `--spec-k 3 --mtp-vocab 65536` | `tokenizer.json` + `chat_template.jinja` inside dir; engram & `mmproj-F16.gguf` in dir or `../qwen4/` |
+| **Qwen4-35B-A3B (`SHI4`)** ([`chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF`](https://huggingface.co/chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF)) | `qwen4-35b-a3b-shi4` | `--spec-k 3 --mtp-vocab 65536` | `Qwen4-35B-A3B-engram-Q8_0.gguf_file` (`--engram`), `mmproj-F16.gguf` (`--mmproj`, disable with `--mmproj none`) |
 | **Inkling-2-Mini** ([`chrisjaustin/Inkling-2-Mini-SHI4-GGUF`](https://huggingface.co/chrisjaustin/Inkling-2-Mini-SHI4-GGUF)) | `inkling-2-mini` | `--spec-k 7 --mtp-vocab 0` (when `--draft` is passed) | Pass `--draft models/inkling2/Inkling-2-Mini-DSpark.gguf` |
 | **Qwen3.6-35B-A3B** ([`hif1000/Qwen3.6-35B-A3B-SQ4-GGUF`](https://huggingface.co/hif1000/Qwen3.6-35B-A3B-SQ4-GGUF)) | `qwen3.6-35b-a3b-sq4` | `--spec-k 3 --mtp-vocab 65536` | — |
 

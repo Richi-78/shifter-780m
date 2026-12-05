@@ -1,0 +1,136 @@
+#version 460
+// Fused EXL3 gate+up activation quantizer (4 waves = 128 threads/WG -> 4 WGs/CU, 64 VGPRs max occupancy!).
+// Each wave handles 4 consecutive H128 blocks (K = 2048 -> 4 waves * 4 blocks * 128 = 2048).
+// Reads x[t] ONCE into registers across all E experts (TOKEN_MAJOR=1, 16x fewer x DRAM reads),
+// quantizing gate contiguously then up contiguously so peak VGPRs stay <= 64 and L1/L2 stores coalesce.
+//
+// Modes via specialization constants:
+//   TOKEN_MAJOR: 1 = 1 WG per token (grid=(T,1,1)), loops over E experts (prefill)
+//                0 = 1 WG per (tok,expert) slot (grid=(T*E,1,1)), saturates CUs at T=1..5 (decode/verify/MTP)
+//   IN_FP16:     1 = input x is FP16, 0 = input x is FP32
+//   RESIDUAL:    1 = emit 2-pass residual INT8 a2[K] (~16b act), 0 = 1-pass INT8
+#extension GL_EXT_control_flow_attributes : require
+#include "exl3_common.glsl"
+
+layout(local_size_x = 128) in; // 4 waves of 32 lanes -> 4 WGs/CU at 64 VGPRs!
+layout(constant_id = 0) const uint TOKEN_MAJOR = 1;
+layout(constant_id = 1) const uint IN_FP16 = 1;
+layout(constant_id = 2) const uint RESIDUAL = 0;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t x, suh_g, suh_u, sel, pos_or_tok, out_g, out_u;
+  uint K, E, xStride, outStride;
+} p;
+
+const uint WAVES = 4u;
+shared float shMax[4];
+shared float shSum[4];
+
+void quant_one(vec4 x0[4], uint64_t suhBase, uint64_t outBase, uint sg, uint lane) {
+  V2U S = V2U(suhBase);
+  vec4 v[4];
+  float lmax = 0.0;
+  [[unroll]] for (uint b = 0u; b < 4u; ++b) {
+    uint qidx = (sg * 4u + b) * 32u + lane;
+    uvec2 sp = S.v[qidx];
+    v[b] = x0[b] * vec4(unpackHalf2x16(sp.x), unpackHalf2x16(sp.y));
+    had128_wave(v[b], lane);
+    lmax = max(lmax, max(max(abs(v[b].x), abs(v[b].y)), max(abs(v[b].z), abs(v[b].w))));
+  }
+
+  lmax = subgroupMax(lmax);
+  if (subgroupElect()) shMax[sg] = lmax;
+  barrier();
+
+  float amax = subgroupMax(lane < WAVES ? shMax[lane] : 0.0);
+  float q1 = max(amax, 1e-12) / 127.0;
+  float invQ1 = 1.0 / q1;
+
+  float q2 = 0.0, invQ2 = 0.0;
+  if (RESIDUAL != 0u) {
+    q2 = q1 / 254.0;
+    invQ2 = 1.0 / q2;
+  }
+
+  U32 O1 = U32(outBase + EXL3_A1_OFF);
+  U32 O2 = U32(outBase + EXL3_A1_OFF + uint64_t(p.K));
+
+  int sum1 = 0, sum2 = 0;
+  [[unroll]] for (uint b = 0u; b < 4u; ++b) {
+    uint qidx = (sg * 4u + b) * 32u + lane;
+    vec4 qf1 = clamp(round(v[b] * invQ1), vec4(-127.0), vec4(127.0));
+    ivec4 qi1 = ivec4(qf1);
+    O1.v[qidx] = (uint(qi1.x) & 0xFFu) | ((uint(qi1.y) & 0xFFu) << 8u)
+               | ((uint(qi1.z) & 0xFFu) << 16u) | ((uint(qi1.w) & 0xFFu) << 24u);
+    sum1 += qi1.x + qi1.y + qi1.z + qi1.w;
+    if (RESIDUAL != 0u) {
+      ivec4 qi2 = ivec4(clamp(round((v[b] - qf1 * q1) * invQ2), vec4(-127.0), vec4(127.0)));
+      O2.v[qidx] = (uint(qi2.x) & 0xFFu) | ((uint(qi2.y) & 0xFFu) << 8u)
+                 | ((uint(qi2.z) & 0xFFu) << 16u) | ((uint(qi2.w) & 0xFFu) << 24u);
+      sum2 += qi2.x + qi2.y + qi2.z + qi2.w;
+    }
+  }
+
+  float lsum = q1 * float(subgroupAdd(sum1));
+  if (RESIDUAL != 0u) lsum += q2 * float(subgroupAdd(sum2));
+  if (subgroupElect()) shSum[sg] = lsum;
+  barrier();
+
+  if (sg == 0u) {
+    float tot = subgroupAdd(lane < WAVES ? shSum[lane] : 0.0);
+    if (lane == 0u) {
+      F32(outBase).v[0] = q1;
+      F32(outBase).v[1] = q2;
+      F32(outBase).v[2] = tot;
+      U32(outBase).v[3] = 0u;
+    }
+  }
+}
+
+void main() {
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+
+  if (TOKEN_MAJOR != 0u) {
+    uint t = gl_WorkGroupID.x;
+    uint64_t xBase = p.x + uint64_t(t) * uint64_t(p.xStride) * (IN_FP16 != 0u ? 2u : 4u);
+    vec4 x0[4];
+    [[unroll]] for (uint b = 0u; b < 4u; ++b) {
+      uint qidx = (sg * 4u + b) * 32u + lane;
+      if (IN_FP16 != 0u) {
+        uvec2 xp = V2U(xBase).v[qidx];
+        x0[b] = vec4(unpackHalf2x16(xp.x), unpackHalf2x16(xp.y));
+      } else {
+        x0[b] = F4(xBase).v[qidx];
+      }
+    }
+    for (uint j = 0u; j < p.E; ++j) {
+      uint idx = t * p.E + j;
+      uint expert = U32(p.sel).v[idx];
+      uint dst = (p.pos_or_tok != uint64_t(0)) ? U32(p.pos_or_tok).v[idx] : idx;
+      uint64_t suhOff = uint64_t(expert) * uint64_t(p.K) * 2u;
+      uint64_t dstOff = uint64_t(dst) * uint64_t(p.outStride);
+      quant_one(x0, p.suh_g + suhOff, p.out_g + dstOff, sg, lane);
+      quant_one(x0, p.suh_u + suhOff, p.out_u + dstOff, sg, lane);
+    }
+  } else {
+    uint slot = gl_WorkGroupID.x;
+    uint xRow = (p.pos_or_tok != uint64_t(0)) ? U32(p.pos_or_tok).v[slot] : 0u;
+    uint expert = U32(p.sel).v[slot];
+    uint64_t xBase = p.x + uint64_t(xRow) * uint64_t(p.xStride) * (IN_FP16 != 0u ? 2u : 4u);
+    vec4 x0[4];
+    [[unroll]] for (uint b = 0u; b < 4u; ++b) {
+      uint qidx = (sg * 4u + b) * 32u + lane;
+      if (IN_FP16 != 0u) {
+        uvec2 xp = V2U(xBase).v[qidx];
+        x0[b] = vec4(unpackHalf2x16(xp.x), unpackHalf2x16(xp.y));
+      } else {
+        x0[b] = F4(xBase).v[qidx];
+      }
+    }
+    uint64_t suhOff = uint64_t(expert) * uint64_t(p.K) * 2u;
+    uint64_t dstOff = uint64_t(slot) * uint64_t(p.outStride);
+    quant_one(x0, p.suh_g + suhOff, p.out_g + dstOff, sg, lane);
+    quant_one(x0, p.suh_u + suhOff, p.out_u + dstOff, sg, lane);
+  }
+}

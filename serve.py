@@ -50,8 +50,21 @@ DEFAULT_CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "shifter-780
 
 
 def model_fingerprint(path):
-    st = os.stat(path)
     h = hashlib.sha256()
+    if os.path.isdir(path):
+        for fname in ("config.json", "quantization_config.json", "model.safetensors.index.json"):
+            fp = os.path.join(path, fname)
+            if os.path.isfile(fp):
+                st = os.stat(fp)
+                h.update(f"{fname}:{st.st_size}:".encode())
+                with open(fp, "rb") as f:
+                    h.update(f.read(65536))
+        for fname in sorted(os.listdir(path)):
+            if fname.endswith(".safetensors"):
+                st = os.stat(os.path.join(path, fname))
+                h.update(f"{fname}:{st.st_size};".encode())
+        return h.hexdigest()[:32]
+    st = os.stat(path)
     h.update(f"{st.st_size}:".encode())
     with open(path, "rb") as f:
         h.update(f.read(65536))
@@ -602,11 +615,13 @@ def is_ephemeral_request(body):
 
 
 def find_mmproj_file(model_path):
-    d = os.path.dirname(os.path.abspath(model_path))
-    for cand in ("mmproj-F16.gguf", "mmproj-BF16.gguf"):
-        p = os.path.join(d, cand)
-        if os.path.isfile(p):
-            return p
+    abs_p = os.path.abspath(model_path)
+    dirs = [abs_p, os.path.dirname(abs_p), os.path.join(os.path.dirname(abs_p), "qwen4")] if os.path.isdir(abs_p) else [os.path.dirname(abs_p)]
+    for d in dirs:
+        for cand in ("mmproj-F16.gguf", "mmproj-BF16.gguf"):
+            p = os.path.join(d, cand)
+            if os.path.isfile(p):
+                return p
     return ""
 
 
@@ -880,12 +895,39 @@ def _load_tokenizer(g, model_path):
 
 class Model:
     def __init__(self, args):
-        g = sqref.Gguf(args.model)
-        arch = g.meta.get("general.architecture", "")
-        self.is_inkling = (arch == "inkling2_loop")
-        self.is_qwen4 = (arch == "qwen4exp")
-        self.eos = INKLING_EOS if self.is_inkling else QWEN_EOS
-        self.tok = _load_tokenizer(g, args.model)
+        g = None
+        if os.path.isdir(args.model):
+            with open(os.path.join(args.model, "config.json"), "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            mtype = str(cfg.get("model_type", "")).lower()
+            self.is_inkling = False
+            self.is_qwen4 = ("qwen4" in mtype)
+            self.eos = QWEN_EOS
+            from tokenizers import Tokenizer
+            tok_path = os.path.join(args.model, "tokenizer.json")
+            if not os.path.isfile(tok_path):
+                raise RuntimeError(f"tokenizer.json not found in {args.model}")
+            self.tok = Tokenizer.from_file(tok_path)
+            jinja_path = os.path.join(args.model, "chat_template.jinja")
+            if os.path.isfile(jinja_path):
+                with open(jinja_path, "r", encoding="utf-8") as f:
+                    tmpl_src = f.read()
+            else:
+                with open(os.path.join(args.model, "tokenizer_config.json"), "r", encoding="utf-8") as f:
+                    tmpl_src = json.load(f)["chat_template"]
+            default_name = os.path.basename(os.path.abspath(args.model))
+        else:
+            g = sqref.Gguf(args.model)
+            arch = g.meta.get("general.architecture", "")
+            self.is_inkling = (arch == "inkling2_loop")
+            self.is_qwen4 = (arch == "qwen4exp")
+            self.eos = INKLING_EOS if self.is_inkling else QWEN_EOS
+            self.tok = _load_tokenizer(g, args.model)
+            if "resources.text.chat_template.jinja" in g.table:
+                tmpl_src = bytes(g.raw("resources.text.chat_template.jinja")).decode()
+            else:
+                tmpl_src = g.meta["tokenizer.chat_template"]
+            default_name = "inkling-2-mini" if self.is_inkling else ("qwen4-35b-a3b-shi4" if self.is_qwen4 else "qwen3.6-35b-a3b-sq4")
         from jinja2.sandbox import ImmutableSandboxedEnvironment
 
         def raise_exception(msg):
@@ -897,13 +939,8 @@ class Model:
         env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
         env.globals["raise_exception"] = raise_exception
         env.filters["tojson"] = _tojson
-        if "resources.text.chat_template.jinja" in g.table:
-            tmpl_src = bytes(g.raw("resources.text.chat_template.jinja")).decode()
-        else:
-            tmpl_src = g.meta["tokenizer.chat_template"]
         tmpl_src = re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", tmpl_src)
         self.template = env.from_string(tmpl_src)
-        default_name = "inkling-2-mini" if self.is_inkling else ("qwen4-35b-a3b-shi4" if self.is_qwen4 else "qwen3.6-35b-a3b-sq4")
         self.name = args.name or default_name
         self.default_thinking = False if args.no_thinking else None
         self.preserve_thinking = not args.no_preserve_thinking
@@ -921,7 +958,8 @@ class Model:
         self.engine = Engine(args.model, args.capacity, args.engine, cache_dir=args.cache_dir,
                              draft=args.draft, engram=args.engram, mmproj=mmproj,
                              spec_k=spec_k, mtp_vocab=mtp_vocab, eos=self.eos)
-        del g
+        if g is not None:
+            del g
 
     def template_kwargs(self, body, ephemeral=False):
         def as_bool(v, name):

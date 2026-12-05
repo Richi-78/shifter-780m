@@ -1,0 +1,115 @@
+#version 460
+// EXL3 activation quantizer: x -> (* suh[expert]) -> H128 -> INT8 [+ optional residual INT8].
+// Produces the unified EXL3 activation record (stride outStride <= 4608 B):
+//   word 0: float q1    word 1: float q2    word 2: float sumTot    word 3: 0
+//   bytes [16 .. 16+K): int8 a1[K]
+//   bytes [16+K .. 16+2K): int8 a2[K] (when RESIDUAL == 1)
+//
+// Modes via specialization constants:
+//   WG_THREADS = K / 4 (128 for K=512 -> 4 waves; 512? No: K=2048 -> 128 threads = 4 waves, 4 blocks/wave!
+//   Even cleaner: 1 wave per 128-block -> WG_THREADS = (K / 128) * 32? Wait: K=2048 -> 16 waves = 512 threads,
+//   K=512 -> 4 waves = 128 threads! Each wave does ONE exact H128 block in registers with zero barriers!)
+//   SWIGLU:   1 = input is [gate(K), up(K)], computes silu(gate)*up before suh * H128
+//   IN_FP16:  1 = input is FP16, 0 = input is FP32
+//   RESIDUAL: 1 = emit residual INT8 a2[K] for ~16-bit effective activation precision
+#extension GL_EXT_control_flow_attributes : require
+#include "exl3_common.glsl"
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 0) const uint WG_THREADS = 512; // (K / 128) * 32: 512 for K=2048, 128 for K=512
+layout(constant_id = 1) const uint SWIGLU = 0;
+layout(constant_id = 2) const uint IN_FP16 = 0;
+layout(constant_id = 3) const uint RESIDUAL = 1;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t x, suh, sel, tok, out_;
+  uint K, xStride, outStride, pad_;
+} p;
+
+const uint WAVES = WG_THREADS / 32u;
+shared float shMax[16];
+shared float shSum[16];
+
+void main() {
+  uint slot = gl_WorkGroupID.x;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint qidx = sg * 32u + lane; // 0 .. K/4 - 1
+
+  uint xRow = (p.tok != uint64_t(0)) ? U32(p.tok).v[slot] : (p.xStride != 0u ? slot : 0u);
+  uint expert = (p.sel != uint64_t(0)) ? U32(p.sel).v[slot] : 0u;
+
+  vec4 v;
+  if (SWIGLU != 0u) {
+    uint64_t xBase = p.x + uint64_t(xRow) * uint64_t(p.xStride) * (IN_FP16 != 0u ? 2u : 4u);
+    vec4 g, u;
+    if (IN_FP16 != 0u) {
+      V2U G2 = V2U(xBase);
+      V2U U2 = V2U(xBase + uint64_t(p.K) * 2u);
+      uvec2 gp = G2.v[qidx], up = U2.v[qidx];
+      g = vec4(unpackHalf2x16(gp.x), unpackHalf2x16(gp.y));
+      u = vec4(unpackHalf2x16(up.x), unpackHalf2x16(up.y));
+    } else {
+      g = F4(xBase).v[qidx];
+      u = F4(xBase + uint64_t(p.K) * 4u).v[qidx];
+    }
+    v = vec4(silu(g.x) * u.x, silu(g.y) * u.y, silu(g.z) * u.z, silu(g.w) * u.w);
+  } else {
+    uint64_t xBase = p.x + uint64_t(xRow) * uint64_t(p.xStride) * (IN_FP16 != 0u ? 2u : 4u);
+    if (IN_FP16 != 0u) {
+      uvec2 xp = V2U(xBase).v[qidx];
+      v = vec4(unpackHalf2x16(xp.x), unpackHalf2x16(xp.y));
+    } else {
+      v = F4(xBase).v[qidx];
+    }
+  }
+
+  // Multiply by suh[expert] (FP16) and run wave32 H128
+  if (p.suh != uint64_t(0)) {
+    uvec2 sp = V2U(p.suh + uint64_t(expert) * uint64_t(p.K) * 2u).v[qidx];
+    v *= vec4(unpackHalf2x16(sp.x), unpackHalf2x16(sp.y));
+  }
+  had128_wave(v, lane);
+
+  // Reduce amax across the workgroup
+  float lmax = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+  lmax = subgroupMax(lmax);
+  if (subgroupElect()) shMax[sg] = lmax;
+  barrier();
+  float amax = subgroupMax(lane < WAVES ? shMax[lane] : 0.0);
+  float q1 = max(amax, 1e-12) / 127.0;
+  float invQ1 = 1.0 / q1;
+
+  vec4 qf1 = clamp(round(v * invQ1), vec4(-127.0), vec4(127.0));
+  ivec4 qi1 = ivec4(qf1);
+  uint pack1 = (uint(qi1.x) & 0xFFu) | ((uint(qi1.y) & 0xFFu) << 8u)
+             | ((uint(qi1.z) & 0xFFu) << 16u) | ((uint(qi1.w) & 0xFFu) << 24u);
+
+  uint64_t outBase = p.out_ + uint64_t(slot) * uint64_t(p.outStride);
+  U32(outBase + EXL3_A1_OFF).v[qidx] = pack1;
+
+  float q2 = 0.0;
+  float lsum = q1 * float(qi1.x + qi1.y + qi1.z + qi1.w);
+  if (RESIDUAL != 0u) {
+    q2 = q1 / 254.0;
+    vec4 rem = v - qf1 * q1;
+    ivec4 qi2 = ivec4(clamp(round(rem / q2), vec4(-127.0), vec4(127.0)));
+    uint pack2 = (uint(qi2.x) & 0xFFu) | ((uint(qi2.y) & 0xFFu) << 8u)
+               | ((uint(qi2.z) & 0xFFu) << 16u) | ((uint(qi2.w) & 0xFFu) << 24u);
+    U32(outBase + EXL3_A1_OFF + uint64_t(p.K)).v[qidx] = pack2;
+    lsum += q2 * float(qi2.x + qi2.y + qi2.z + qi2.w);
+  }
+
+  lsum = subgroupAdd(lsum);
+  if (subgroupElect()) shSum[sg] = lsum;
+  barrier();
+  if (sg == 0u) {
+    float tot = subgroupAdd(lane < WAVES ? shSum[lane] : 0.0);
+    if (lane == 0u) {
+      F32(outBase).v[0] = q1;
+      F32(outBase).v[1] = q2;
+      F32(outBase).v[2] = tot;
+      U32(outBase).v[3] = 0u;
+    }
+  }
+}

@@ -3,6 +3,7 @@
 Model-specific architecture, vision pipeline, performance measurements, and tooling for **Qwen4-35B-A3B** on **AMD Radeon 780M (`gfx1103`, Zen 4 / Mesa RADV)**.
 
 - **Shifter GGUF (target + MTP + tokenizer):** [`chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF`](https://huggingface.co/chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF) (`Qwen4-35B-A3B-SHI4.gguf`, `20.06 GiB`)
+- **Native EXL3 Safetensors (direct load, zero conversion):** [`turboderp/Qwen4-35B-A3B-exl3`](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3) (`4.17bpw_h5_ng8` ~`20.9 GiB` resident, and `3.17bpw_h4_ng8` ~`16.9 GiB` resident)
 - **Companion SSD Engram + Vision Projector:** [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (`engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file`, `21.76 GB`, and `mmproj-F16.gguf`, `899 MB`)
 - **Upstream Base Model:** [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B)
 - **Quick Start & API Docs:** [`../README.md`](../README.md) · [`../SERVING.md`](../SERVING.md) · [`../ARCHITECTURE.md`](../ARCHITECTURE.md)
@@ -48,6 +49,37 @@ Measured with `Qwen4-35B-A3B-SHI4-SQ6Head.gguf` (`~22.4 GiB` resident with 65K M
 
 ---
 
+## Native EXL3 (`mul1` trellis) support
+
+`shifter-780m` loads [`turboderp/Qwen4-35B-A3B-exl3`](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3) safetensors directories directly (`src/exl3_loader.cpp` + `src/shaders/exl3_*.comp`) in pure Vulkan with **zero conversion step** and **0 VGPR/SGPR spills across all EXL3 pipelines**.
+
+### Measured performance: EXL3 `4.17bpw` vs `SHI4` (Radeon 780M, quiet machine)
+
+`4.17bpw_h5_ng8` keeps MoE experts at native `4 bpw` EXL3, `lm_head` at native `5 bpw` EXL3, and decodes the `8 bpw` dense/GDN/QSA/HC layers to `int8-channel` at load (~`6.1 s` CPU decode, `~20.87 GiB` resident with 65K MTP shortlist — `~1.5–2.1 GiB` smaller than `SHI4`):
+
+| Workload | EXL3 `4.17bpw` | `SHI4` GGUF | Notes |
+|---|---:|---:|---|
+| **Prefill, 1K / 4K / 8K (warm)** | **785 / 1,005–1,021 / 995 tok/s** | 801–818 / 1,017–1,018 / 1,007–1,026 tok/s | `TM=128` fused INT8 WMMA `exl3_gemm.comp` + `posix_fadvise` page-cache release |
+| **Decode, 1K / 4K / 8K (1-tok)** | **24.2 / 24.1 / 24.1 tok/s** | 22.3 / 22.2 / 21.8 tok/s | EXL3 GEMVs at `89–95%` DDR5 peak (`moe.gateup` 74 GB/s, `head` 71.5 GB/s, `moe.down` 69.4 GB/s) |
+| **Decode + lossless MTP (`K=3`), 1K** | **38.3 tok/s** (`2.62 tok/rnd`) | 33.5 tok/s | `1.97 ms/draft` GPU via `SQ4` 65K shortlist (`68 MiB`) |
+| **Decode + lossless MTP (`K=3`), 4K** | **36.4 tok/s** (`2.52 tok/rnd`) | 33.3–34.1 tok/s | `T=4` verify **`58.3 ms` GPU** (vs `65.4 ms` on `SHI4`) |
+| **Decode + lossless MTP (`K=3`), 8K** | **32.7–33.6 tok/s** | 31.5 tok/s | `60.2–60.5 ms/round` |
+| **WikiText-2 PPL (40 chunks, ctx 512)** | **6.4518** | 6.4113 | `+0.6%` PPL delta; `100%` `argmax=OK` on `--check-verify` (`T=2..5`) & `--check-decode` |
+
+*`3.17bpw_h4_ng8` (`3 bpw` experts, `4 bpw` head, `~16.94 GiB` resident with MTP) is also supported out of the box (`988–996 tok/s` prefill @ 4K–8K, `23.8–24.0 tok/s` 1-tok decode, `100%` `argmax=OK` verify).*
+
+### EXL3 Vulkan kernel highlights
+
+- **Direct safetensors loader (`src/exl3_loader.cpp`):** Reads `model.safetensors.index.json` + `.safetensors` shards directly via `mmap`, decodes dense/attention/HC weights in parallel across 16 CPU threads, runs 16-thread CPU `embed_exl3` during prefill, and calls `posix_fadvise(POSIX_FADV_DONTNEED)` after Vulkan upload (preserving `embed_tokens`) so the 20 GB load does not evict the SSD engram from OS page cache.
+- **Fused gate+up activation quantizer (`exl3_quant_gu.comp`):** 128-thread (4 waves/WG, `64 VGPRs` / max `16 waves/SIMD`) token-major (`TOKEN_MAJOR=1`) prefill quantizer that reads FP16 `x[t]` once per token across all 8 experts and writes coalesced gate/up `H128` records (`TOKEN_MAJOR=0` for decode/verify/MTP).
+- **Fused INT8 WMMA prefill (`exl3_gemm.comp`):** Decodes 3/4-bit `mul1` trellis tiles on the fly via `(dotPacked4x8EXT(mul1_hash(w), 0x01010101u) + 3u) >> 2u` directly into WMMA shared memory (`TM=64` @ `64 VGPRs`, `TM=128` @ `112 VGPRs` for `Tn >= 512`) with fused right-`H128 * svh` epilogue.
+- **Hybrid 1-tok & batched verify GEMVs (`exl3_gemv.comp`, `exl3_gemv_b.comp`):**
+  - 1-token decode and MoE verify use exact 10-bit `mul1_hash` with a uniform `nTok == 1` fast path (~88% of active MoE experts in `T=4` verify) at `64 VGPRs / 16 waves/SIMD`. MoE decode/verify defaults to 1-pass INT8 activations matching prefill (set `EXL3_MOE_RES=1` for 2-pass ~16-bit residual activations on MoE); `lm_head` always uses full 2-pass residual precision.
+  - Multi-token `lm_head` verify (`T=2..5`) packs 4 decoded EXL3 weights into one INT8 word (`decode_mul1_i8_quad`, `4×` fewer `dp4a`s, zero `splat_u8`) and splits output columns across waves with exact compile-time `T` pipelines, cutting `lm_head` `T=4` verify from `240 → 96 VGPRs` and `11.73 ms → 5.5–6.1 ms`.
+- **Compact `SQ4` 65K MTP shortlist:** `decode_exl3_head_shortlist` packs the 65,536-row MTP draft head into `SQ4-G8A1S1` (`68 MiB` VRAM, down from `128 MiB` INT8), cutting draft latency from `2.79 → 1.97 ms/draft` GPU while preserving lossless main-model verification.
+
+---
+
 ## Vision encoder and 3D interleaved MRoPE
 
 Qwen4 multimodal image input runs natively on Vulkan alongside text without re-quantizing the text checkpoint:
@@ -62,10 +94,16 @@ Qwen4 multimodal image input runs natively on Vulkan alongside text without re-q
 ## Direct CLI and tools
 
 ```sh
+# Shifter SHI4 GGUF
 build/engine \
   --model models/qwen4/Qwen4-35B-A3B-SHI4.gguf \
   --engram models/qwen4/Qwen4-35B-A3B-engram-Q8_0.gguf_file \
   --mmproj models/qwen4/mmproj-F16.gguf \
+  --ids 760,6511,314,9338,369 --spec-k 3 --mtp-vocab 65536 --gen 64
+
+# Native EXL3 safetensors directory (auto-finds companion engram in ../qwen4/)
+build/engine \
+  --model models/qwen4-exl3-4.17bpw \
   --ids 760,6511,314,9338,369 --spec-k 3 --mtp-vocab 65536 --gen 64
 ```
 

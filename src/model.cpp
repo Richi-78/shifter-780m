@@ -795,6 +795,8 @@ uint32_t Model::kv_slice_count() const {
 }
 
 void Model::embed_token(uint32_t token, float *dst) const {
+  if (ck_.embed_exl3(token, dst))
+    return;
   const auto &c = ck_.config();
   if (token >= c.vocab)
     throw sq::Error("token id out of range");

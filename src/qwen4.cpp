@@ -26,6 +26,11 @@ struct GemvSqPush { uint64_t w, a8, scaleOut, out, sel; uint32_t K, rowsPerExper
 struct GemvSqBPush { uint64_t w, a8, scaleOut, out, actExp, cntBuf, offBuf; uint32_t K, rowsPerExpert, a8Stride, outStride, T; };
 struct GemvShi4Push { uint64_t w, corr, a8, scaleOut, out, sel; uint32_t K, rowsPerExpert, a8Stride, outStride; };
 struct GemvShi4BPush { uint64_t w, corr, a8, scaleOut, out, actExp, cntBuf, offBuf; uint32_t K, rowsPerExpert, a8Stride, outStride, T; };
+struct Exl3QuantPush { uint64_t x, suh, sel, tok, out; uint32_t K, xStride, outStride, pad; };
+struct Exl3QuantGuPush { uint64_t x, suh_g, suh_u, sel, pos_or_tok, out_g, out_u; uint32_t K, E, xStride, outStride; };
+struct Exl3GemvPush { uint64_t trellis, a_rec, svh, out, sel; uint32_t K, N, expertStrideBytes, aStrideB, outStride, outColOff; };
+struct Exl3GemvBPush { uint64_t trellis, a_rec, svh, out, actExp, cntBuf, offBuf; uint32_t K, N, expertStrideBytes, aStrideB, outStride, outColOff, T; };
+struct Exl3GemmPush { uint64_t trellis, a_rec, svh, y, cnt, off, tiles; uint32_t K, N, expertStrideBytes, aStrideB, yStride, yColOff; };
 struct Bf16Push { uint64_t w, x, y; uint32_t K, rows; };
 struct Bf16BatchedPush { uint64_t w, x, y, yBias; uint32_t K, wStride, xStride, rows, yStride; };
 struct Bf16BPush { uint64_t w, x, y; uint32_t K, rows, T; };
@@ -81,7 +86,9 @@ struct QsaAttnPush { uint64_t q, kcache, vcache, selPools, partOrOut, gate; uint
 constexpr uint32_t Rec256 = 768;  // 512 header + 256 codes (compact HC low-rank A8)
 constexpr uint32_t Rec4k = 4608;
 constexpr uint32_t Rec8k = 8704; // 512 header + 8192 codes
-constexpr uint32_t A8Slots = 16;
+constexpr uint32_t Exl3Rec2k = 2304;  // 16 header + 2048 codes (half of Rec4k: fits gate+up in rece!)
+constexpr uint32_t Exl3Rec512 = 768;  // 16 header + 512 codes (compact prefill SwiGLU down record)
+constexpr uint32_t A8Slots = 18;      // holds 2*E + 1 slots (gate + up + shared_gate)
 constexpr uint32_t AttnChunk = 128;
 constexpr uint32_t QsaBatch = 128; // baseline score buffer capacity at max context
 constexpr uint32_t QsaMaxBatch = 512; // dynamic prefill sub-batch cap (up to 32 x 16-tok tiles)
@@ -92,8 +99,21 @@ constexpr uint64_t WuBytes = 12288ull * 2048;
 
 std::string T4(uint32_t i) { return "text.layers." + std::to_string(i) + "."; }
 
+bool exl3_moe_res() {
+  static const bool v = []() {
+    const char *e = std::getenv("EXL3_MOE_RES");
+    return e && (e[0] == '1' || e[0] == 'y' || e[0] == 'Y');
+  }();
+  return v;
+}
+
 std::filesystem::path find_engram_file(const std::filesystem::path &modelPath) {
-  auto dir = modelPath.parent_path();
+  std::vector<std::filesystem::path> dirs;
+  if (std::filesystem::is_directory(modelPath)) {
+    dirs.push_back(modelPath);
+    dirs.push_back(modelPath.parent_path() / "qwen4");
+  }
+  dirs.push_back(modelPath.parent_path());
   static const char *cands[] = {
       "Qwen4-35B-A3B-engram-Q8_0.gguf_file",
       "Qwen4-35B-A3B-engram-Q5_1.gguf_file",
@@ -103,9 +123,11 @@ std::filesystem::path find_engram_file(const std::filesystem::path &modelPath) {
       "engram-Q5_1.gguf_file",
       "engram-IQ4_NL.gguf_file",
   };
-  for (const char *c : cands) {
-    auto p = dir / c;
-    if (std::filesystem::exists(p)) return p;
+  for (const auto &dir : dirs) {
+    for (const char *c : cands) {
+      auto p = dir / c;
+      if (std::filesystem::exists(p)) return p;
+    }
   }
   return {};
 }
@@ -156,8 +178,40 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     pipe_["shi4_" + std::to_string(lanes)] = mk("gemv_shi4", sizeof(GemvShi4Push), {lanes});
   pipe_["shi4b_32"] = mk("gemv_shi4_b", sizeof(GemvShi4BPush), {32u, 5u, 0u});
   pipe_["shi4b_16"] = mk("gemv_shi4_b", sizeof(GemvShi4BPush), {16u, 5u, 0u});
+  pipe_["sq4_32"] = mk("gemv_sq", sizeof(GemvSqPush), {4u, 32u, 0u});
   pipe_["sq6_32"] = mk("gemv_sq", sizeof(GemvSqPush), {6u, 32u, 0u});
   pipe_["sqb6_32"] = mk("gemv_sq_b", sizeof(GemvSqBPush), {6u, 32u, 5u});
+
+  if (ck_.is_exl3()) {
+    // EXL3 quantizers (K=2048 -> 16 waves = 512 threads; K=512 -> 4 waves = 128 threads)
+    pipe_["exl3_q2048_r0"] = mk("exl3_quant", sizeof(Exl3QuantPush), {512u, 0u, 0u, 0u});
+    pipe_["exl3_q2048_r1"] = mk("exl3_quant", sizeof(Exl3QuantPush), {512u, 0u, 0u, 1u});
+    pipe_["exl3_q2048_h_r0"] = mk("exl3_quant", sizeof(Exl3QuantPush), {512u, 0u, 1u, 0u});
+    pipe_["exl3_q512_sw_r0"] = mk("exl3_quant", sizeof(Exl3QuantPush), {128u, 1u, 0u, 0u});
+    pipe_["exl3_q512_sw_r1"] = mk("exl3_quant", sizeof(Exl3QuantPush), {128u, 1u, 0u, 1u});
+    pipe_["exl3_q512_sw_h_r0"] = mk("exl3_quant", sizeof(Exl3QuantPush), {128u, 1u, 1u, 0u});
+    pipe_["exl3_qgu_s_r0"] = mk("exl3_quant_gu", sizeof(Exl3QuantGuPush), {0u, 0u, 0u});
+    pipe_["exl3_qgu_s_r1"] = mk("exl3_quant_gu", sizeof(Exl3QuantGuPush), {0u, 0u, 1u});
+    pipe_["exl3_qgu_t_h_r0"] = mk("exl3_quant_gu", sizeof(Exl3QuantGuPush), {1u, 1u, 0u});
+    for (uint32_t b : {3u, 4u, 5u}) {
+      std::string sb = std::to_string(b);
+      pipe_["exl3_gemv_" + sb + "_r0"] = mk("exl3_gemv", sizeof(Exl3GemvPush), {b, 0u, 0u, 1u});
+      pipe_["exl3_gemv_" + sb + "_r1"] = mk("exl3_gemv", sizeof(Exl3GemvPush), {b, 1u, 0u, 1u});
+      for (uint32_t ft : {2u, 3u, 4u, 5u}) {
+        std::string sft = std::to_string(ft);
+        uint32_t nwB = (ft >= 5u) ? 4u : 2u; // N_WAVES=2 gives exact 5 full-wave loads for T=2..4; 4 caps VGPRs at T=5!
+        pipe_["exl3_gemv_bt" + sft + "_" + sb + "_r1"] =
+            mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, ft, 1u, 1u, nwB});
+      }
+    }
+    for (uint32_t b : {3u, 4u}) {
+      std::string sb = std::to_string(b);
+      pipe_["exl3_gemv_b2_" + sb + "_r0"] = mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 0u, 0u, 1u});
+      pipe_["exl3_gemv_b2_" + sb + "_r1"] = mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 1u, 0u, 2u});
+      pipe_["exl3_gemm_" + sb + "_64_h"] = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 64u, 1u});
+      pipe_["exl3_gemm_" + sb + "_128_h"] = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 128u, 1u});
+    }
+  }
 
   // Prefill GEMMs (4K stride and 8K stride for HC down_inject)
   pipe_["outlier_union_256"] = mk("outlier_union", 24, {Rec256});
@@ -383,10 +437,12 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   io_ = gpu_.alloc_host(ioEmbedOff_ + 3ull * opt_.chunk * H * 4, "qwen4 io");
   qwen4_alloc_batch();
 
-  auto emb = ck_.weight("text.token_embedding");
-  embed_ = ck_.tensor(emb.core).data;
-  embedScaleOut_ = ck_.bf16_vector(emb.outputScale);
-  embedScaleIn_ = ck_.bf16_vector(emb.inputScale);
+  if (!ck_.is_exl3()) {
+    auto emb = ck_.weight("text.token_embedding");
+    embed_ = ck_.tensor(emb.core).data;
+    embedScaleOut_ = ck_.bf16_vector(emb.outputScale);
+    embedScaleIn_ = ck_.bf16_vector(emb.inputScale);
+  }
   qwen4_reset();
 
   if (opt_.verbose)
@@ -404,7 +460,7 @@ void Model::qwen4_upload_weights() {
   const auto &m = ck_;
   auto add = [&](const std::string &t) {
     if (!t.empty() && !sizes.count(t))
-      names.push_back(t), sizes[t] = m.tensor(t).size;
+      names.push_back(t), sizes[t] = m.tensor_size(t);
   };
 
   std::vector<const sq::Weight *> all;
@@ -419,6 +475,7 @@ void Model::qwen4_upload_weights() {
         p + "moe.router",   p + "moe.experts.0.gate",  p + "moe.experts.0.down",
         p + "moe.shared.gate", p + "moe.shared.down",
     };
+    if (m.is_exl3()) ws.push_back(p + "moe.experts.0.up");
     if (m.config().fullAttention[i]) {
       for (auto s : {"attention.query", "attention.output", "attention.query_norm",
                      "attention.key_norm", "indexer.qk_proj", "indexer.q_norm", "indexer.k_norm"})
@@ -436,47 +493,58 @@ void Model::qwen4_upload_weights() {
   }
 
   if (mtpEnabled_) {
-    for (const char *wname : {
-             "mtp.input_projection", "mtp.embedding_norm", "mtp.hidden_norm",
-             "mtp.hc_head.norm", "mtp.hc_head.down", "mtp.hc_head.up",
-             "mtp.layers.0.hc_attn.norm", "mtp.layers.0.hc_attn.down_inject", "mtp.layers.0.hc_attn.up",
-             "mtp.layers.0.hc_ffn.norm", "mtp.layers.0.hc_ffn.down_inject", "mtp.layers.0.hc_ffn.up",
-             "mtp.layers.0.attention.query", "mtp.layers.0.attention.output",
-             "mtp.layers.0.attention.query_norm", "mtp.layers.0.attention.key_norm",
-             "mtp.layers.0.indexer.qk_proj", "mtp.layers.0.indexer.q_norm", "mtp.layers.0.indexer.k_norm",
-             "mtp.layers.0.moe.router", "mtp.layers.0.moe.experts.0.gate",
-             "mtp.layers.0.moe.experts.0.down", "mtp.layers.0.moe.shared.gate",
-             "mtp.layers.0.moe.shared.down"})
+    std::vector<const char *> mw = {
+        "mtp.input_projection", "mtp.embedding_norm", "mtp.hidden_norm",
+        "mtp.hc_head.norm", "mtp.hc_head.down", "mtp.hc_head.up",
+        "mtp.layers.0.hc_attn.norm", "mtp.layers.0.hc_attn.down_inject", "mtp.layers.0.hc_attn.up",
+        "mtp.layers.0.hc_ffn.norm", "mtp.layers.0.hc_ffn.down_inject", "mtp.layers.0.hc_ffn.up",
+        "mtp.layers.0.attention.query", "mtp.layers.0.attention.output",
+        "mtp.layers.0.attention.query_norm", "mtp.layers.0.attention.key_norm",
+        "mtp.layers.0.indexer.qk_proj", "mtp.layers.0.indexer.q_norm", "mtp.layers.0.indexer.k_norm",
+        "mtp.layers.0.moe.router", "mtp.layers.0.moe.experts.0.gate",
+        "mtp.layers.0.moe.experts.0.down", "mtp.layers.0.moe.shared.gate",
+        "mtp.layers.0.moe.shared.down"};
+    if (m.is_exl3()) mw.push_back("mtp.layers.0.moe.experts.0.up");
+    for (const char *wname : mw)
       all.push_back(&m.weight(wname));
   }
 
   for (auto *w : all) {
     add(w->core), add(w->inputScale), add(w->outputScale), add(w->signs), add(w->corrections);
-    // Check if INT8 / SQ6 has all-1.0 inputScale so quant can skip reading scaleIn
-    if ((w->codec == sq::Codec::I8 || w->codec == sq::Codec::SQ6) && !w->inputScale.empty()) {
-      auto si = m.bf16_vector(w->inputScale);
-      bool allOne = true;
-      for (float v : si) if (v != 1.0f) { allOne = false; break; }
-      if (allOne) unitInScale_.insert(w->name);
+    add(w->suh), add(w->svh);
+    // Check if INT8 / SQ6 has all-1.0 (or absent) inputScale so quant can skip reading scaleIn
+    if (w->codec == sq::Codec::I8 || w->codec == sq::Codec::SQ6) {
+      if (w->inputScale.empty()) {
+        unitInScale_.insert(w->name);
+      } else {
+        auto si = m.bf16_vector(w->inputScale);
+        bool allOne = true;
+        for (float v : si) if (v != 1.0f) { allOne = false; break; }
+        if (allOne) unitInScale_.insert(w->name);
+      }
     }
   }
 
-  for (uint32_t i = 0; i < m.config().layers; ++i)
-    for (auto s : {"moe.experts.0.gate", "moe.experts.0.down"}) {
-      auto &w = m.weight(T4(i) + s);
-      auto map = expert_scale_rows(w);
-      vk::Buffer b = gpu_.alloc(map.size() * 4, "scale map");
-      gpu_.upload(b, 0, map.data(), map.size() * 4);
-      scaleMaps_[w.name] = b;
-    }
+  if (!m.is_exl3()) {
+    for (uint32_t i = 0; i < m.config().layers; ++i)
+      for (auto s : {"moe.experts.0.gate", "moe.experts.0.down"}) {
+        auto &w = m.weight(T4(i) + s);
+        auto map = expert_scale_rows(w);
+        vk::Buffer b = gpu_.alloc(map.size() * 4, "scale map");
+        gpu_.upload(b, 0, map.data(), map.size() * 4);
+        scaleMaps_[w.name] = b;
+      }
+  }
 
   if (mtpEnabled_) {
-    for (auto s : {"mtp.layers.0.moe.experts.0.gate", "mtp.layers.0.moe.experts.0.down"}) {
-      auto &w = m.weight(s);
-      auto map = expert_scale_rows(w);
-      vk::Buffer b = gpu_.alloc(map.size() * 4, "scale map");
-      gpu_.upload(b, 0, map.data(), map.size() * 4);
-      scaleMaps_[w.name] = b;
+    if (!m.is_exl3()) {
+      for (auto s : {"mtp.layers.0.moe.experts.0.gate", "mtp.layers.0.moe.experts.0.down"}) {
+        auto &w = m.weight(s);
+        auto map = expert_scale_rows(w);
+        vk::Buffer b = gpu_.alloc(map.size() * 4, "scale map");
+        gpu_.upload(b, 0, map.data(), map.size() * 4);
+        scaleMaps_[w.name] = b;
+      }
     }
     // Build packed INT8 MTP shortlist head if mtp_proposal is available
     const auto &prop = m.mtp_proposal();
@@ -517,6 +585,14 @@ void Model::qwen4_upload_weights() {
         mtpHeadScale_ = gpu_.alloc(packedScale.size() * 2, "mtp head scale");
         gpu_.upload(mtpHeadCore_, 0, packedCore.data(), packedCore.size());
         gpu_.upload(mtpHeadScale_, 0, packedScale.data(), packedScale.size() * 2);
+      } else if (hw.codec == sq::Codec::EXL3) {
+        std::vector<uint8_t> packedCore;
+        std::vector<uint16_t> packedScale;
+        m.decode_exl3_head_shortlist(mtpVocabIds_, packedCore, packedScale);
+        mtpHeadCore_ = gpu_.alloc(packedCore.size(), "mtp head core");
+        mtpHeadScale_ = gpu_.alloc(packedScale.size() * 2, "mtp head scale");
+        gpu_.upload(mtpHeadCore_, 0, packedCore.data(), packedCore.size());
+        gpu_.upload(mtpHeadScale_, 0, packedScale.data(), packedScale.size() * 2);
       }
     }
     mtpArgmaxBuf_ = gpu_.alloc(4096, "mtp argmax");
@@ -542,10 +618,19 @@ void Model::qwen4_upload_weights() {
   for (std::size_t a = 0; a < used.size(); ++a)
     arenas_.push_back(gpu_.alloc(used[a], "weight arena"));
   for (auto &n : names) {
-    auto b = m.tensor(n);
     const Placed &pl = weights_[n];
-    gpu_.upload(arenas_[pl.arena], pl.off, b.data, b.size);
+    if (const auto *sc = m.scatter(n)) {
+      uint64_t cur = pl.off;
+      for (const auto &chunk : *sc) {
+        gpu_.upload(arenas_[pl.arena], cur, chunk.data, chunk.size);
+        cur += chunk.size;
+      }
+    } else {
+      auto b = m.tensor(n);
+      gpu_.upload(arenas_[pl.arena], pl.off, b.data, b.size);
+    }
   }
+  ck_.release_exl3_page_cache();
 }
 
 void Model::qwen4_alloc_batch() {
@@ -1076,10 +1161,11 @@ void Model::qwen4_layer_decode(uint32_t i, uint32_t pos0, uint32_t gdnIdx, uint3
   const sq::Weight &dw = ck_.weight(p + "moe.experts.0.down");
   const sq::Weight &sg = ck_.weight(p + "moe.shared.gate");
   const sq::Weight &sd = ck_.weight(p + "moe.shared.down");
+  const uint64_t sgA8 = R("a8") + uint64_t(gw.codec == sq::Codec::EXL3 ? 2u * E : E) * Rec4k;
   Bf16Push rt{addr(p + "moe.router"), R("cur"), R("rlog"), H, c.experts + 1};
   gpu_.dispatch(pipe_["gemv_bf16"], rt, (c.experts + 1 + 3) / 4);
   QuantPush q1s{R("cur"), 0, unitInScale_.count(sg.name) ? 0ull : addr(sg.inputScale), 0, 0, 0,
-                R("a8") + uint64_t(E) * Rec4k, H, 0, 0, 0, Rec4k};
+                sgA8, H, 0, 0, 0, Rec4k};
   gpu_.dispatch(pipe_["quant_2048"], q1s, 1);
   gpu_.barrier();
   TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E};
@@ -1087,38 +1173,83 @@ void Model::qwen4_layer_decode(uint32_t i, uint32_t pos0, uint32_t gdnIdx, uint3
   gpu_.barrier();
   stamp("router");
 
-  QuantPush q1{R("cur"), addr(gw.signs), addr(gw.inputScale), R("sel"), scale_map(gw), 0,
-               R("a8"), H, 0, 0, 0, Rec4k};
-  gpu_.dispatch(pipe_["quant_2048"], q1, E);
-  gpu_.barrier();
-  stamp("moe.quant1");
+  if (gw.codec == sq::Codec::EXL3) {
+    const sq::Weight &uw = ck_.weight(p + "moe.experts.0.up");
+    const bool mr = exl3_moe_res();
+    const std::string qgu = mr ? "exl3_qgu_s_r1" : "exl3_qgu_s_r0";
+    const std::string q512 = mr ? "exl3_q512_sw_r1" : "exl3_q512_sw_r0";
+    const std::string gPipe = "exl3_gemv_" + std::to_string(gw.exl3Bits) + (mr ? "_r1" : "_r0");
+    const std::string dPipe = "exl3_gemv_" + std::to_string(dw.exl3Bits) + (mr ? "_r1" : "_r0");
+    const uint32_t gStrideB = uint32_t(uint64_t(H) * F * gw.exl3Bits / 8u);
+    const uint32_t dStrideB = uint32_t(uint64_t(F) * H * dw.exl3Bits / 8u);
+    const uint64_t a8G = R("a8");
+    const uint64_t a8U = R("a8") + uint64_t(E) * Rec4k;
 
-  GemvShi4Push gu{addr(gw.core), addr(gw.corrections), R("a8"), addr(gw.outputScale), R("gu"),
-                  R("sel"), H, 2 * F, Rec4k, 2 * F};
-  gpu_.dispatch(pipe_["shi4_32"], gu, (2 * F) / 4, E);
-  GemvI8Push gus{addr(sg.core), R("a8") + uint64_t(E) * Rec4k, addr(sg.outputScale),
-                 R("gu") + uint64_t(E) * 2 * F * 4, 0, H, 2 * F, Rec4k, 0};
-  gpu_.dispatch(pipe_["gemv_i8"], gus, (2 * F + 3) / 4);
-  gpu_.barrier();
-  stamp("moe.gateup");
+    Exl3QuantGuPush qg{R("cur"), addr(gw.suh), addr(uw.suh), R("sel"), 0, a8G, a8U, H, E, 0u, Rec4k};
+    gpu_.dispatch(pipe_.at(qgu), qg, E);
+    gpu_.barrier();
+    stamp("moe.quant1");
 
-  QuantPush q2{R("gu"), addr(dw.signs), addr(dw.inputScale), R("sel"), scale_map(dw), 0,
-               R("a8"), F, 2 * F, 0, 0, Rec4k};
-  gpu_.dispatch(pipe_["quant_swiglu_512"], q2, E);
-  QuantPush q2s{R("gu") + uint64_t(E) * 2 * F * 4, 0, unitInScale_.count(sd.name) ? 0ull : addr(sd.inputScale),
-                0, 0, 0, R("a8") + uint64_t(E) * Rec4k, F, 2 * F, 0, 0, Rec4k};
-  gpu_.dispatch(pipe_["quant_swiglu_512"], q2s, 1);
-  gpu_.barrier();
-  stamp("moe.quant2");
+    Exl3GemvPush gu{addr(gw.core), a8G, addr(gw.svh), R("gu"), R("sel"), H, F, gStrideB, Rec4k, 2 * F, 0u};
+    gpu_.dispatch(pipe_.at(gPipe), gu, F / 128u, E);
+    Exl3GemvPush uu{addr(uw.core), a8U, addr(uw.svh), R("gu"), R("sel"), H, F, gStrideB, Rec4k, 2 * F, F};
+    gpu_.dispatch(pipe_.at(gPipe), uu, F / 128u, E);
+    GemvI8Push gus{addr(sg.core), sgA8, addr(sg.outputScale),
+                   R("gu") + uint64_t(E) * 2 * F * 4, 0, H, 2 * F, Rec4k, 0};
+    gpu_.dispatch(pipe_["gemv_i8"], gus, (2 * F + 3) / 4);
+    gpu_.barrier();
+    stamp("moe.gateup");
 
-  GemvShi4Push dn{addr(dw.core), addr(dw.corrections), R("a8"), addr(dw.outputScale), R("yd"),
-                  R("sel"), F, H, Rec4k, H};
-  gpu_.dispatch(pipe_["shi4_16"], dn, H / 8, E);
-  GemvI8Push dns{addr(sd.core), R("a8") + uint64_t(E) * Rec4k, addr(sd.outputScale),
-                 R("yd") + uint64_t(E) * H * 4, 0, F, H, Rec4k, 0};
-  gpu_.dispatch(pipe_["gemv_i8_16"], dns, (H + 7) / 8);
-  gpu_.barrier();
-  stamp("moe.down");
+    Exl3QuantPush qd{R("gu"), addr(dw.suh), R("sel"), 0, R("a8"), F, 2 * F, Rec4k, 0};
+    gpu_.dispatch(pipe_.at(q512), qd, E);
+    QuantPush q2s{R("gu") + uint64_t(E) * 2 * F * 4, 0, unitInScale_.count(sd.name) ? 0ull : addr(sd.inputScale),
+                  0, 0, 0, R("a8") + uint64_t(E) * Rec4k, F, 2 * F, 0, 0, Rec4k};
+    gpu_.dispatch(pipe_["quant_swiglu_512"], q2s, 1);
+    gpu_.barrier();
+    stamp("moe.quant2");
+
+    Exl3GemvPush dn{addr(dw.core), R("a8"), addr(dw.svh), R("yd"), R("sel"),
+                    F, H, dStrideB, Rec4k, H, 0u};
+    gpu_.dispatch(pipe_.at(dPipe), dn, H / 128u, E);
+    GemvI8Push dns{addr(sd.core), R("a8") + uint64_t(E) * Rec4k, addr(sd.outputScale),
+                   R("yd") + uint64_t(E) * H * 4, 0, F, H, Rec4k, 0};
+    gpu_.dispatch(pipe_["gemv_i8_16"], dns, (H + 7) / 8);
+    gpu_.barrier();
+    stamp("moe.down");
+  } else {
+    QuantPush q1{R("cur"), addr(gw.signs), addr(gw.inputScale), R("sel"), scale_map(gw), 0,
+                 R("a8"), H, 0, 0, 0, Rec4k};
+    gpu_.dispatch(pipe_["quant_2048"], q1, E);
+    gpu_.barrier();
+    stamp("moe.quant1");
+
+    GemvShi4Push gu{addr(gw.core), addr(gw.corrections), R("a8"), addr(gw.outputScale), R("gu"),
+                    R("sel"), H, 2 * F, Rec4k, 2 * F};
+    gpu_.dispatch(pipe_["shi4_32"], gu, (2 * F) / 4, E);
+    GemvI8Push gus{addr(sg.core), R("a8") + uint64_t(E) * Rec4k, addr(sg.outputScale),
+                   R("gu") + uint64_t(E) * 2 * F * 4, 0, H, 2 * F, Rec4k, 0};
+    gpu_.dispatch(pipe_["gemv_i8"], gus, (2 * F + 3) / 4);
+    gpu_.barrier();
+    stamp("moe.gateup");
+
+    QuantPush q2{R("gu"), addr(dw.signs), addr(dw.inputScale), R("sel"), scale_map(dw), 0,
+                 R("a8"), F, 2 * F, 0, 0, Rec4k};
+    gpu_.dispatch(pipe_["quant_swiglu_512"], q2, E);
+    QuantPush q2s{R("gu") + uint64_t(E) * 2 * F * 4, 0, unitInScale_.count(sd.name) ? 0ull : addr(sd.inputScale),
+                  0, 0, 0, R("a8") + uint64_t(E) * Rec4k, F, 2 * F, 0, 0, Rec4k};
+    gpu_.dispatch(pipe_["quant_swiglu_512"], q2s, 1);
+    gpu_.barrier();
+    stamp("moe.quant2");
+
+    GemvShi4Push dn{addr(dw.core), addr(dw.corrections), R("a8"), addr(dw.outputScale), R("yd"),
+                    R("sel"), F, H, Rec4k, H};
+    gpu_.dispatch(pipe_["shi4_16"], dn, H / 8, E);
+    GemvI8Push dns{addr(sd.core), R("a8") + uint64_t(E) * Rec4k, addr(sd.outputScale),
+                   R("yd") + uint64_t(E) * H * 4, 0, F, H, Rec4k, 0};
+    gpu_.dispatch(pipe_["gemv_i8_16"], dns, (H + 7) / 8);
+    gpu_.barrier();
+    stamp("moe.down");
+  }
 
   HcCombinePush hc2{R("res"), R("yd"), 0, R("wts"), 0, R("hc_inj"), nextNormW, R("xn"),
                     nextNormW ? R("a8") : 0ull, H, E, nextNormW ? Rec8k : 0u, c.eps};
@@ -1225,9 +1356,10 @@ void Model::qwen4_layer_batch(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t g
   gpu_.dispatch(pipe_["outlier_union"], unSg, 1);
   gpu_.barrier();
 
+  const bool isExl3Moe = (gw.codec == sq::Codec::EXL3);
   const bool use128 = (Tn >= 512u);
   const uint32_t moeTm = use128 ? 128u : 64u;
-  const uint32_t gxGu = (2 * F + 127) / 128;
+  const uint32_t gxGu = isExl3Moe ? ((F + 127u) / 128u) : ((2 * F + 127) / 128);
   const uint32_t gxDn = (H + 127) / 128;
   GroupPush gr{R("sel"), R("cnt"), R("off"), R("rtok"), R("rexp"), R("pos"), R("ind"), R("tiles"),
                Tn, E, c.experts, gxGu, gxDn, moeTm};
@@ -1237,53 +1369,110 @@ void Model::qwen4_layer_batch(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t g
   gpu_.barrier();
   stamp("router");
 
-  QuantMoePush q1{R("cur"), addr(gw.signs), addr(gw.inputScale), R("sel"), scale_map(gw), R("pos"),
-                  R("rece"), H, E, Rec4k};
-  gpu_.dispatch(pipe_["quant_moe_h_2048"], q1, Tn);
-  gpu_.barrier();
-  stamp("moe.quant1");
+  if (isExl3Moe) {
+    const sq::Weight &uw = ck_.weight(p + "moe.experts.0.up");
+    const std::string gmG = "exl3_gemm_" + std::to_string(gw.exl3Bits) + (use128 ? "_128_h" : "_64_h");
+    const std::string gmD = "exl3_gemm_" + std::to_string(dw.exl3Bits) + (use128 ? "_128_h" : "_64_h");
+    const uint32_t gStrideB = uint32_t(uint64_t(H) * F * gw.exl3Bits / 8u);
+    const uint32_t dStrideB = uint32_t(uint64_t(F) * H * dw.exl3Bits / 8u);
+    const uint64_t receG = R("rece");
+    const uint64_t receU = R("rece") + uint64_t(Tn) * E * Exl3Rec2k;
 
-  const std::string gpGu = use128 ? "gemm128_h_14" : "gemm14_32_h";
-  GemmPush gu{addr(gw.core), R("rece"), addr(gw.outputScale), R("gu"), R("cnt"), R("off"),
-              addr(gw.corrections), R("tiles"), H, 2 * F, 2 * F, 0, Tn * E, 2 * F, 0, 0, 0};
-  gpu_.dispatch_indirect(pipe_.at(gpGu), gu, batch_, boff_["ind"]);
-  {
-    const bool sg128 = (Tn >= 128u);
-    const uint32_t tm = sg128 ? 128u : 64u;
-    GemmPush gsg{addr(sgw.core), R("recd"), addr(sgw.outputScale), R("gus"), 0, 0, R("wu"), 0,
-                 H, 2 * F, 0, 0, Tn, 2 * F, 0, 2 * F, 0};
-    gpu_.dispatch(pipe_.at(sg128 ? "gemm_i8_128_h" : "gemm8_32_h"), gsg, (2 * F + 127u) / 128u, (Tn + tm - 1u) / tm, 1);
+    Exl3QuantGuPush qgu{R("cur"), addr(gw.suh), addr(uw.suh), R("sel"), R("pos"), receG, receU, H, E, H, Exl3Rec2k};
+    gpu_.dispatch(pipe_["exl3_qgu_t_h_r0"], qgu, Tn);
+    gpu_.barrier();
+    stamp("moe.quant1");
+
+    Exl3GemmPush gu{addr(gw.core), receG, addr(gw.svh), R("gu"), R("cnt"), R("off"), R("tiles"),
+                    H, F, gStrideB, Exl3Rec2k, 2 * F, 0u};
+    gpu_.dispatch_indirect(pipe_.at(gmG), gu, batch_, boff_["ind"]);
+    Exl3GemmPush uu{addr(uw.core), receU, addr(uw.svh), R("gu"), R("cnt"), R("off"), R("tiles"),
+                    H, F, gStrideB, Exl3Rec2k, 2 * F, F};
+    gpu_.dispatch_indirect(pipe_.at(gmG), uu, batch_, boff_["ind"]);
+    {
+      const bool sg128 = (Tn >= 128u);
+      const uint32_t tm = sg128 ? 128u : 64u;
+      GemmPush gsg{addr(sgw.core), R("recd"), addr(sgw.outputScale), R("gus"), 0, 0, R("wu"), 0,
+                   H, 2 * F, 0, 0, Tn, 2 * F, 0, 2 * F, 0};
+      gpu_.dispatch(pipe_.at(sg128 ? "gemm_i8_128_h" : "gemm8_32_h"), gsg, (2 * F + 127u) / 128u, (Tn + tm - 1u) / tm, 1);
+    }
+    gpu_.barrier();
+    stamp("moe.gateup");
+
+    Exl3QuantPush qd{R("gu"), addr(dw.suh), R("rexp"), 0, R("rece"), F, 2 * F, Exl3Rec512, 0};
+    gpu_.dispatch(pipe_["exl3_q512_sw_h_r0"], qd, Tn * E);
+    QuantPush qsd{R("gus"), sdw.rotated ? addr(sdw.signs) : 0ull, sdSi, 0, 0, 0, R("recd"), F, 2 * F, 0, 0, Rec4k};
+    gpu_.dispatch(pipe_["quant_swiglu_h_512"], qsd, Tn);
+    gpu_.barrier();
+    struct { uint64_t a8, ucols; uint32_t T, K; } unSd{R("recd"), R("ucols"), Tn, F};
+    gpu_.dispatch(pipe_["outlier_union"], unSd, 1);
+    gpu_.barrier();
+    struct { uint64_t w, ucols, wu; uint32_t K, row0, rows; } gaSd{addr(sdw.core), R("ucols"), R("wu"), F, 0, H};
+    gpu_.dispatch(pipe_["outlier_gather"], gaSd, (H + 31u) / 32u, F / 32u);
+    gpu_.barrier();
+    stamp("moe.quant2");
+
+    Exl3GemmPush dn{addr(dw.core), R("rece"), addr(dw.svh), R("yd"), R("cnt"), R("off"), R("tiles"),
+                    F, H, dStrideB, Exl3Rec512, H, 0u};
+    gpu_.dispatch_indirect(pipe_.at(gmD), dn, batch_, boff_["ind"] + 12);
+    {
+      const bool sd128 = (Tn >= 128u);
+      const uint32_t tm = sd128 ? 128u : 64u;
+      GemmPush gsd{addr(sdw.core), R("recd"), addr(sdw.outputScale), R("ys"), 0, 0, R("wu"), 0,
+                   F, H, 0, 0, Tn, H, 0, H, 0};
+      gpu_.dispatch(pipe_.at(sd128 ? "gemm_i8_128_h" : "gemm8_32_h"), gsd, (H + 127u) / 128u, (Tn + tm - 1u) / tm, 1);
+    }
+    gpu_.barrier();
+    stamp("moe.down");
+  } else {
+    QuantMoePush q1{R("cur"), addr(gw.signs), addr(gw.inputScale), R("sel"), scale_map(gw), R("pos"),
+                    R("rece"), H, E, Rec4k};
+    gpu_.dispatch(pipe_["quant_moe_h_2048"], q1, Tn);
+    gpu_.barrier();
+    stamp("moe.quant1");
+
+    const std::string gpGu = use128 ? "gemm128_h_14" : "gemm14_32_h";
+    GemmPush gu{addr(gw.core), R("rece"), addr(gw.outputScale), R("gu"), R("cnt"), R("off"),
+                addr(gw.corrections), R("tiles"), H, 2 * F, 2 * F, 0, Tn * E, 2 * F, 0, 0, 0};
+    gpu_.dispatch_indirect(pipe_.at(gpGu), gu, batch_, boff_["ind"]);
+    {
+      const bool sg128 = (Tn >= 128u);
+      const uint32_t tm = sg128 ? 128u : 64u;
+      GemmPush gsg{addr(sgw.core), R("recd"), addr(sgw.outputScale), R("gus"), 0, 0, R("wu"), 0,
+                   H, 2 * F, 0, 0, Tn, 2 * F, 0, 2 * F, 0};
+      gpu_.dispatch(pipe_.at(sg128 ? "gemm_i8_128_h" : "gemm8_32_h"), gsg, (2 * F + 127u) / 128u, (Tn + tm - 1u) / tm, 1);
+    }
+    gpu_.barrier();
+    stamp("moe.gateup");
+
+    QuantPush q2{R("gu"), addr(dw.signs), addr(dw.inputScale), R("rexp"), scale_map(dw), 0,
+                 R("rece"), F, 2 * F, 0, 0, Rec4k};
+    gpu_.dispatch(pipe_["quant_swiglu_h_512"], q2, Tn * E);
+    QuantPush qsd{R("gus"), sdw.rotated ? addr(sdw.signs) : 0ull, sdSi, 0, 0, 0, R("recd"), F, 2 * F, 0, 0, Rec4k};
+    gpu_.dispatch(pipe_["quant_swiglu_h_512"], qsd, Tn);
+    gpu_.barrier();
+    struct { uint64_t a8, ucols; uint32_t T, K; } unSd{R("recd"), R("ucols"), Tn, F};
+    gpu_.dispatch(pipe_["outlier_union"], unSd, 1);
+    gpu_.barrier();
+    struct { uint64_t w, ucols, wu; uint32_t K, row0, rows; } gaSd{addr(sdw.core), R("ucols"), R("wu"), F, 0, H};
+    gpu_.dispatch(pipe_["outlier_gather"], gaSd, (H + 31u) / 32u, F / 32u);
+    gpu_.barrier();
+    stamp("moe.quant2");
+
+    const std::string gpDn = use128 ? "gemm128_h_14" : "gemm14_32_h";
+    GemmPush dn{addr(dw.core), R("rece"), addr(dw.outputScale), R("yd"), R("cnt"), R("off"),
+                addr(dw.corrections), R("tiles"), F, H, H, 0, Tn * E, H, 0, 0, 0};
+    gpu_.dispatch_indirect(pipe_.at(gpDn), dn, batch_, boff_["ind"] + 12);
+    {
+      const bool sd128 = (Tn >= 128u);
+      const uint32_t tm = sd128 ? 128u : 64u;
+      GemmPush gsd{addr(sdw.core), R("recd"), addr(sdw.outputScale), R("ys"), 0, 0, R("wu"), 0,
+                   F, H, 0, 0, Tn, H, 0, H, 0};
+      gpu_.dispatch(pipe_.at(sd128 ? "gemm_i8_128_h" : "gemm8_32_h"), gsd, (H + 127u) / 128u, (Tn + tm - 1u) / tm, 1);
+    }
+    gpu_.barrier();
+    stamp("moe.down");
   }
-  gpu_.barrier();
-  stamp("moe.gateup");
-
-  QuantPush q2{R("gu"), addr(dw.signs), addr(dw.inputScale), R("rexp"), scale_map(dw), 0,
-               R("rece"), F, 2 * F, 0, 0, Rec4k};
-  gpu_.dispatch(pipe_["quant_swiglu_h_512"], q2, Tn * E);
-  QuantPush qsd{R("gus"), sdw.rotated ? addr(sdw.signs) : 0ull, sdSi, 0, 0, 0, R("recd"), F, 2 * F, 0, 0, Rec4k};
-  gpu_.dispatch(pipe_["quant_swiglu_h_512"], qsd, Tn);
-  gpu_.barrier();
-  struct { uint64_t a8, ucols; uint32_t T, K; } unSd{R("recd"), R("ucols"), Tn, F};
-  gpu_.dispatch(pipe_["outlier_union"], unSd, 1);
-  gpu_.barrier();
-  struct { uint64_t w, ucols, wu; uint32_t K, row0, rows; } gaSd{addr(sdw.core), R("ucols"), R("wu"), F, 0, H};
-  gpu_.dispatch(pipe_["outlier_gather"], gaSd, (H + 31u) / 32u, F / 32u);
-  gpu_.barrier();
-  stamp("moe.quant2");
-
-  const std::string gpDn = use128 ? "gemm128_h_14" : "gemm14_32_h";
-  GemmPush dn{addr(dw.core), R("rece"), addr(dw.outputScale), R("yd"), R("cnt"), R("off"),
-              addr(dw.corrections), R("tiles"), F, H, H, 0, Tn * E, H, 0, 0, 0};
-  gpu_.dispatch_indirect(pipe_.at(gpDn), dn, batch_, boff_["ind"] + 12);
-  {
-    const bool sd128 = (Tn >= 128u);
-    const uint32_t tm = sd128 ? 128u : 64u;
-    GemmPush gsd{addr(sdw.core), R("recd"), addr(sdw.outputScale), R("ys"), 0, 0, R("wu"), 0,
-                 F, H, 0, 0, Tn, H, 0, H, 0};
-    gpu_.dispatch(pipe_.at(sd128 ? "gemm_i8_128_h" : "gemm8_32_h"), gsd, (H + 127u) / 128u, (Tn + tm - 1u) / tm, 1);
-  }
-  gpu_.barrier();
-  stamp("moe.down");
 
   const bool nextIsLayer = (nextNormW != 0 && i + 1 < c.layers);
   uint64_t nxtInjW = 0, nxtInjS = 0, nxtInjO = 0;
@@ -1385,53 +1574,100 @@ void Model::qwen4_layer_verify(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t 
   const uint64_t sdSi = unitInScale_.count(sdw.name) ? 0ull : addr(sdw.inputScale);
   const auto &i8Bt = pipe_.at("gemv_i8_b" + std::to_string(Tn));
 
+  const bool isExl3Moe = (gw.codec == sq::Codec::EXL3);
   Bf16BatchedPush rt{addr(p + "moe.router"), R("cur"), R("rlog"), 0ull, H, H, H, c.experts + 1, c.experts + 1};
   gpu_.dispatch(pipe_.at("gemv_bf16_b" + std::to_string(Tn)), rt, (c.experts + 1 + 3) / 4);
-  H512Push hr{R("cur"), addr(gw.signs), R("xrot"), H};
-  gpu_.dispatch(pipe_["h512_rot"], hr, Tn);
+  if (!isExl3Moe) {
+    H512Push hr{R("cur"), addr(gw.signs), R("xrot"), H};
+    gpu_.dispatch(pipe_["h512_rot"], hr, Tn);
+  }
   QuantPush qsg{R("cur"), sgw.rotated ? addr(sgw.signs) : 0ull, sgSi, 0, 0, 0, R("recd"), H, H, 0, 0, Rec4k};
   gpu_.dispatch(pipe_["quant_2048"], qsg, Tn);
   gpu_.barrier();
   TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E};
   gpu_.dispatch(pipe_["topk"], tk, Tn);
   gpu_.barrier();
-  const uint32_t gxGu = (2 * F) / 4; // K=2048, LANES=32 -> 4 rows/WG
-  const uint32_t gxDn = H / 8;       // K=512,  LANES=16 -> 8 rows/WG
+  const uint32_t gxGu = isExl3Moe ? (F / 128u) : ((2 * F) / 4);
+  const uint32_t gxDn = isExl3Moe ? (H / 128u) : (H / 8);
   GroupSmallPush gr{R("sel"), R("cnt"), R("off"), R("rtok"), R("rexp"), R("pos"), R("actExp"),
                     R("ind"), Tn, E, c.experts, gxGu, gxDn};
   gpu_.dispatch(pipe_["group_small"], gr, 1);
   gpu_.barrier();
   stamp("router");
 
-  QuantPush q1{R("xrot"), 0, addr(gw.inputScale), R("rexp"), scale_map(gw), R("rtok"),
-               R("rece"), H, H, 0, 0, Rec4k};
-  gpu_.dispatch(pipe_["quant_2048"], q1, Tn * E);
-  gpu_.barrier();
-  stamp("moe.quant1");
+  if (isExl3Moe) {
+    const sq::Weight &uw = ck_.weight(p + "moe.experts.0.up");
+    const bool mr = exl3_moe_res();
+    const std::string qgu = mr ? "exl3_qgu_s_r1" : "exl3_qgu_s_r0";
+    const std::string q512 = mr ? "exl3_q512_sw_r1" : "exl3_q512_sw_r0";
+    const std::string gPipe = "exl3_gemv_b2_" + std::to_string(gw.exl3Bits) + (mr ? "_r1" : "_r0");
+    const std::string dPipe = "exl3_gemv_b2_" + std::to_string(dw.exl3Bits) + (mr ? "_r1" : "_r0");
+    const uint32_t gStrideB = uint32_t(uint64_t(H) * F * gw.exl3Bits / 8u);
+    const uint32_t dStrideB = uint32_t(uint64_t(F) * H * dw.exl3Bits / 8u);
+    const uint64_t receG = R("rece");
+    const uint64_t receU = R("rece") + uint64_t(Tn) * E * Rec4k;
 
-  GemvShi4BPush gu{addr(gw.core), addr(gw.corrections), R("rece"), addr(gw.outputScale), R("gu"),
-                   R("actExp"), R("cnt"), R("off"), H, 2 * F, Rec4k, 2 * F, Tn};
-  gpu_.dispatch_indirect(pipe_["shi4b_32"], gu, batch_, boff_["ind"]);
-  GemvI8BPush gsg{addr(sgw.core), R("recd"), addr(sgw.outputScale), R("gus"), H, 2 * F, Rec4k, 2 * F};
-  gpu_.dispatch(i8Bt, gsg, (2 * F + 3) / 4);
-  gpu_.barrier();
-  stamp("moe.gateup");
+    Exl3QuantGuPush qg{R("cur"), addr(gw.suh), addr(uw.suh), R("rexp"), R("rtok"), receG, receU, H, E, H, Rec4k};
+    gpu_.dispatch(pipe_.at(qgu), qg, Tn * E);
+    gpu_.barrier();
+    stamp("moe.quant1");
 
-  QuantPush q2{R("gu"), addr(dw.signs), addr(dw.inputScale), R("rexp"), scale_map(dw), 0,
-               R("rece"), F, 2 * F, 0, 0, Rec4k};
-  gpu_.dispatch(pipe_["quant_swiglu_512"], q2, Tn * E);
-  QuantPush qsd{R("gus"), sdw.rotated ? addr(sdw.signs) : 0ull, sdSi, 0, 0, 0, R("recd"), F, 2 * F, 0, 0, Rec4k};
-  gpu_.dispatch(pipe_["quant_swiglu_512"], qsd, Tn);
-  gpu_.barrier();
-  stamp("moe.quant2");
+    Exl3GemvBPush gu{addr(gw.core), receG, addr(gw.svh), R("gu"), R("actExp"), R("cnt"), R("off"),
+                     H, F, gStrideB, Rec4k, 2 * F, 0u, Tn};
+    gpu_.dispatch_indirect(pipe_.at(gPipe), gu, batch_, boff_["ind"]);
+    Exl3GemvBPush uu{addr(uw.core), receU, addr(uw.svh), R("gu"), R("actExp"), R("cnt"), R("off"),
+                     H, F, gStrideB, Rec4k, 2 * F, F, Tn};
+    gpu_.dispatch_indirect(pipe_.at(gPipe), uu, batch_, boff_["ind"]);
+    GemvI8BPush gsg{addr(sgw.core), R("recd"), addr(sgw.outputScale), R("gus"), H, 2 * F, Rec4k, 2 * F};
+    gpu_.dispatch(i8Bt, gsg, (2 * F + 3) / 4);
+    gpu_.barrier();
+    stamp("moe.gateup");
 
-  GemvShi4BPush dn{addr(dw.core), addr(dw.corrections), R("rece"), addr(dw.outputScale), R("yd"),
-                   R("actExp"), R("cnt"), R("off"), F, H, Rec4k, H, Tn};
-  gpu_.dispatch_indirect(pipe_["shi4b_16"], dn, batch_, boff_["ind"] + 12);
-  GemvI8BPush gsd{addr(sdw.core), R("recd"), addr(sdw.outputScale), R("ys"), F, H, Rec4k, H};
-  gpu_.dispatch(i8Bt, gsd, (H + 3) / 4);
-  gpu_.barrier();
-  stamp("moe.down");
+    Exl3QuantPush qd{R("gu"), addr(dw.suh), R("rexp"), 0, R("rece"), F, 2 * F, Rec4k, 0};
+    gpu_.dispatch(pipe_.at(q512), qd, Tn * E);
+    QuantPush qsd{R("gus"), sdw.rotated ? addr(sdw.signs) : 0ull, sdSi, 0, 0, 0, R("recd"), F, 2 * F, 0, 0, Rec4k};
+    gpu_.dispatch(pipe_["quant_swiglu_512"], qsd, Tn);
+    gpu_.barrier();
+    stamp("moe.quant2");
+
+    Exl3GemvBPush dn{addr(dw.core), R("rece"), addr(dw.svh), R("yd"), R("actExp"), R("cnt"), R("off"),
+                     F, H, dStrideB, Rec4k, H, 0u, Tn};
+    gpu_.dispatch_indirect(pipe_.at(dPipe), dn, batch_, boff_["ind"] + 12);
+    GemvI8BPush gsd{addr(sdw.core), R("recd"), addr(sdw.outputScale), R("ys"), F, H, Rec4k, H};
+    gpu_.dispatch(i8Bt, gsd, (H + 3) / 4);
+    gpu_.barrier();
+    stamp("moe.down");
+  } else {
+    QuantPush q1{R("xrot"), 0, addr(gw.inputScale), R("rexp"), scale_map(gw), R("rtok"),
+                 R("rece"), H, H, 0, 0, Rec4k};
+    gpu_.dispatch(pipe_["quant_2048"], q1, Tn * E);
+    gpu_.barrier();
+    stamp("moe.quant1");
+
+    GemvShi4BPush gu{addr(gw.core), addr(gw.corrections), R("rece"), addr(gw.outputScale), R("gu"),
+                     R("actExp"), R("cnt"), R("off"), H, 2 * F, Rec4k, 2 * F, Tn};
+    gpu_.dispatch_indirect(pipe_["shi4b_32"], gu, batch_, boff_["ind"]);
+    GemvI8BPush gsg{addr(sgw.core), R("recd"), addr(sgw.outputScale), R("gus"), H, 2 * F, Rec4k, 2 * F};
+    gpu_.dispatch(i8Bt, gsg, (2 * F + 3) / 4);
+    gpu_.barrier();
+    stamp("moe.gateup");
+
+    QuantPush q2{R("gu"), addr(dw.signs), addr(dw.inputScale), R("rexp"), scale_map(dw), 0,
+                 R("rece"), F, 2 * F, 0, 0, Rec4k};
+    gpu_.dispatch(pipe_["quant_swiglu_512"], q2, Tn * E);
+    QuantPush qsd{R("gus"), sdw.rotated ? addr(sdw.signs) : 0ull, sdSi, 0, 0, 0, R("recd"), F, 2 * F, 0, 0, Rec4k};
+    gpu_.dispatch(pipe_["quant_swiglu_512"], qsd, Tn);
+    gpu_.barrier();
+    stamp("moe.quant2");
+
+    GemvShi4BPush dn{addr(dw.core), addr(dw.corrections), R("rece"), addr(dw.outputScale), R("yd"),
+                     R("actExp"), R("cnt"), R("off"), F, H, Rec4k, H, Tn};
+    gpu_.dispatch_indirect(pipe_["shi4b_16"], dn, batch_, boff_["ind"] + 12);
+    GemvI8BPush gsd{addr(sdw.core), R("recd"), addr(sdw.outputScale), R("ys"), F, H, Rec4k, H};
+    gpu_.dispatch(i8Bt, gsd, (H + 3) / 4);
+    gpu_.barrier();
+    stamp("moe.down");
+  }
 
   HcCombinePush hc2{R("res"), R("yd"), R("ys"), R("wts"), R("pos"), R("hc_inj"), nextNormW, R("xn"),
                     nextNormW ? R("recd") : 0ull, H, E, nextNormW ? Rec8k : 0u, c.eps};
@@ -1449,7 +1685,22 @@ void Model::qwen4_head(uint64_t xnAddr, uint32_t T, uint64_t outLogits, bool bat
 
   qwen4_hc_mix("text.hc_head", false, xnAddr, T, cur, 0ull, batchMode, verifyMode, a8Ready);
   const sq::Weight &hw = ck_.weight("text.output_head");
-  if (hw.codec == sq::Codec::SQ6) {
+  if (hw.codec == sq::Codec::EXL3) {
+    const uint32_t H = c.hidden;
+    const uint64_t recs = base + om.at((batchMode || verifyMode) ? "recd" : "a8");
+    Exl3QuantPush q{cur, addr(hw.suh), 0, 0, recs, H, H, Rec4k, 0};
+    gpu_.dispatch(pipe_["exl3_q2048_r1"], q, T);
+    gpu_.barrier();
+    const std::string sb = std::to_string(hw.exl3Bits);
+    if (T == 1u) {
+      Exl3GemvPush hd{addr(hw.core), recs, addr(hw.svh), outLogits, 0, H, c.vocab, 0u, Rec4k, c.vocab, 0u};
+      gpu_.dispatch(pipe_.at("exl3_gemv_" + sb + "_r1"), hd, c.vocab / 128u, 1u);
+    } else {
+      Exl3GemvBPush hd{addr(hw.core), recs, addr(hw.svh), outLogits, 0, 0, 0,
+                       H, c.vocab, 0u, Rec4k, c.vocab, 0u, T};
+      gpu_.dispatch(pipe_.at("exl3_gemv_bt" + std::to_string(T) + "_" + sb + "_r1"), hd, c.vocab / 128u, 1u);
+    }
+  } else if (hw.codec == sq::Codec::SQ6) {
     const uint32_t H = c.hidden;
     const uint64_t recs = base + om.at((batchMode || verifyMode) ? "recd" : "a8");
     const uint64_t signs = hw.rotated ? addr(hw.signs) : 0ull;
@@ -1618,41 +1869,79 @@ void Model::qwen4_mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useCha
   const sq::Weight &dw = ck_.weight("mtp.layers.0.moe.experts.0.down");
   const sq::Weight &sg = ck_.weight("mtp.layers.0.moe.shared.gate");
   const sq::Weight &sd = ck_.weight("mtp.layers.0.moe.shared.down");
+  const uint64_t sgA8 = R("a8") + uint64_t(gw.codec == sq::Codec::EXL3 ? 2u * E : E) * Rec4k;
   Bf16Push rt{addr("mtp.layers.0.moe.router"), R("cur"), R("rlog"), H, c.experts + 1};
   gpu_.dispatch(pipe_["gemv_bf16"], rt, (c.experts + 1 + 3) / 4);
   QuantPush q1s{R("cur"), 0, unitInScale_.count(sg.name) ? 0ull : addr(sg.inputScale), 0, 0, 0,
-                R("a8") + uint64_t(E) * Rec4k, H, 0, 0, 0, Rec4k};
+                sgA8, H, 0, 0, 0, Rec4k};
   gpu_.dispatch(pipe_["quant_2048"], q1s, 1);
   gpu_.barrier();
   TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E};
   gpu_.dispatch(pipe_["topk"], tk, 1);
   gpu_.barrier();
 
-  QuantPush q1{R("cur"), addr(gw.signs), addr(gw.inputScale), R("sel"), scale_map(gw), 0,
-               R("a8"), H, 0, 0, 0, Rec4k};
-  gpu_.dispatch(pipe_["quant_2048"], q1, E);
-  gpu_.barrier();
-  GemvShi4Push gu{addr(gw.core), addr(gw.corrections), R("a8"), addr(gw.outputScale), R("gu"),
-                  R("sel"), H, 2 * F, Rec4k, 2 * F};
-  gpu_.dispatch(pipe_["shi4_32"], gu, (2 * F) / 4, E);
-  GemvI8Push gus{addr(sg.core), R("a8") + uint64_t(E) * Rec4k, addr(sg.outputScale),
-                 R("gu") + uint64_t(E) * 2 * F * 4, 0, H, 2 * F, Rec4k, 0};
-  gpu_.dispatch(pipe_["gemv_i8"], gus, (2 * F + 3) / 4);
-  gpu_.barrier();
-  QuantPush q2{R("gu"), addr(dw.signs), addr(dw.inputScale), R("sel"), scale_map(dw), 0,
-               R("a8"), F, 2 * F, 0, 0, Rec4k};
-  gpu_.dispatch(pipe_["quant_swiglu_512"], q2, E);
-  QuantPush q2s{R("gu") + uint64_t(E) * 2 * F * 4, 0, unitInScale_.count(sd.name) ? 0ull : addr(sd.inputScale),
-                0, 0, 0, R("a8") + uint64_t(E) * Rec4k, F, 2 * F, 0, 0, Rec4k};
-  gpu_.dispatch(pipe_["quant_swiglu_512"], q2s, 1);
-  gpu_.barrier();
-  GemvShi4Push dn{addr(dw.core), addr(dw.corrections), R("a8"), addr(dw.outputScale), R("yd"),
-                  R("sel"), F, H, Rec4k, H};
-  gpu_.dispatch(pipe_["shi4_16"], dn, H / 8, E);
-  GemvI8Push dns{addr(sd.core), R("a8") + uint64_t(E) * Rec4k, addr(sd.outputScale),
-                 R("yd") + uint64_t(E) * H * 4, 0, F, H, Rec4k, 0};
-  gpu_.dispatch(pipe_["gemv_i8_16"], dns, (H + 7) / 8);
-  gpu_.barrier();
+  if (gw.codec == sq::Codec::EXL3) {
+    const sq::Weight &uw = ck_.weight("mtp.layers.0.moe.experts.0.up");
+    const bool mr = exl3_moe_res();
+    const std::string qgu = mr ? "exl3_qgu_s_r1" : "exl3_qgu_s_r0";
+    const std::string q512 = mr ? "exl3_q512_sw_r1" : "exl3_q512_sw_r0";
+    const std::string gPipe = "exl3_gemv_" + std::to_string(gw.exl3Bits) + (mr ? "_r1" : "_r0");
+    const std::string dPipe = "exl3_gemv_" + std::to_string(dw.exl3Bits) + (mr ? "_r1" : "_r0");
+    const uint32_t gStrideB = uint32_t(uint64_t(H) * F * gw.exl3Bits / 8u);
+    const uint32_t dStrideB = uint32_t(uint64_t(F) * H * dw.exl3Bits / 8u);
+    const uint64_t a8G = R("a8");
+    const uint64_t a8U = R("a8") + uint64_t(E) * Rec4k;
+
+    Exl3QuantGuPush qg{R("cur"), addr(gw.suh), addr(uw.suh), R("sel"), 0, a8G, a8U, H, E, 0u, Rec4k};
+    gpu_.dispatch(pipe_.at(qgu), qg, E);
+    gpu_.barrier();
+    Exl3GemvPush gu{addr(gw.core), a8G, addr(gw.svh), R("gu"), R("sel"), H, F, gStrideB, Rec4k, 2 * F, 0u};
+    gpu_.dispatch(pipe_.at(gPipe), gu, F / 128u, E);
+    Exl3GemvPush uu{addr(uw.core), a8U, addr(uw.svh), R("gu"), R("sel"), H, F, gStrideB, Rec4k, 2 * F, F};
+    gpu_.dispatch(pipe_.at(gPipe), uu, F / 128u, E);
+    GemvI8Push gus{addr(sg.core), sgA8, addr(sg.outputScale),
+                   R("gu") + uint64_t(E) * 2 * F * 4, 0, H, 2 * F, Rec4k, 0};
+    gpu_.dispatch(pipe_["gemv_i8"], gus, (2 * F + 3) / 4);
+    gpu_.barrier();
+    Exl3QuantPush qd{R("gu"), addr(dw.suh), R("sel"), 0, R("a8"), F, 2 * F, Rec4k, 0};
+    gpu_.dispatch(pipe_.at(q512), qd, E);
+    QuantPush q2s{R("gu") + uint64_t(E) * 2 * F * 4, 0, unitInScale_.count(sd.name) ? 0ull : addr(sd.inputScale),
+                  0, 0, 0, R("a8") + uint64_t(E) * Rec4k, F, 2 * F, 0, 0, Rec4k};
+    gpu_.dispatch(pipe_["quant_swiglu_512"], q2s, 1);
+    gpu_.barrier();
+    Exl3GemvPush dn{addr(dw.core), R("a8"), addr(dw.svh), R("yd"), R("sel"), F, H, dStrideB, Rec4k, H, 0u};
+    gpu_.dispatch(pipe_.at(dPipe), dn, H / 128u, E);
+    GemvI8Push dns{addr(sd.core), R("a8") + uint64_t(E) * Rec4k, addr(sd.outputScale),
+                   R("yd") + uint64_t(E) * H * 4, 0, F, H, Rec4k, 0};
+    gpu_.dispatch(pipe_["gemv_i8_16"], dns, (H + 7) / 8);
+    gpu_.barrier();
+  } else {
+    QuantPush q1{R("cur"), addr(gw.signs), addr(gw.inputScale), R("sel"), scale_map(gw), 0,
+                 R("a8"), H, 0, 0, 0, Rec4k};
+    gpu_.dispatch(pipe_["quant_2048"], q1, E);
+    gpu_.barrier();
+    GemvShi4Push gu{addr(gw.core), addr(gw.corrections), R("a8"), addr(gw.outputScale), R("gu"),
+                    R("sel"), H, 2 * F, Rec4k, 2 * F};
+    gpu_.dispatch(pipe_["shi4_32"], gu, (2 * F) / 4, E);
+    GemvI8Push gus{addr(sg.core), R("a8") + uint64_t(E) * Rec4k, addr(sg.outputScale),
+                   R("gu") + uint64_t(E) * 2 * F * 4, 0, H, 2 * F, Rec4k, 0};
+    gpu_.dispatch(pipe_["gemv_i8"], gus, (2 * F + 3) / 4);
+    gpu_.barrier();
+    QuantPush q2{R("gu"), addr(dw.signs), addr(dw.inputScale), R("sel"), scale_map(dw), 0,
+                 R("a8"), F, 2 * F, 0, 0, Rec4k};
+    gpu_.dispatch(pipe_["quant_swiglu_512"], q2, E);
+    QuantPush q2s{R("gu") + uint64_t(E) * 2 * F * 4, 0, unitInScale_.count(sd.name) ? 0ull : addr(sd.inputScale),
+                  0, 0, 0, R("a8") + uint64_t(E) * Rec4k, F, 2 * F, 0, 0, Rec4k};
+    gpu_.dispatch(pipe_["quant_swiglu_512"], q2s, 1);
+    gpu_.barrier();
+    GemvShi4Push dn{addr(dw.core), addr(dw.corrections), R("a8"), addr(dw.outputScale), R("yd"),
+                    R("sel"), F, H, Rec4k, H};
+    gpu_.dispatch(pipe_["shi4_16"], dn, H / 8, E);
+    GemvI8Push dns{addr(sd.core), R("a8") + uint64_t(E) * Rec4k, addr(sd.outputScale),
+                   R("yd") + uint64_t(E) * H * 4, 0, F, H, Rec4k, 0};
+    gpu_.dispatch(pipe_["gemv_i8_16"], dns, (H + 7) / 8);
+    gpu_.barrier();
+  }
 
   // 4. HC combine + fused mtp.hc_head.norm; save updated res_hc to mtp_chain_h for chaining
   HcCombinePush hc2{R("res"), R("yd"), 0, R("wts"), 0, R("hc_inj"), addr("mtp.hc_head.norm"), R("xn"), R("a8"), H, E, Rec8k, c.eps};
@@ -1664,22 +1953,33 @@ void Model::qwen4_mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useCha
 
   // 5. Output head (packed I8/SQ6 shortlist or full vocab) + optional GPU argmax
   const sq::Weight &hw = ck_.weight("text.output_head");
-  QuantPush qh{R("cur"), hw.rotated ? addr(hw.signs) : 0ull,
-               unitInScale_.count(hw.name) ? 0ull : addr(hw.inputScale),
-               0, 0, 0, R("a8"), H, 0, 0, 0, Rec4k};
-  gpu_.dispatch(pipe_["quant_2048"], qh, 1);
-  gpu_.barrier();
   const uint64_t logitsAddr = io_.address + ioLogitsOff_;
-  if (hw.codec == sq::Codec::SQ6) {
-    GemvSqPush hd{doShort ? mtpHeadCore_.address : addr(hw.core), R("a8"),
-                  doShort ? mtpHeadScale_.address : addr(hw.outputScale),
-                  logitsAddr, 0, H, outRows, Rec4k, 0};
-    gpu_.dispatch(pipe_["sq6_32"], hd, (outRows + 3u) / 4u, 1u);
+  if (hw.codec == sq::Codec::EXL3 && !doShort) {
+    Exl3QuantPush qh{R("cur"), addr(hw.suh), 0, 0, R("a8"), H, 0, Rec4k, 0};
+    gpu_.dispatch(pipe_["exl3_q2048_r1"], qh, 1);
+    gpu_.barrier();
+    Exl3GemvPush hd{addr(hw.core), R("a8"), addr(hw.svh), logitsAddr, 0, H, outRows, 0u, Rec4k, outRows, 0u};
+    gpu_.dispatch(pipe_.at("exl3_gemv_" + std::to_string(hw.exl3Bits) + "_r1"), hd, outRows / 128u, 1u);
   } else {
-    GemvI8Push hd{doShort ? mtpHeadCore_.address : addr(hw.core), R("a8"),
-                  doShort ? mtpHeadScale_.address : addr(hw.outputScale),
-                  logitsAddr, 0, H, outRows, Rec4k, 0};
-    gpu_.dispatch(pipe_["gemv_i8"], hd, (outRows + 3u) / 4u);
+    QuantPush qh{R("cur"), (!doShort && hw.rotated) ? addr(hw.signs) : 0ull,
+                 (doShort || unitInScale_.count(hw.name)) ? 0ull : addr(hw.inputScale),
+                 0, 0, 0, R("a8"), H, 0, 0, 0, Rec4k};
+    gpu_.dispatch(pipe_["quant_2048"], qh, 1);
+    gpu_.barrier();
+    if (hw.codec == sq::Codec::EXL3) {
+      GemvSqPush hd{mtpHeadCore_.address, R("a8"), mtpHeadScale_.address, logitsAddr, 0, H, outRows, Rec4k, 0};
+      gpu_.dispatch(pipe_["sq4_32"], hd, (outRows + 3u) / 4u, 1u);
+    } else if (hw.codec == sq::Codec::SQ6) {
+      GemvSqPush hd{doShort ? mtpHeadCore_.address : addr(hw.core), R("a8"),
+                    doShort ? mtpHeadScale_.address : addr(hw.outputScale),
+                    logitsAddr, 0, H, outRows, Rec4k, 0};
+      gpu_.dispatch(pipe_["sq6_32"], hd, (outRows + 3u) / 4u, 1u);
+    } else {
+      GemvI8Push hd{doShort ? mtpHeadCore_.address : addr(hw.core), R("a8"),
+                    doShort ? mtpHeadScale_.address : addr(hw.outputScale),
+                    logitsAddr, 0, H, outRows, Rec4k, 0};
+      gpu_.dispatch(pipe_["gemv_i8"], hd, (outRows + 3u) / 4u);
+    }
   }
   if (gpuArgmax) {
     gpu_.barrier();
@@ -1907,10 +2207,25 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
     const bool lastChunk = (c0 + Tn == nAll);
     const uint32_t slot = chunkIdx & 1u;
 
-    // 1. CPU embed runs concurrently with async NVMe PLE gather (with vision overrides)
+    // 1. CPU embed runs concurrently with async NVMe PLE gather (parallelized for EXL3 ngram_codec!)
     float *embHost = reinterpret_cast<float *>(static_cast<char *>(io_.map) + ioEmbedOff_);
-    for (uint32_t t = 0; t < Tn; ++t)
-      embed_token(ids[c0 + t], embHost + uint64_t(t) * H);
+    if (ck_.is_exl3() && Tn >= 32u) {
+      const uint32_t nTh = std::min<uint32_t>(std::max(1u, std::min(16u, std::thread::hardware_concurrency())), Tn / 16u);
+      std::vector<std::thread> eth;
+      eth.reserve(nTh > 1 ? nTh - 1 : 0);
+      auto runSlice = [&](uint32_t ti) {
+        uint32_t t0 = uint32_t((uint64_t(Tn) * ti) / nTh);
+        uint32_t t1 = uint32_t((uint64_t(Tn) * (ti + 1u)) / nTh);
+        for (uint32_t t = t0; t < t1; ++t)
+          embed_token(ids[c0 + t], embHost + uint64_t(t) * H);
+      };
+      for (uint32_t ti = 1; ti < nTh; ++ti) eth.emplace_back(runSlice, ti);
+      runSlice(0);
+      for (auto &th : eth) th.join();
+    } else {
+      for (uint32_t t = 0; t < Tn; ++t)
+        embed_token(ids[c0 + t], embHost + uint64_t(t) * H);
+    }
     for (const ImageSpan *im : sortedImgs) {
       const uint32_t imStart = im->tokenOffset;
       const uint32_t imEnd = imStart + im->nx * im->ny;

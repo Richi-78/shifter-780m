@@ -18,7 +18,7 @@ struct Error : std::runtime_error {
 
 // SHI4P: shi4-g8-planar-v1, P = clamp(16q + r): codes [N][K/2] in `core`,
 // group corrections [N][K/16] in `corrections`.
-enum class Codec { BF16, F32, I8, SQ4, SQ5, SQ6, SHI4P, Resource };
+enum class Codec { BF16, F32, I8, SQ4, SQ5, SQ6, SHI4P, EXL3, Resource };
 int codec_bits(Codec c); // 4/5/6 for SQ, 8 for I8, 0 otherwise
 std::size_t row_bytes(Codec c, uint64_t k);
 
@@ -39,6 +39,8 @@ struct Weight {
   uint64_t n = 0, k = 0; // rows, columns (BF16 vectors: n = 1)
   std::string core, inputScale, outputScale, signs; // tensor names ("" if absent)
   std::string corrections;                          // SHI4P group corrections
+  std::string suh, svh;                             // EXL3 input/output FP16 sign-scales
+  uint32_t exl3Bits = 0;                            // EXL3 bits per weight (3, 4, 5, ...)
   std::vector<Segment> segments;
   bool rotated = false; // signs -> normalized Hadamard -> input scale
   uint32_t hadamardBlock = 0;
@@ -80,10 +82,19 @@ public:
   Checkpoint &operator=(const Checkpoint &) = delete;
 
   const Config &config() const { return config_; }
+  bool is_exl3() const { return isExl3_; }
   bool has_mtp() const { return hasMtp_; }
   const std::vector<uint32_t> &mtp_proposal() const { return mtpProposal_; }
   Bytes tensor(const std::string &name) const; // by model-map storage name
-  bool has_tensor(const std::string &name) const { return storage_.count(name) != 0; }
+  bool has_tensor(const std::string &name) const {
+    return storage_.count(name) != 0 || direct_.count(name) != 0 || scatter_.count(name) != 0;
+  }
+  uint64_t tensor_size(const std::string &name) const;
+  const std::vector<Bytes> *scatter(const std::string &name) const;
+  bool embed_exl3(uint32_t token, float *dst) const;
+  void release_exl3_page_cache() const;
+  void decode_exl3_head_shortlist(const std::vector<uint32_t> &ids, std::vector<uint8_t> &outSq4,
+                                  std::vector<uint16_t> &outScaleBf16) const;
   const Weight &weight(const std::string &name) const;
   // Logical parameter ("text/layers/0/gdn/query") -> slices.
   std::vector<Slice> slices(const std::string &param) const;
@@ -97,6 +108,24 @@ public:
 private:
   void parse_header();
   void parse_map(const std::string &json);
+  void load_exl3_dir(const std::filesystem::path &dir);
+
+  struct MappedFile {
+    int fd = -1;
+    const uint8_t *base = nullptr;
+    std::size_t size = 0;
+  };
+  bool isExl3_ = false;
+  std::vector<MappedFile> shards_;
+  std::map<std::string, Bytes> direct_;
+  std::map<std::string, std::vector<Bytes>> scatter_;
+  std::vector<std::vector<uint8_t>> owned_;
+  // EXL3 on-the-fly token embedding table (mmap'd, zero extra RAM)
+  const uint16_t *exl3EmbedTrellis_ = nullptr;
+  uint32_t exl3EmbedRowWords_ = 0;
+  uint32_t exl3EmbedGroups_ = 0;
+  uint32_t exl3EmbedK_ = 0;
+  std::vector<float> exl3EmbedSigns_;
 
   const uint8_t *base_ = nullptr;
   std::size_t size_ = 0;

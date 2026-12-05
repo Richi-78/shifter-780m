@@ -100,6 +100,10 @@ struct Cursor {
 } // namespace
 
 Checkpoint::Checkpoint(const std::filesystem::path &path) {
+  if (std::filesystem::is_directory(path)) {
+    load_exl3_dir(path);
+    return;
+  }
   fd_ = ::open(path.c_str(), O_RDONLY);
   if (fd_ < 0)
     throw Error("cannot open " + path.string());
@@ -118,6 +122,12 @@ Checkpoint::~Checkpoint() {
     munmap(const_cast<uint8_t *>(base_), size_);
   if (fd_ >= 0)
     ::close(fd_);
+  for (auto &s : shards_) {
+    if (s.base)
+      munmap(const_cast<uint8_t *>(s.base), s.size);
+    if (s.fd >= 0)
+      ::close(s.fd);
+  }
 }
 
 void Checkpoint::parse_header() {
@@ -335,10 +345,26 @@ void Checkpoint::parse_map(const std::string &text) {
 }
 
 Bytes Checkpoint::tensor(const std::string &name) const {
+  if (auto dit = direct_.find(name); dit != direct_.end())
+    return dit->second;
   auto it = storage_.find(name);
   if (it == storage_.end())
     throw Error("no tensor " + name);
   return {base_ + it->second.first, it->second.second};
+}
+
+uint64_t Checkpoint::tensor_size(const std::string &name) const {
+  if (auto sit = scatter_.find(name); sit != scatter_.end()) {
+    uint64_t tot = 0;
+    for (const auto &b : sit->second) tot += b.size;
+    return tot;
+  }
+  return tensor(name).size;
+}
+
+const std::vector<Bytes> *Checkpoint::scatter(const std::string &name) const {
+  auto it = scatter_.find(name);
+  return it == scatter_.end() ? nullptr : &it->second;
 }
 
 const Weight &Checkpoint::weight(const std::string &name) const {

@@ -1,0 +1,248 @@
+#version 460
+// Production EXL3 mul1 Fused INT8 WMMA Prefill MoE GEMM (pure Vulkan RDNA3) + fused H128 * svh!
+// Reads activations directly from the unified EXL3 record (a_rec stride Rec4k = 4608 B):
+//   q1 at offset 0, sumTot at offset 8, int8 a1[K] at offset 16.
+// Supports compacted 1D MoE tile lists (tiles[gy] = (expert << 16) | tileIdx, z = 1) matching group.comp,
+// outColOff (0 for gate, F for up, 0 for down), and OUT_FP16 (1 for prefill FP16 intermediates).
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+#include "exl3_common.glsl"
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint BITS = 4;     // 3 or 4
+layout(constant_id = 1) const uint TM = 64;      // 64 or 128
+layout(constant_id = 2) const uint OUT_FP16 = 1;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t trellis, a_rec, svh, y, cnt, off, tiles;
+  uint K, N, expertStrideBytes, aStrideB, yStride, yColOff;
+} p;
+
+const uint TN = 128u, KS = 64u;
+const uint KP_U32 = 18u; // 72 bytes/row (0-way bank conflict!)
+const uint TILE_U32 = 8u * BITS;
+const uint MT_MAX = (TM == 64u) ? 2u : 4u;
+
+shared uint Wp[TN * KP_U32];
+shared uint Ap[TM * KP_U32];
+shared float tokSc[TM];
+shared float tokBias[TM];
+
+void store_i8_quads(uint w0, uint w1, uint w2, uint w3,
+                    uint w4, uint w5, uint w6, uint w7,
+                    uint sg, uint lane, uint ktLocal) {
+  uint p01 = decode_mul1_u8_byte(w0) | (decode_mul1_u8_byte(w1) << 8u);
+  uint p23 = decode_mul1_u8_byte(w2) | (decode_mul1_u8_byte(w3) << 8u);
+  uint p45 = decode_mul1_u8_byte(w4) | (decode_mul1_u8_byte(w5) << 8u);
+  uint p67 = decode_mul1_u8_byte(w6) | (decode_mul1_u8_byte(w7) << 8u);
+
+  uint q01 = subgroupShuffleXor(p01, 1u);
+  uint q23 = subgroupShuffleXor(p23, 1u);
+  uint q45 = subgroupShuffleXor(p45, 1u);
+  uint q67 = subgroupShuffleXor(p67, 1u);
+
+  if ((lane & 1u) == 0u) {
+    uint col0 = lane >> 2u;
+    uint kOff = ktLocal * 4u + ((lane & 2u) >> 1u);
+    uint nBase0 = (sg * 16u + col0) * KP_U32;
+    uint nBase1 = (sg * 16u + col0 + 8u) * KP_U32;
+    Wp[nBase0 + kOff]      = (p01 | (q01 << 16u)) ^ 0x80808080u;
+    Wp[nBase0 + kOff + 2u] = (p23 | (q23 << 16u)) ^ 0x80808080u;
+    Wp[nBase1 + kOff]      = (p45 | (q45 << 16u)) ^ 0x80808080u;
+    Wp[nBase1 + kOff + 2u] = (p67 | (q67 << 16u)) ^ 0x80808080u;
+  }
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint nb0 = gl_WorkGroupID.x * 8u;
+
+  uint expert, tTile;
+  if (p.tiles != uint64_t(0)) {
+    uint meta = U32(p.tiles).v[gl_WorkGroupID.y];
+    expert = meta >> 16u;
+    tTile = meta & 0xFFFFu;
+  } else {
+    expert = gl_WorkGroupID.z;
+    tTile = gl_WorkGroupID.y;
+  }
+
+  uint tCount = U32(p.cnt).v[expert];
+  uint tStart = U32(p.off).v[expert];
+  uint t0 = tTile * TM;
+  if (t0 >= tCount || nb0 * 16u >= p.N) return;
+  uint nt = min(TM, tCount - t0);
+
+  if (tid < TM) {
+    uint gTok = tStart + t0 + min(tid, nt - 1u);
+    uint64_t ab = p.a_rec + uint64_t(gTok) * uint64_t(p.aStrideB);
+    tokSc[tid]   = (tid < nt) ? (F32(ab).v[0] * MUL1_I8_SCALE) : 0.0;
+    tokBias[tid] = (tid < nt) ? (F32(ab).v[2] * MUL1_I8_BIAS)  : 0.0;
+  }
+
+  uint sgN = sg & 3u, sgM = sg >> 2u;
+  uint sgTokOff = sgM * (MT_MAX * 16u);
+  uint mtActive = (nt > sgTokOff) ? min(MT_MAX, (nt - sgTokOff + 15u) >> 4u) : 0u;
+
+  coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[2][MT_MAX];
+  [[unroll]] for (uint j = 0u; j < 2u; ++j)
+    [[unroll]] for (uint i = 0u; i < MT_MAX; ++i)
+      acc[j][i] = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+
+  uint KT = p.K >> 4u;
+  uint NT = p.N >> 4u;
+  uint64_t tBase = p.trellis + uint64_t(expert) * uint64_t(p.expertStrideBytes);
+  uint64_t kTileStepBytes = uint64_t(NT * TILE_U32) * 4u;
+  uint64_t wTileBase = tBase + uint64_t((nb0 + sg) * TILE_U32) * 4u;
+
+  uint k3_i0 = 0u, k3_i2 = 0u, k3_s2 = 0u;
+  if (BITS == 3u) {
+    uint t0l = lane << 3u;
+    uint b1 = (t0l + 257u) * 3u;
+    k3_i0 = wrap_w((b1 - 16u) >> 5u, 24u);
+    k3_i2 = wrap_w((b1 + 20u) >> 5u, 24u);
+    k3_s2 = (0u - (b1 + 21u)) & 31u;
+  }
+  uint shuf4 = (lane + 31u) & 31u;
+  uint clampL24 = min(lane, 23u);
+
+  uint lr = tid >> 2u, lq = tid & 3u;
+  uint aTok0 = tStart + t0 + min(lr, nt - 1u);
+  bool ok0 = lr < nt;
+  uint64_t xBase0 = p.a_rec + uint64_t(aTok0) * uint64_t(p.aStrideB) + EXL3_A1_OFF + uint64_t(lq * 16u);
+  uint aTok1 = tStart + t0 + min(lr + 64u, nt - 1u);
+  bool ok1 = (TM == 128u) && ((lr + 64u) < nt);
+  uint64_t xBase1 = p.a_rec + uint64_t(aTok1) * uint64_t(p.aStrideB) + EXL3_A1_OFF + uint64_t(lq * 16u);
+
+  uvec4 nxa0 = ok0 ? V4(xBase0).v[0] : uvec4(0u);
+  uvec4 nxa1 = (TM == 128u && nt > 64u && ok1) ? V4(xBase1).v[0] : uvec4(0u);
+  uint ntw[4];
+  [[unroll]] for (uint kti = 0u; kti < 4u; ++kti) {
+    U32 Tbuf = U32(wTileBase + uint64_t(kti) * kTileStepBytes);
+    ntw[kti] = (BITS == 4u) ? Tbuf.v[lane] : Tbuf.v[clampL24];
+  }
+
+  for (uint kt = 0u; kt < KT; kt += 4u) {
+    if (kt > 0u) barrier();
+    uint d0 = lr * KP_U32 + lq * 4u;
+    Ap[d0 + 0u] = nxa0.x; Ap[d0 + 1u] = nxa0.y; Ap[d0 + 2u] = nxa0.z; Ap[d0 + 3u] = nxa0.w;
+    if (TM == 128u && nt > 64u) {
+      uint d1 = (lr + 64u) * KP_U32 + lq * 4u;
+      Ap[d1 + 0u] = nxa1.x; Ap[d1 + 1u] = nxa1.y; Ap[d1 + 2u] = nxa1.z; Ap[d1 + 3u] = nxa1.w;
+    }
+
+    [[unroll]] for (uint kti = 0u; kti < 4u; ++kti) {
+      if (BITS == 4u) {
+        uint b = ntw[kti];
+        uint a = subgroupShuffle(b, shuf4);
+        uint s = (b >> 20u) | (a << 12u);
+        store_i8_quads((s >> 8u) & 0xFFFFu, (s >> 4u) & 0xFFFFu, s & 0xFFFFu, b >> 16u,
+                       (b >> 12u) & 0xFFFFu, (b >> 8u) & 0xFFFFu, (b >> 4u) & 0xFFFFu, b & 0xFFFFu,
+                       sg, lane, kti);
+      } else {
+        uint a = subgroupShuffle(ntw[kti], k3_i0);
+        uint b = subgroupShuffle(ntw[kti], k3_i2);
+        uint64_t m64 = (uint64_t(a) << 32ul) | uint64_t(b);
+        uint t7 = uint(m64 >> k3_s2);
+        uint t3 = uint(m64 >> (k3_s2 + 12u));
+        store_i8_quads((t3 >> 9u) & 0xFFFFu, (t3 >> 6u) & 0xFFFFu, (t3 >> 3u) & 0xFFFFu, t3 & 0xFFFFu,
+                       (t7 >> 9u) & 0xFFFFu, (t7 >> 6u) & 0xFFFFu, (t7 >> 3u) & 0xFFFFu, t7 & 0xFFFFu,
+                       sg, lane, kti);
+      }
+    }
+    barrier();
+
+    if (kt + 4u < KT) {
+      uint kn = kt + 4u;
+      nxa0 = ok0 ? V4(xBase0 + uint64_t(kn * 16u)).v[0] : uvec4(0u);
+      if (TM == 128u && nt > 64u) nxa1 = ok1 ? V4(xBase1 + uint64_t(kn * 16u)).v[0] : uvec4(0u);
+      [[unroll]] for (uint kti = 0u; kti < 4u; ++kti) {
+        U32 Tbuf = U32(wTileBase + uint64_t(kn + kti) * kTileStepBytes);
+        ntw[kti] = (BITS == 4u) ? Tbuf.v[lane] : Tbuf.v[clampL24];
+      }
+    }
+
+    if (mtActive > 0u) {
+      [[unroll]] for (uint kk = 0u; kk < 4u; ++kk) {
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
+        coopMatLoad(b0, Wp, (sgN * 32u +  0u) * KP_U32 + kk * 4u, KP_U32, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(b1, Wp, (sgN * 32u + 16u) * KP_U32 + kk * 4u, KP_U32, gl_CooperativeMatrixLayoutColumnMajor);
+        [[unroll]] for (uint i = 0u; i < MT_MAX; ++i) {
+          if (i < mtActive) {
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+            coopMatLoad(a, Ap, (sgTokOff + i * 16u) * KP_U32 + kk * 4u, KP_U32, gl_CooperativeMatrixLayoutRowMajor);
+            acc[0][i] = coopMatMulAdd(a, b0, acc[0][i]);
+            acc[1][i] = coopMatMulAdd(a, b1, acc[1][i]);
+          }
+        }
+      }
+    }
+  }
+
+  V2U SV = V2U(p.svh + uint64_t(expert * p.N + nb0 * 16u) * 2u);
+  uvec2 svp = SV.v[lane];
+  vec4 sv = vec4(unpackHalf2x16(svp.x), unpackHalf2x16(svp.y));
+
+  if (TM == 128u) {
+    [[unroll]] for (uint i = 0u; i < MT_MAX; ++i) {
+      if (i * 16u >= nt) break;
+      barrier();
+      if (sgM == 0u) {
+        coopMatStore(acc[0][i], Wp, sgN * 32u +  0u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(acc[1][i], Wp, sgN * 32u + 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+      } else {
+        coopMatStore(acc[0][i], Ap, sgN * 32u +  0u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(acc[1][i], Ap, sgN * 32u + 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+      }
+      barrier();
+      [[unroll]] for (uint rt = 0u; rt < 4u; ++rt) {
+        uint tokLocal = sgN * 4u + rt;
+        uint tokInTile = sgTokOff + i * 16u + tokLocal;
+        if (tokInTile < nt) {
+          uint base = tokLocal * 128u + lane * 4u;
+          vec4 v = (sgM == 0u)
+            ? vec4(float(int(Wp[base+0u])), float(int(Wp[base+1u])), float(int(Wp[base+2u])), float(int(Wp[base+3u])))
+            : vec4(float(int(Ap[base+0u])), float(int(Ap[base+1u])), float(int(Ap[base+2u])), float(int(Ap[base+3u])));
+          v = v * tokSc[tokInTile] + vec4(tokBias[tokInTile]);
+          had128_wave(v, lane);
+          v *= sv;
+          uint gTok = tStart + t0 + tokInTile;
+          uint64_t outPtr = p.y + (uint64_t(gTok) * uint64_t(p.yStride) + uint64_t(p.yColOff) + uint64_t(nb0 * 16u)) * (OUT_FP16 != 0u ? 2u : 4u);
+          if (OUT_FP16 != 0u) V2U(outPtr).v[lane] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+          else F4(outPtr).v[lane] = v;
+        }
+      }
+    }
+  } else {
+    [[unroll]] for (uint sm = 0u; sm < 2u; ++sm) {
+      if (sm * 32u >= nt) break;
+      [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+        if (sm * 32u + i * 16u >= nt) break;
+        barrier();
+        if (sgM == sm) {
+          coopMatStore(acc[0][i], Wp, sgN * 32u +  0u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatStore(acc[1][i], Wp, sgN * 32u + 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        barrier();
+        [[unroll]] for (uint rt = 0u; rt < 2u; ++rt) {
+          uint tokLocal = sg * 2u + rt;
+          uint tokInTile = sm * 32u + i * 16u + tokLocal;
+          if (tokInTile < nt) {
+            uint base = tokLocal * 128u + lane * 4u;
+            vec4 v = vec4(float(int(Wp[base+0u])), float(int(Wp[base+1u])), float(int(Wp[base+2u])), float(int(Wp[base+3u])));
+            v = v * tokSc[tokInTile] + vec4(tokBias[tokInTile]);
+            had128_wave(v, lane);
+            v *= sv;
+            uint gTok = tStart + t0 + tokInTile;
+            uint64_t outPtr = p.y + (uint64_t(gTok) * uint64_t(p.yStride) + uint64_t(p.yColOff) + uint64_t(nb0 * 16u)) * (OUT_FP16 != 0u ? 2u : 4u);
+            if (OUT_FP16 != 0u) V2U(outPtr).v[lane] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+            else F4(outPtr).v[lane] = v;
+          }
+        }
+      }
+    }
+  }
+}
