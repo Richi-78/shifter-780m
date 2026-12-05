@@ -536,7 +536,7 @@ void VisionModel::encode_rgb_u8(const uint8_t *rgb, uint32_t width, uint32_t hei
     const Weight &wt = w_.at(wname);
     uint64_t bAddr = bname.empty() ? 0ull : w_.at(bname).addr;
     VitGemmPush p{wt.addr, x, y, bAddr, residual, wt.cols, wt.rows, T};
-    gpu_.dispatch(pipe_["gemm"], p, (wt.rows + 63u) / 64u, (T + 63u) / 64u);
+    gpu_.dispatch(pipe_["gemm"], p, (wt.rows + 127u) / 128u, (T + 127u) / 128u);
   };
 
   gpu_.begin();

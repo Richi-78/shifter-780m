@@ -17,6 +17,7 @@ layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint XN_FP16 = 1;
 layout(constant_id = 1) const uint A8_REC_STRIDE = 768; // 512 header + 256 codes
 layout(constant_id = 2) const uint SW = 4;
+layout(constant_id = 3) const uint OUT_FP16 = 0;
 
 layout(push_constant, scalar) uniform P {
   uint64_t w, a8, scaleOut, wu, xn, out_;
@@ -80,7 +81,7 @@ void main() {
   uvec4 na1 = V4(abase1).v[0];
 
   [[unroll]] for (uint k0 = 0u; k0 < 256u; k0 += KS) {
-    barrier();
+    if (k0 > 0u) barrier();
     Wp[lr * KP2 + lq * 2u + 0u] = nw0.xy;
     Wp[lr * KP2 + lq * 2u + 1u] = nw0.zw;
     Wp[(lr + 64u) * KP2 + lq * 2u + 0u] = nw1.xy;
@@ -133,6 +134,19 @@ void main() {
         uint tok16 = e >> 4;
         uint t = tBase + tok16;
         bool tOk = t < nt;
+        // Hoist xn DRAM loads before outlier/LDS work so they overlap with outlier & accumulator reads!
+        float xA = 0.0, xB = 0.0;
+        if (tOk) {
+          if (XN_FP16 != 0u) {
+            uint64_t xOff = ((uint64_t(t0 + t) * 4u + sgN) * p.H + h0) * 2u;
+            xA = float(F16(p.xn + xOff).v[col]);
+            xB = float(F16(p.xn + xOff).v[col + 16u]);
+          } else {
+            uint64_t xOff = ((uint64_t(t0 + t) * 4u + sgN) * p.H + h0) * 4u;
+            xA = F32(p.xn + xOff).v[col];
+            xB = F32(p.xn + xOff).v[col + 16u];
+          }
+        }
         uint no = tOk ? tokNo[t] : 0u;
         uint maxNo = subgroupMax(no);
         float spA = 0.0, spB = 0.0;
@@ -163,16 +177,6 @@ void main() {
         if (tOk) {
           float gA = (float(cA) * sc + spA) * soA;
           float gB = (float(cB) * sc + spB) * soB;
-          float xA, xB;
-          if (XN_FP16 != 0u) {
-            uint64_t xOff = ((uint64_t(t0 + t) * 4u + sgN) * p.H + h0) * 2u;
-            xA = float(F16(p.xn + xOff).v[col]);
-            xB = float(F16(p.xn + xOff).v[col + 16u]);
-          } else {
-            uint64_t xOff = ((uint64_t(t0 + t) * 4u + sgN) * p.H + h0) * 4u;
-            xA = F32(p.xn + xOff).v[col];
-            xB = F32(p.xn + xOff).v[col + 16u];
-          }
           mA = clamp(xA / (1.0 + exp2(-gA * LOG2E)), -65504.0, 65504.0);
           mB = clamp(xB / (1.0 + exp2(-gB * LOG2E)), -65504.0, 65504.0);
         }
@@ -196,7 +200,15 @@ void main() {
           float v1 = isHi ? p1.y : p1.x;
           float v2 = isHi ? p2.y : p2.x;
           float v3 = isHi ? p3.y : p3.x;
-          F32(p.out_ + (uint64_t(t0 + t) * p.H + h0 + lane) * 4u).v[0] = 0.25 * ((v0 + v1) + (v2 + v3));
+          float res = 0.25 * ((v0 + v1) + (v2 + v3));
+          if (OUT_FP16 != 0u) {
+            float c0 = clamp(res, -65504.0, 65504.0);
+            float c1 = subgroupShuffleXor(c0, 1u);
+            if ((lane & 1u) == 0u)
+              U32(p.out_ + (uint64_t(t0 + t) * p.H + h0 + lane) * 2u).v[0] = packHalf2x16(vec2(c0, c1));
+          } else {
+            F32(p.out_ + (uint64_t(t0 + t) * p.H + h0 + lane) * 4u).v[0] = res;
+          }
         }
       }
     }

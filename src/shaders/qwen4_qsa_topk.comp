@@ -1,10 +1,15 @@
 #version 460
-// Qwen4 QSA exact deterministic Top-512 pool selection per token via 4-pass 8-bit MSB radix select.
-// All QSA scores are finite non-negative FP32, so floatBitsToUint(s) is strictly order-preserving.
-// Tie-breaking: smallest pool ID wins (exact match to qwen-780m).
+// Qwen4 QSA exact deterministic Top-512 pool selection per token via 8-bit MSB radix select:
+// - Parallel 256-bin descending subgroup prefix scan (replaces 256-iter single-thread serial scan).
+// - Branchless 4-register fast path for realPools <= 2048 (up to 8K context: 1 global scan vs 6!).
+// - Exact early exit when hist[chosen] == 1 (unique threshold found -> skips remaining radix passes).
+// - Subgroup-coalesced atomicAdd when all 32 lanes hit the same bucket (eliminates Pass 0 atomic storm).
+// - Tie-breaking: smallest pool ID wins (bit-exact deterministic match).
 // Grid = (T), local_size_x = 512.
 #include "common.glsl"
 #extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 512) in;
 layout(push_constant, scalar) uniform P {
@@ -16,12 +21,86 @@ shared uint hist[256];
 shared uint sPrefix;
 shared uint sMask;
 shared uint sRem;
-shared uint sOutCnt;
+shared uint sDone;
 shared uint sWcnt[16];
 
 uint score_key(F32 sc, uint idx) {
   float v = sc.v[idx];
   return (v > 0.0) ? floatBitsToUint(v) : 0u;
+}
+
+void hist_add(uint key, bool act, uint shift, uint lane) {
+  if (subgroupAny(act)) {
+    uint bkt = (key >> shift) & 255u;
+    if (subgroupAll(act) && subgroupAllEqual(bkt)) {
+      if (lane == 0u) atomicAdd(hist[bkt], 32u);
+    } else if (act) {
+      atomicAdd(hist[bkt], 1u);
+    }
+  }
+}
+
+// Parallel descending 256-bin scan across threads 0..255 (8 waves of 32).
+void select_bucket(uint tid, uint sg, uint lane, uint pref, uint mask, uint shift) {
+  uint c = (tid < 256u) ? hist[255u - tid] : 0u;
+  uint sgInc = subgroupInclusiveAdd(c);
+  uint sgSum = subgroupBroadcast(sgInc, 31u);
+  if (tid < 256u && lane == 0u) sWcnt[sg] = sgSum;
+  barrier();
+  if (tid < 256u) {
+    uint wOff = 0u;
+    [[unroll]] for (uint w = 0u; w < 8u; ++w) {
+      if (w < sg) wOff += sWcnt[w];
+    }
+    uint inc = wOff + sgInc;
+    uint exc = inc - c;
+    uint rem = sRem;
+    if (exc < rem && inc >= rem) {
+      uint chosen = 255u - tid;
+      sPrefix = pref | (chosen << shift);
+      sMask = mask | (255u << shift);
+      sRem = rem - exc;
+      if (c == 1u) sDone = 1u;
+    }
+  }
+  barrier();
+}
+
+void emit_step(U32 OUT, uint idx, bool pred, uint sg, uint lane, inout uint outBase) {
+  uvec4 bal = subgroupBallot(pred);
+  uint wCnt = subgroupBallotBitCount(bal);
+  uint wRank = subgroupBallotExclusiveBitCount(bal);
+  if (lane == 0u) sWcnt[sg] = wCnt;
+  barrier();
+  uint wOff = 0u, blockTot = 0u;
+  [[unroll]] for (uint w = 0u; w < 16u; ++w) {
+    uint c = sWcnt[w];
+    if (w < sg) wOff += c;
+    blockTot += c;
+  }
+  if (pred) OUT.v[outBase + wOff + wRank] = idx;
+  outBase += blockTot;
+  barrier();
+}
+
+void emit_eq_step(U32 OUT, uint idx, bool pred, uint sg, uint lane, uint outBase, uint need, inout uint emitted) {
+  uvec4 bal = subgroupBallot(pred);
+  uint wCnt = subgroupBallotBitCount(bal);
+  uint wRank = subgroupBallotExclusiveBitCount(bal);
+  if (lane == 0u) sWcnt[sg] = wCnt;
+  barrier();
+  uint wOff = 0u, blockTot = 0u;
+  [[unroll]] for (uint w = 0u; w < 16u; ++w) {
+    uint c = sWcnt[w];
+    if (w < sg) wOff += c;
+    blockTot += c;
+  }
+  if (pred) {
+    uint r = emitted + wOff + wRank;
+    if (r < need) OUT.v[outBase + r] = idx;
+  }
+  emitted += blockTot;
+  barrier();
 }
 
 void main() {
@@ -42,11 +121,63 @@ void main() {
     sPrefix = 0u;
     sMask = 0u;
     sRem = K;
-    sOutCnt = 0u;
+    sDone = 0u;
   }
   barrier();
 
+  // Fast 4-register path for realPools <= 2048 (up to 8,192-token context): 1 global scan, zero array indexing!
+  if (realPools <= 2048u) {
+    uint i0 = tid, i1 = tid + 512u, i2 = tid + 1024u, i3 = tid + 1536u;
+    bool v0 = i0 < realPools, v1 = i1 < realPools, v2 = i2 < realPools, v3 = i3 < realPools;
+    uint k0 = v0 ? score_key(SC, i0) : 0u;
+    uint k1 = v1 ? score_key(SC, i1) : 0u;
+    uint k2 = v2 ? score_key(SC, i2) : 0u;
+    uint k3 = v3 ? score_key(SC, i3) : 0u;
+
+    for (int pass = 0; pass < 4; ++pass) {
+      if (sDone != 0u) break;
+      uint shift = uint(24 - pass * 8);
+      uint pref = sPrefix;
+      uint mask = sMask;
+      if (tid < 256u) hist[tid] = 0u;
+      barrier();
+
+      hist_add(k0, v0 && ((k0 & mask) == pref), shift, lane);
+      hist_add(k1, v1 && ((k1 & mask) == pref), shift, lane);
+      if (realPools > 1024u) {
+        hist_add(k2, v2 && ((k2 & mask) == pref), shift, lane);
+        if (realPools > 1536u)
+          hist_add(k3, v3 && ((k3 & mask) == pref), shift, lane);
+      }
+      barrier();
+      select_bucket(tid, sg, lane, pref, mask, shift);
+    }
+
+    uint thresh = sPrefix;
+    uint tmask = sMask;
+    uint outBase = 0u;
+    emit_step(OUT, i0, v0 && ((k0 & tmask) > thresh), sg, lane, outBase);
+    emit_step(OUT, i1, v1 && ((k1 & tmask) > thresh), sg, lane, outBase);
+    if (realPools > 1024u) {
+      emit_step(OUT, i2, v2 && ((k2 & tmask) > thresh), sg, lane, outBase);
+      if (realPools > 1536u)
+        emit_step(OUT, i3, v3 && ((k3 & tmask) > thresh), sg, lane, outBase);
+    }
+
+    uint need = (K > outBase) ? (K - outBase) : 0u;
+    uint emitted = 0u;
+    if (emitted < need) emit_eq_step(OUT, i0, v0 && ((k0 & tmask) == thresh), sg, lane, outBase, need, emitted);
+    if (emitted < need) emit_eq_step(OUT, i1, v1 && ((k1 & tmask) == thresh), sg, lane, outBase, need, emitted);
+    if (realPools > 1024u && emitted < need)
+      emit_eq_step(OUT, i2, v2 && ((k2 & tmask) == thresh), sg, lane, outBase, need, emitted);
+    if (realPools > 1536u && emitted < need)
+      emit_eq_step(OUT, i3, v3 && ((k3 & tmask) == thresh), sg, lane, outBase, need, emitted);
+    return;
+  }
+
+  // Streaming path for contexts > 8,192 tokens (realPools > 2048)
   for (int pass = 0; pass < 4; ++pass) {
+    if (sDone != 0u) break;
     uint shift = uint(24 - pass * 8);
     uint pref = sPrefix;
     uint mask = sMask;
@@ -55,78 +186,25 @@ void main() {
 
     for (uint idx = tid; idx < realPools; idx += 512u) {
       uint key = score_key(SC, idx);
-      if ((key & mask) == pref) {
-        atomicAdd(hist[(key >> shift) & 255u], 1u);
-      }
+      hist_add(key, (key & mask) == pref, shift, lane);
     }
     barrier();
-
-    if (tid == 0u) {
-      uint rem = sRem;
-      uint acc = 0u;
-      uint chosen = 0u;
-      for (int b = 255; b >= 0; --b) {
-        uint c = hist[b];
-        if (acc + c >= rem) {
-          chosen = uint(b);
-          sRem = rem - acc;
-          break;
-        }
-        acc += c;
-      }
-      sPrefix = pref | (chosen << shift);
-      sMask = mask | (255u << shift);
-    }
-    barrier();
+    select_bucket(tid, sg, lane, pref, mask, shift);
   }
 
   uint thresh = sPrefix;
-
-  // Pass 5a: emit all pools strictly greater than threshold in deterministic ascending ID order
+  uint tmask = sMask;
   uint outBase = 0u;
   for (uint base = 0u; base < realPools; base += 512u) {
     uint idx = base + tid;
-    bool gt = (idx < realPools) && (score_key(SC, idx) > thresh);
-    uvec4 bal = subgroupBallot(gt);
-    uint wCnt = subgroupBallotBitCount(bal);
-    uint wRank = subgroupBallotExclusiveBitCount(bal);
-    if (lane == 0u) sWcnt[sg] = wCnt;
-    barrier();
-    uint wOff = 0u;
-    [[unroll]] for (uint w = 0u; w < 16u; ++w) {
-      if (w < sg) wOff += sWcnt[w];
-    }
-    uint blockTot = 0u;
-    [[unroll]] for (uint w = 0u; w < 16u; ++w) blockTot += sWcnt[w];
-    if (gt) {
-      OUT.v[outBase + wOff + wRank] = idx;
-    }
-    outBase += blockTot;
-    barrier();
+    bool gt = (idx < realPools) && ((score_key(SC, idx) & tmask) > thresh);
+    emit_step(OUT, idx, gt, sg, lane, outBase);
   }
-
-  // Pass 5b: emit smallest-ID pools equal to threshold in deterministic ascending order
   uint need = (K > outBase) ? (K - outBase) : 0u;
   uint emitted = 0u;
   for (uint base = 0u; base < realPools && emitted < need; base += 512u) {
     uint idx = base + tid;
-    bool eq = (idx < realPools) && (score_key(SC, idx) == thresh);
-    uvec4 bal = subgroupBallot(eq);
-    uint wCnt = subgroupBallotBitCount(bal);
-    uint wRank = subgroupBallotExclusiveBitCount(bal);
-    if (lane == 0u) sWcnt[sg] = wCnt;
-    barrier();
-    uint wOff = 0u;
-    [[unroll]] for (uint w = 0u; w < 16u; ++w) {
-      if (w < sg) wOff += sWcnt[w];
-    }
-    uint blockTot = 0u;
-    [[unroll]] for (uint w = 0u; w < 16u; ++w) blockTot += sWcnt[w];
-    if (eq) {
-      uint r = emitted + wOff + wRank;
-      if (r < need) OUT.v[outBase + r] = idx;
-    }
-    emitted += blockTot;
-    barrier();
+    bool eq = (idx < realPools) && ((score_key(SC, idx) & tmask) == thresh);
+    emit_eq_step(OUT, idx, eq, sg, lane, outBase, need, emitted);
   }
 }

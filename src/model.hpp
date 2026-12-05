@@ -205,14 +205,14 @@ private:
   void qwen4_ensure_qsa(uint32_t needPositions);
   void qwen4_hc_mix(const std::string &prefix, bool hasInject, uint64_t xn, uint32_t T,
                     uint64_t curOut, uint64_t injOut, bool batchMode, bool verifyMode,
-                    bool a8Ready = true);
+                    bool a8Ready = true, bool outFp16 = false);
   void qwen4_linear(const std::string &weight, uint64_t in, uint32_t T, uint64_t y,
                     uint32_t ldy, uint32_t split, uint64_t y2, uint32_t ldy2,
                     bool batchMode, bool verifyMode, bool inFp16 = false, bool outFp16 = false,
                     bool swiglu = false, uint32_t xStride = 0);
   void qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint64_t cur, uint32_t T,
                               uint32_t pos0, uint64_t outAddr, bool batchMode, bool verifyMode,
-                              bool outFp16);
+                              bool outFp16, bool inFp16 = false);
   void qwen4_layer_decode(uint32_t i, uint32_t pos0, uint32_t gdnIdx, uint32_t attnIdx,
                           bool normDone, uint64_t nextNormW);
   void qwen4_layer_batch(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t gdnIdx, uint32_t attnIdx,

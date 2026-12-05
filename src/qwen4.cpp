@@ -127,6 +127,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   pipe_["quant_swiglu_h_512"] = mk("quant", sizeof(QuantPush), {512u / 16, 1u, 1u, 512u, 4u});
   pipe_["h512_rot"] = mk("h512_rot", sizeof(H512Push), {c.hidden / 16, 0u});
   pipe_["h512_rot_h"] = mk("h512_rot", sizeof(H512Push), {c.hidden / 16, 1u});
+  pipe_["h512_rot_hh"] = mk("h512_rot", sizeof(H512Push), {c.hidden / 16, 1u, 512u, 1u});
 
   // Decode & verify linear/MoE GEMVs
   pipe_["gemv_i8"] = mk("gemv_i8", sizeof(GemvI8Push), {32u});
@@ -143,6 +144,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   }
   pipe_["gemv_bf16"] = mk("gemv_bf16", sizeof(Bf16Push));
   pipe_["gemm_bf16"] = mk("gemm_bf16", sizeof(Bf16BPush));
+  pipe_["gemm_bf16_h"] = mk("gemm_bf16", sizeof(Bf16BPush), {0u, 1u});
   for (uint32_t lanes : {16u, 32u})
     pipe_["shi4_" + std::to_string(lanes)] = mk("gemv_shi4", sizeof(GemvShi4Push), {lanes});
   pipe_["shi4b_32"] = mk("gemv_shi4_b", sizeof(GemvShi4BPush), {32u, 5u, 0u});
@@ -202,7 +204,8 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   pipe_["q4_hc_silu"] = mk("qwen4_hc_silu", sizeof(HcSiluPush));
   pipe_["q4_hc_silu_quant"] = mk("qwen4_hc_silu_quant", sizeof(HcSiluQuantPush));
   pipe_["q4_hc_inject"] = mk("qwen4_hc_inject", sizeof(HcInjectPush));
-  pipe_["q4_hc_up_mix_gemm"] = mk("qwen4_hc_up_mix_gemm", sizeof(HcUpMixGemmPush), {1u, Rec256, 16u});
+  pipe_["q4_hc_up_mix_gemm"] = mk("qwen4_hc_up_mix_gemm", sizeof(HcUpMixGemmPush), {1u, Rec256, 16u, 0u});
+  pipe_["q4_hc_up_mix_gemm_h"] = mk("qwen4_hc_up_mix_gemm", sizeof(HcUpMixGemmPush), {1u, Rec256, 16u, 1u});
   pipe_["q4_hc_mix"] = mk("qwen4_hc_mix", sizeof(HcMixPush), {0u, 0u});
   pipe_["q4_hc_mix_h"] = mk("qwen4_hc_mix", sizeof(HcMixPush), {1u, 0u});
   pipe_["q4_hc_combine"] = mk("qwen4_hc_combine", sizeof(HcCombinePush), {0u, 0u, 0u});
@@ -732,7 +735,7 @@ void Model::qwen4_linear(const std::string &name, uint64_t in, uint32_t T, uint6
 
 void Model::qwen4_hc_mix(const std::string &prefix, bool hasInject, uint64_t xn, uint32_t T,
                          uint64_t curOut, uint64_t injOut, bool batchMode, bool verifyMode,
-                         bool a8Ready) {
+                         bool a8Ready, bool outFp16) {
   const auto &c = ck_.config();
   const uint32_t H = c.hidden, HC = c.hcCount, LR = c.hcLowrank, HCD = HC * H;
   const uint64_t base = (batchMode || verifyMode) ? batch_.address : scratch_.address;
@@ -787,7 +790,7 @@ void Model::qwen4_hc_mix(const std::string &prefix, bool hasInject, uint64_t xn,
     gpu_.barrier();
 
     HcUpMixGemmPush um{addr(wuW.core), recs, addr(wuW.outputScale), wu, xn, curOut, H, T};
-    gpu_.dispatch(pipe_["q4_hc_up_mix_gemm"], um, H / 32u, (T + 127u) / 128u);
+    gpu_.dispatch(pipe_[outFp16 ? "q4_hc_up_mix_gemm_h" : "q4_hc_up_mix_gemm"], um, H / 32u, (T + 127u) / 128u);
     gpu_.barrier();
     return;
   }
@@ -814,7 +817,7 @@ void Model::qwen4_hc_mix(const std::string &prefix, bool hasInject, uint64_t xn,
 
 void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint64_t cur, uint32_t T,
                                    uint32_t pos0, uint64_t outAddr, bool batchMode, bool verifyMode,
-                                   bool outFp16) {
+                                   bool outFp16, bool inFp16) {
   const auto &c = ck_.config();
   const uint32_t H = c.hidden;
   const uint64_t base = (batchMode || verifyMode) ? batch_.address : scratch_.address;
@@ -839,9 +842,9 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
     }
     qwen4_linear(p + "attention.query", cur, T, R("big"), QW, 0, 0, 0, false, verifyMode, false, false);
   } else {
-    qwen4_linear(p + "attention.query", cur, T, R("big"), QW, 0, 0, 0, true, false, false, false);
+    qwen4_linear(p + "attention.query", cur, T, R("big"), QW, 0, 0, 0, true, false, inFp16, false);
     Bf16BPush iq{addr(p + "indexer.qk_proj"), cur, R("iqk"), H, 640u, T};
-    gpu_.dispatch(pipe_["gemm_bf16"], iq, (640u + 63u) / 64u, (T + 63u) / 64u);
+    gpu_.dispatch(pipe_[inFp16 ? "gemm_bf16_h" : "gemm_bf16"], iq, (640u + 63u) / 64u, (T + 63u) / 64u);
   }
   gpu_.barrier();
   stamp("attn.in");
@@ -1148,7 +1151,7 @@ void Model::qwen4_layer_batch(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t g
     gpu_.dispatch(pipe_["q4_hc_norm_x16"], nm, Tn);
     gpu_.barrier();
   }
-  qwen4_hc_mix(p + "hc_attn", true, R("xn"), Tn, R("cur"), R("hc_inj"), true, false);
+  qwen4_hc_mix(p + "hc_attn", true, R("xn"), Tn, R("cur"), R("hc_inj"), true, false, true, true);
   stamp("hc.attn");
 
   if (!c.fullAttention[i]) {
@@ -1157,9 +1160,9 @@ void Model::qwen4_layer_batch(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t g
     const uint64_t ring = st + uint64_t(c.linValueHeads) * 128 * 128 * 4;
     const uint32_t C = 2 * c.linKeyHeads * 128 + c.linValueHeads * 128;
     qwen4_linear(p + "gdn.query", R("cur"), Tn, R("big"), C, C, R("z"), c.linValueHeads * 128,
-                 true, false, false, true);
+                 true, false, true, true);
     Bf16BPush ab{addr(p + "gdn.a_projection"), R("cur"), R("ab"), H, 2 * c.linValueHeads, Tn};
-    gpu_.dispatch(pipe_["gemm_bf16"], ab, (2 * c.linValueHeads + 63) / 64, (Tn + 63) / 64);
+    gpu_.dispatch(pipe_["gemm_bf16_h"], ab, (2 * c.linValueHeads + 63) / 64, (Tn + 63) / 64);
     gpu_.barrier();
     stamp("gdn.in");
     ConvBPush cv{R("big"), addr(p + "gdn.convolution"), ring, R("conv"), 0, C, c.linKeyHeads, 128, Tn, C, c.eps};
@@ -1176,13 +1179,13 @@ void Model::qwen4_layer_batch(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t g
     gpu_.barrier();
     stamp("gdn.out");
   } else {
-    qwen4_record_qsa_layer(p, attnIdx, R("cur"), Tn, pos0, R("tmp"), true, false, true);
+    qwen4_record_qsa_layer(p, attnIdx, R("cur"), Tn, pos0, R("tmp"), true, false, true, true);
   }
 
   HcCombinePush hc1{R("res"), R("tmp"), 0, 0, 0, R("hc_inj"), addr(p + "hc_ffn.norm"), R("xn"), R("recd"), H, 0, Rec8k, c.eps};
   gpu_.dispatch(pipe_["q4_hc_combine_h_x16"], hc1, Tn);
   gpu_.barrier();
-  qwen4_hc_mix(p + "hc_ffn", true, R("xn"), Tn, R("cur"), R("hc_inj"), true, false);
+  qwen4_hc_mix(p + "hc_ffn", true, R("xn"), Tn, R("cur"), R("hc_inj"), true, false, true, true);
   stamp("hc.ffn");
 
   // MoE + shared expert (grouped WMMA GEMM, shared expert fully overlapped with router/routed MoE!)
@@ -1194,11 +1197,11 @@ void Model::qwen4_layer_batch(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t g
   const uint64_t sdSi = unitInScale_.count(sdw.name) ? 0ull : addr(sdw.inputScale);
 
   Bf16BPush rt{addr(p + "moe.router"), R("cur"), R("rlog"), H, c.experts + 1, Tn};
-  gpu_.dispatch(pipe_["gemm_bf16"], rt, (c.experts + 1 + 63) / 64, (Tn + 63) / 64);
+  gpu_.dispatch(pipe_["gemm_bf16_h"], rt, (c.experts + 1 + 63) / 64, (Tn + 63) / 64);
   H512Push hr{R("cur"), addr(gw.signs), R("xrot"), H};
-  gpu_.dispatch(pipe_["h512_rot_h"], hr, Tn);
+  gpu_.dispatch(pipe_["h512_rot_hh"], hr, Tn);
   QuantPush qsg{R("cur"), sgw.rotated ? addr(sgw.signs) : 0ull, sgSi, 0, 0, 0, R("recd"), H, H, 0, 0, Rec4k};
-  gpu_.dispatch(pipe_["quant_2048"], qsg, Tn);
+  gpu_.dispatch(pipe_["quant_h_2048"], qsg, Tn);
   gpu_.barrier();
 
   TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E};

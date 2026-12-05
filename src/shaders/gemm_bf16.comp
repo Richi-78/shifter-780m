@@ -107,7 +107,6 @@ void main() {
       coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
       coopMatLoad(b, Wp, (sg * 16) * KP2 + kk * 4, KP2, gl_CooperativeMatrixLayoutColumnMajor);
       [[unroll]] for (uint i = 0; i < 4; ++i) {
-        if (i * 16 >= nt) break;
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
         coopMatLoad(a, Ap, (i * 16) * KP2 + kk * 4, KP2, gl_CooperativeMatrixLayoutRowMajor);
         acc[i] = coopMatMulAdd(a, b, acc[i]);
