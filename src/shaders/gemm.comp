@@ -100,14 +100,19 @@ uint splat_byte(uint b) {
   x |= x << 8;
   return x | (x << 16);
 }
-uint shi4_quad(uint u, uint addHi, uint rnSplat, uint neg08) {
-  uint sum = (((u + addHi) & 0x0F0F0F0Fu) << 4) | rnSplat;
-  uint f8 = (u & ~((u + 0x07070707u) >> 1)) & neg08;
+uint shi4_quad(uint u, uint addHi, uint rnSplat) {
+  uint t = (u + addHi) & 0x0F0F0F0Fu;
+  uint sum = (t << 4) | rnSplat;
+  uint f8 = (u & ~t) & 0x08080808u;
   uint m = (f8 << 5) - (f8 >> 3);
-  return (sum & ~m) | (f8 << 4);
+  return (sum & ~m) | (m & 0x80808080u);
 }
 uint nib_spread(uint two) {
   uint x = (two & 0xFFu) | ((two & 0xFF00u) << 8);
+  return (x | (x << 4)) & 0x0F0F0F0Fu;
+}
+uint nib_spread_hi(uint w) {
+  uint x = ((w >> 16) & 0xFFu) | ((w >> 8) & 0xFF0000u);
   return (x | (x << 4)) & 0x0F0F0F0Fu;
 }
 
@@ -180,13 +185,12 @@ void store_two_blocks(uint64_t row, uint blkPair, uint w[14], uint r) {
   if (SHI4) {
     uint rr = w[8];
     [[unroll]] for (uint g = 0; g < 8; ++g) {
-      uint rn = (rr >> (4 * g)) & 15u;
-      uint negMask = 0u - (rn >> 3u);
+      uint rn = bitfieldExtract(rr, int(4u * g), 4);
+      uint negMask = uint(bitfieldExtract(int(rr), int(4u * g + 3u), 1));
       uint addHi = 0x0F0F0F0Fu & negMask;
-      uint neg08 = 0x08080808u & negMask;
       uint rnSplat = splat_byte(rn);
-      Wp[r * KP2 + g] = uvec2(shi4_quad(nib_spread(w[g]), addHi, rnSplat, neg08),
-                              shi4_quad(nib_spread(w[g] >> 16), addHi, rnSplat, neg08));
+      Wp[r * KP2 + g] = uvec2(shi4_quad(nib_spread(w[g]), addHi, rnSplat),
+                              shi4_quad(nib_spread_hi(w[g]), addHi, rnSplat));
     }
     return;
   }
@@ -302,19 +306,42 @@ void main() {
   } else {
     uint wr = min(tid, TN - 1);
     uint64_t wrow = rowOrigin + min(n0 + wr, p.rows - 1);
+    uint64_t shiWBase = p.w + wrow * (p.K / 2u);
+    uint64_t shiCBase = p.corr + wrow * (p.K / 16u);
+    bool needHi = nt > 32u;
     uint rw[14];
-    fetch_two_blocks(wrow, 0u, rw);
-    uvec4 na0 = V4(abase0).v[0], na1 = V4(abase1).v[0];
+    if (SHI4) {
+      V4 csrc = V4(shiWBase);
+      uvec4 c0 = csrc.v[0], c1 = csrc.v[1];
+      rw[0] = c0.x; rw[1] = c0.y; rw[2] = c0.z; rw[3] = c0.w;
+      rw[4] = c1.x; rw[5] = c1.y; rw[6] = c1.z; rw[7] = c1.w;
+      rw[8] = U32(shiCBase).v[0];
+    } else {
+      fetch_two_blocks(wrow, 0u, rw);
+    }
+    uvec4 na0 = V4(abase0).v[0];
+    uvec4 na1 = needHi ? V4(abase1).v[0] : uvec4(0u);
     uint mt = min(MT, (nt + 15u) >> 4);
     for (uint k0 = 0; k0 < p.K; k0 += KS) {
       barrier();
       if (tid < TN) store_two_blocks(wrow, k0 >> 6, rw, tid);
       Ap[lr * KP2 + lq * 2 + 0] = na0.xy; Ap[lr * KP2 + lq * 2 + 1] = na0.zw;
-      Ap[(lr + 32) * KP2 + lq * 2 + 0] = na1.xy; Ap[(lr + 32) * KP2 + lq * 2 + 1] = na1.zw;
+      if (needHi) {
+        Ap[(lr + 32) * KP2 + lq * 2 + 0] = na1.xy; Ap[(lr + 32) * KP2 + lq * 2 + 1] = na1.zw;
+      }
       barrier();
       uint kn = min(k0 + KS, p.K - KS);
-      fetch_two_blocks(wrow, kn >> 6, rw);
-      na0 = V4(abase0 + kn).v[0]; na1 = V4(abase1 + kn).v[0];
+      if (SHI4) {
+        V4 csrc = V4(shiWBase + (kn >> 1));
+        uvec4 c0 = csrc.v[0], c1 = csrc.v[1];
+        rw[0] = c0.x; rw[1] = c0.y; rw[2] = c0.z; rw[3] = c0.w;
+        rw[4] = c1.x; rw[5] = c1.y; rw[6] = c1.z; rw[7] = c1.w;
+        rw[8] = U32(shiCBase + (kn >> 4)).v[0];
+      } else {
+        fetch_two_blocks(wrow, kn >> 6, rw);
+      }
+      na0 = V4(abase0 + kn).v[0];
+      if (needHi) na1 = V4(abase1 + kn).v[0];
       if (mt == 4u) {
         [[unroll]] for (uint kk = 0; kk < KS; kk += 16) {
           coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b[NB];

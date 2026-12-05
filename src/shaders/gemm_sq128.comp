@@ -96,14 +96,19 @@ uint splat_byte(uint b) {
   x |= x << 8;
   return x | (x << 16);
 }
-uint shi4_quad(uint u, uint addHi, uint rnSplat, uint neg08) {
-  uint sum = (((u + addHi) & 0x0F0F0F0Fu) << 4) | rnSplat;
-  uint f8 = (u & ~((u + 0x07070707u) >> 1)) & neg08;
+uint shi4_quad(uint u, uint addHi, uint rnSplat) {
+  uint t = (u + addHi) & 0x0F0F0F0Fu;
+  uint sum = (t << 4) | rnSplat;
+  uint f8 = (u & ~t) & 0x08080808u;
   uint m = (f8 << 5) - (f8 >> 3);
-  return (sum & ~m) | (f8 << 4);
+  return (sum & ~m) | (m & 0x80808080u);
 }
 uint nib_spread(uint two) {
   uint x = (two & 0xFFu) | ((two & 0xFF00u) << 8);
+  return (x | (x << 4)) & 0x0F0F0F0Fu;
+}
+uint nib_spread_hi(uint w) {
+  uint x = ((w >> 16) & 0xFFu) | ((w >> 8) & 0xFF0000u);
   return (x | (x << 4)) & 0x0F0F0F0Fu;
 }
 
@@ -140,13 +145,12 @@ void store_one_block(uint64_t row, uint blk, uint w[8], uint r, uint halfIdx) {
   if (SHI4) {
     uint rr = w[4];
     [[unroll]] for (uint g = 0; g < 4; ++g) {
-      uint rn = (rr >> (4 * g)) & 15u;
-      uint negMask = 0u - (rn >> 3u);
+      uint rn = bitfieldExtract(rr, int(4u * g), 4);
+      uint negMask = uint(bitfieldExtract(int(rr), int(4u * g + 3u), 1));
       uint addHi = 0x0F0F0F0Fu & negMask;
-      uint neg08 = 0x08080808u & negMask;
       uint rnSplat = splat_byte(rn);
-      uint q0 = shi4_quad(nib_spread(w[g]), addHi, rnSplat, neg08);
-      uint q1 = shi4_quad(nib_spread(w[g] >> 16), addHi, rnSplat, neg08);
+      uint q0 = shi4_quad(nib_spread(w[g]), addHi, rnSplat);
+      uint q1 = shi4_quad(nib_spread_hi(w[g]), addHi, rnSplat);
       Wp[dstBase + g] = uvec2(q0, q1);
     }
     return;
@@ -238,15 +242,24 @@ void main() {
   // Coalesced weight loading: adjacent lanes load blk 0 & blk 1 of the SAME row (shared 64B line).
   uint wr = tid >> 1, wb = tid & 1u;
   uint64_t wrow = rowOrigin + min(n0 + wr, p.rows - 1);
+  uint64_t shiWBase = p.w + wrow * (p.K / 2u) + wb * 16u;
+  uint64_t shiCBase = p.corr + wrow * (p.K / 16u) + wb * 2u;
   // Coalesced A8 loading: 4 lanes load one contiguous 64B cache line per token (2 tokens/thread).
   uint lr = tid >> 2, lq = tid & 3u;
   uint64_t abase0 = p.a8 + uint64_t(tokRec[lr]) * 4608 + A8_CODES + lq * 16;
   uint64_t abase1 = p.a8 + uint64_t(tokRec[lr + 64]) * 4608 + A8_CODES + lq * 16;
+  bool needHi = nt > 64u;
 
   uint rw[8];
-  fetch_one_block(wrow, wb, rw);
+  if (SHI4) {
+    uvec4 c0 = V4(shiWBase).v[0];
+    rw[0] = c0.x; rw[1] = c0.y; rw[2] = c0.z; rw[3] = c0.w;
+    rw[4] = uint(U16(shiCBase).v[0]);
+  } else {
+    fetch_one_block(wrow, wb, rw);
+  }
   uvec4 na0 = V4(abase0).v[0];
-  uvec4 na1 = V4(abase1).v[0];
+  uvec4 na1 = needHi ? V4(abase1).v[0] : uvec4(0u);
 
   uint mt = (nt > sgM * 64u) ? min(4u, (nt - sgM * 64u + 15u) >> 4) : 0u;
   for (uint k0 = 0; k0 < p.K; k0 += KS) {
@@ -254,13 +267,21 @@ void main() {
     store_one_block(wrow, (k0 >> 5) + wb, rw, wr, wb);
     Ap[lr * KP2 + lq * 2 + 0] = na0.xy;
     Ap[lr * KP2 + lq * 2 + 1] = na0.zw;
-    Ap[(lr + 64) * KP2 + lq * 2 + 0] = na1.xy;
-    Ap[(lr + 64) * KP2 + lq * 2 + 1] = na1.zw;
+    if (needHi) {
+      Ap[(lr + 64) * KP2 + lq * 2 + 0] = na1.xy;
+      Ap[(lr + 64) * KP2 + lq * 2 + 1] = na1.zw;
+    }
     barrier();
     uint kn = min(k0 + KS, p.K - KS);
-    fetch_one_block(wrow, (kn >> 5) + wb, rw);
+    if (SHI4) {
+      uvec4 c0 = V4(shiWBase + (kn >> 1)).v[0];
+      rw[0] = c0.x; rw[1] = c0.y; rw[2] = c0.z; rw[3] = c0.w;
+      rw[4] = uint(U16(shiCBase + (kn >> 4)).v[0]);
+    } else {
+      fetch_one_block(wrow, (kn >> 5) + wb, rw);
+    }
     na0 = V4(abase0 + kn).v[0];
-    na1 = V4(abase1 + kn).v[0];
+    if (needHi) na1 = V4(abase1 + kn).v[0];
     if (mt == 4u) {
       [[unroll]] for (uint kk = 0; kk < KS; kk += 16) {
         coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;

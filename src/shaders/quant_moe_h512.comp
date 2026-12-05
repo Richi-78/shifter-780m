@@ -1,0 +1,193 @@
+#version 460
+// Token-major fused signed H512 rotation + E-expert protected-A8 quantization.
+// One workgroup per token (gl_WorkGroupID.x = tok, local_size_x = K / 16):
+// reads x[tok] ONCE, applies signed H512 rotation ONCE in registers (full FP32),
+// and quantizes all E selected experts directly into out_[pos[tok*E + j]]!
+// Eliminates h512_rot DRAM round-trip and all (E-1) redundant xrot DRAM reads.
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint IN_FP16 = 1;
+layout(constant_id = 2) const uint HAD_BLOCK = 512;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t x, signs, scaleIn, sel, scaleMap, pos, out_;
+  uint K, E, outStride;
+} p;
+
+shared float redE[32];
+shared float redP[2][32];
+shared uint redc[2][32];
+shared uint slots;
+shared uint ocol[32];
+shared float oval[32];
+shared uint sRow[16];
+shared uint sPos[16];
+
+void main() {
+  const uint WAVES = gl_WorkGroupSize.x / 32u;
+  const uint C = (HAD_BLOCK == 128u) ? 1u : 4u;
+  uint tok = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  uint K = p.K;
+
+  if (tid < p.E) {
+    uint a = tok * p.E + tid;
+    uint e = U32(p.sel).v[a];
+    sRow[tid] = p.scaleMap != 0 ? U32(p.scaleMap).v[e] : e;
+    sPos[tid] = U32(p.pos).v[a];
+  }
+
+  vec4 xr[4];
+  if (IN_FP16 != 0u) {
+    V2U X2 = V2U(p.x + uint64_t(tok) * K * 2u);
+    [[unroll]] for (uint c = 0u; c < C; ++c) {
+      uvec2 xp = X2.v[sg * (32u * C) + c * 32u + lane];
+      xr[c] = vec4(unpackHalf2x16(xp.x), unpackHalf2x16(xp.y));
+    }
+  } else {
+    F4 X4 = F4(p.x + uint64_t(tok) * K * 4u);
+    [[unroll]] for (uint c = 0u; c < C; ++c)
+      xr[c] = X4.v[sg * (32u * C) + c * 32u + lane];
+  }
+
+  if (p.signs != 0u) {
+    V2U S2 = V2U(p.signs);
+    [[unroll]] for (uint c = 0u; c < C; ++c) {
+      uvec2 s = S2.v[sg * (32u * C) + c * 32u + lane];
+      xr[c] *= vec4(uintBitsToFloat(s.x << 16), uintBitsToFloat(s.x & 0xFFFF0000u),
+                    uintBitsToFloat(s.y << 16), uintBitsToFloat(s.y & 0xFFFF0000u));
+    }
+    [[unroll]] for (uint c = 0u; c < C; ++c) {
+      float a0 = xr[c].x + xr[c].y, a1 = xr[c].x - xr[c].y;
+      float a2 = xr[c].z + xr[c].w, a3 = xr[c].z - xr[c].w;
+      xr[c] = vec4(a0 + a2, a1 + a3, a0 - a2, a1 - a3);
+    }
+    [[unroll]] for (uint mask = 1u; mask <= 16u; mask <<= 1) {
+      bool hi = (lane & mask) != 0u;
+      [[unroll]] for (uint c = 0u; c < C; ++c) {
+        vec4 p4 = subgroupShuffleXor(xr[c], mask);
+        xr[c] = hi ? (p4 - xr[c]) : (xr[c] + p4);
+      }
+    }
+    const float norm = inversesqrt(float(HAD_BLOCK));
+    if (HAD_BLOCK == 512u) {
+      vec4 t0 = xr[0] + xr[1], t1 = xr[0] - xr[1];
+      vec4 t2 = xr[2] + xr[3], t3 = xr[2] - xr[3];
+      xr[0] = (t0 + t2) * norm;
+      xr[1] = (t1 + t3) * norm;
+      xr[2] = (t0 - t2) * norm;
+      xr[3] = (t1 - t3) * norm;
+    } else {
+      xr[0] *= norm;
+    }
+  }
+  barrier();
+
+  for (uint j = 0u; j < p.E; ++j) {
+    uint row = sRow[j];
+    uint dstRec = sPos[j];
+    vec4 v[4];
+    float e = 0.0;
+    if (p.scaleIn != 0u) {
+      V2U SC2 = V2U(p.scaleIn + uint64_t(row) * K * 2u);
+      [[unroll]] for (uint c = 0u; c < C; ++c) {
+        uvec2 s = SC2.v[sg * (32u * C) + c * 32u + lane];
+        vec4 sc = vec4(uintBitsToFloat(s.x << 16), uintBitsToFloat(s.x & 0xFFFF0000u),
+                       uintBitsToFloat(s.y << 16), uintBitsToFloat(s.y & 0xFFFF0000u));
+        v[c] = xr[c] * sc;
+        e += dot(v[c], v[c]);
+      }
+    } else {
+      [[unroll]] for (uint c = 0u; c < C; ++c) {
+        v[c] = xr[c];
+        e += dot(v[c], v[c]);
+      }
+    }
+
+    e = subgroupAdd(e);
+    if (WAVES > 1u) {
+      if (subgroupElect()) redE[sg] = e;
+      if (tid == 0u) slots = 0u;
+      barrier();
+      e = subgroupAdd(lane < WAVES ? redE[lane] : 0.0);
+    } else {
+      if (lane == 0u) slots = 0u;
+    }
+    float lthr = 6.0 * sqrt(e / float(K));
+    float lscl = 1e-30;
+    uint totalOut = 0u;
+
+    for (int it = 0; it < 32; ++it) {
+      uint buf = uint(it) & 1u;
+      uint n = 0u;
+      float peak = 0.0;
+      [[unroll]] for (uint c = 0u; c < C; ++c) {
+        vec4 av = abs(v[c]);
+        if (av.x > lthr) ++n; else peak = max(peak, av.x);
+        if (av.y > lthr) ++n; else peak = max(peak, av.y);
+        if (av.z > lthr) ++n; else peak = max(peak, av.z);
+        if (av.w > lthr) ++n; else peak = max(peak, av.w);
+      }
+      n = subgroupAdd(n);
+      peak = subgroupMax(peak);
+      if (WAVES > 1u) {
+        if (subgroupElect()) { redc[buf][sg] = n; redP[buf][sg] = peak; }
+        barrier();
+        n = subgroupAdd(lane < WAVES ? redc[buf][lane] : 0u);
+        peak = subgroupMax(lane < WAVES ? redP[buf][lane] : 0.0);
+      }
+      lscl = max(peak / 127.0, 1e-30);
+      totalOut = n;
+      if (n <= 32u) break;
+      lthr *= 2.0;
+    }
+
+    float invScl = 1.0 / lscl;
+    uint64_t base = p.out_ + uint64_t(dstRec) * p.outStride;
+    U32 codes4 = U32(base + A8_CODES);
+    if (WAVES == 1u && totalOut > 0u) subgroupMemoryBarrierShared();
+
+    [[unroll]] for (uint c = 0u; c < C; ++c) {
+      uint qidx = sg * (32u * C) + c * 32u + lane;
+      vec4 a = v[c];
+      bvec4 isOut = greaterThan(abs(a), vec4(lthr));
+      ivec4 q = ivec4(clamp(roundEven(a * invScl), vec4(-127.0), vec4(127.0)));
+      q = mix(q, ivec4(0), isOut);
+      codes4.v[qidx] = (uint(q.x) & 0xFFu) | ((uint(q.y) & 0xFFu) << 8) |
+                       ((uint(q.z) & 0xFFu) << 16) | ((uint(q.w) & 0xFFu) << 24);
+      if (totalOut > 0u && any(isOut)) {
+        uint cbase = qidx * 4u;
+        if (isOut.x) { uint s = atomicAdd(slots, 1u); ocol[s] = cbase + 0u; oval[s] = a.x; }
+        if (isOut.y) { uint s = atomicAdd(slots, 1u); ocol[s] = cbase + 1u; oval[s] = a.y; }
+        if (isOut.z) { uint s = atomicAdd(slots, 1u); ocol[s] = cbase + 2u; oval[s] = a.z; }
+        if (isOut.w) { uint s = atomicAdd(slots, 1u); ocol[s] = cbase + 3u; oval[s] = a.w; }
+      }
+    }
+
+    if (totalOut == 0u) {
+      if (tid == 0u) V2U(base).v[0] = uvec2(floatBitsToUint(lscl), 0u);
+      continue;
+    }
+
+    if (WAVES > 1u) barrier();
+    else subgroupMemoryBarrierShared();
+
+    if (tid == 0u) {
+      uint n = slots;
+      for (uint i = 1u; i < n; ++i) {
+        uint c = ocol[i];
+        float a = oval[i];
+        uint k = i;
+        while (k > 0u && ocol[k - 1u] > c) { ocol[k] = ocol[k - 1u]; oval[k] = oval[k - 1u]; --k; }
+        ocol[k] = c;
+        oval[k] = a;
+      }
+      V2U(base).v[0] = uvec2(floatBitsToUint(lscl), n);
+      for (uint i = 0u; i < n; ++i) {
+        U32(base).v[2u + i] = ocol[i];
+        F32(base).v[34u + i] = oval[i];
+      }
+    }
+  }
+}

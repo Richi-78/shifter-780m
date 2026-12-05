@@ -41,6 +41,7 @@ struct FaPush { uint64_t qh, kcache, vcache, gate, out; uint32_t nh, nkv, pos0, 
 struct FaMergePush { uint64_t part, gate, out; uint32_t splits, T, nh, gateStride; };
 struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K; };
 struct H512Push { uint64_t x, signs, y; uint32_t K; };
+struct QuantMoePush { uint64_t x, signs, scaleIn, sel, scaleMap, pos, out_; uint32_t K, E, outStride; };
 struct GroupPush { uint64_t sel, cnt, off, tok, exp, pos, ind, tiles; uint32_t T, K, E, gxGu, gxDn, tm; };
 struct GroupSmallPush { uint64_t sel, cnt, off, tok, exp, pos, actExp, ind; uint32_t T, K, E, gxGu, gxDn; };
 struct GemmPush { uint64_t w, a8, scaleOut, y, cnt, off, corr, tiles; uint32_t K, rows, rowsPerExpert, rowBase, T, ldy, yCol, wuStride, wuRow0; };
@@ -57,7 +58,12 @@ struct HcInjectPush { uint64_t w, a8, scaleOut, out; uint32_t K, T, a8Stride; fl
 struct HcUpMixGemmPush { uint64_t w, a8, scaleOut, wu, xn, out; uint32_t H, T; };
 struct HcUpMixDecPush { uint64_t w, a8, scaleOut, xn, out; uint32_t H, pad_; };
 struct HcMixPush { uint64_t xn, gate, out; uint32_t H, hc; };
-struct HcCombinePush { uint64_t res, yd, ys, wts, pos, inject, nextNormW, nextXn, a8Out; uint32_t H, K, a8Stride; float eps; };
+struct HcCombinePush {
+  uint64_t res, yd, ys, wts, pos, inject, nextNormW, nextXn, a8Out;
+  uint32_t H, K, a8Stride;
+  float eps;
+  uint64_t nextInjW = 0, nextInjScale = 0, nextInjOut = 0;
+};
 struct PleGatePush { uint64_t key, res, val, normK, normQ, normC, gated, normOut; uint32_t H, hc; float eps; };
 struct PleConvPush { uint64_t norm, gated, res, w, ring, ringOut; uint32_t C, T; };
 struct Q4MtpPrepPush { uint64_t emb, hid, enorm, hnorm, out; uint32_t H, hc; float eps; };
@@ -128,6 +134,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   pipe_["h512_rot"] = mk("h512_rot", sizeof(H512Push), {c.hidden / 16, 0u});
   pipe_["h512_rot_h"] = mk("h512_rot", sizeof(H512Push), {c.hidden / 16, 1u});
   pipe_["h512_rot_hh"] = mk("h512_rot", sizeof(H512Push), {c.hidden / 16, 1u, 512u, 1u});
+  pipe_["quant_moe_h_2048"] = mk("quant_moe_h512", sizeof(QuantMoePush), {c.hidden / 16, 1u, 512u});
 
   // Decode & verify linear/MoE GEMVs
   pipe_["gemv_i8"] = mk("gemv_i8", sizeof(GemvI8Push), {32u});
@@ -559,6 +566,7 @@ void Model::qwen4_alloc_batch() {
   region("hc_di", B * (c.hcLowrank + HC) * 4);
   region("hc_lo", B * c.hcLowrank * 4);
   region("hc_inj", B * HC * 4);
+  region("hc_inj2", B * HC * 4);
   region("hc_gate", B * HCD * 4);
   region("ple_emb", B * H * 4);
   region("ple_key", B * HCD * 4);
@@ -1151,7 +1159,9 @@ void Model::qwen4_layer_batch(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t g
     gpu_.dispatch(pipe_["q4_hc_norm_x16"], nm, Tn);
     gpu_.barrier();
   }
-  qwen4_hc_mix(p + "hc_attn", true, R("xn"), Tn, R("cur"), R("hc_inj"), true, false, true, true);
+  const sq::Weight &wAttnDi = ck_.weight(p + "hc_attn.down_inject");
+  const bool attnInjReady = normDone && !wAttnDi.rotated && unitInScale_.count(wAttnDi.name);
+  qwen4_hc_mix(p + "hc_attn", true, R("xn"), Tn, R("cur"), attnInjReady ? 0ull : R("hc_inj"), true, false, true, true);
   stamp("hc.attn");
 
   if (!c.fullAttention[i]) {
@@ -1182,10 +1192,17 @@ void Model::qwen4_layer_batch(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t g
     qwen4_record_qsa_layer(p, attnIdx, R("cur"), Tn, pos0, R("tmp"), true, false, true, true);
   }
 
-  HcCombinePush hc1{R("res"), R("tmp"), 0, 0, 0, R("hc_inj"), addr(p + "hc_ffn.norm"), R("xn"), R("recd"), H, 0, Rec8k, c.eps};
+  const uint32_t LR = c.hcLowrank;
+  const sq::Weight &wFfnDi = ck_.weight(p + "hc_ffn.down_inject");
+  const bool fuseFfnInj = (!wFfnDi.rotated && unitInScale_.count(wFfnDi.name));
+  HcCombinePush hc1{R("res"), R("tmp"), 0, 0, 0, R("hc_inj"), addr(p + "hc_ffn.norm"), R("xn"), R("recd"),
+                    H, 0, Rec8k, c.eps,
+                    fuseFfnInj ? (addr(wFfnDi.core) + uint64_t(LR) * HCD) : 0ull,
+                    fuseFfnInj ? (addr(wFfnDi.outputScale) + uint64_t(LR) * 2u) : 0ull,
+                    fuseFfnInj ? R("hc_inj2") : 0ull};
   gpu_.dispatch(pipe_["q4_hc_combine_h_x16"], hc1, Tn);
   gpu_.barrier();
-  qwen4_hc_mix(p + "hc_ffn", true, R("xn"), Tn, R("cur"), R("hc_inj"), true, false, true, true);
+  qwen4_hc_mix(p + "hc_ffn", true, R("xn"), Tn, R("cur"), fuseFfnInj ? 0ull : R("hc_inj2"), true, false, true, true);
   stamp("hc.ffn");
 
   // MoE + shared expert (grouped WMMA GEMM, shared expert fully overlapped with router/routed MoE!)
@@ -1198,8 +1215,6 @@ void Model::qwen4_layer_batch(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t g
 
   Bf16BPush rt{addr(p + "moe.router"), R("cur"), R("rlog"), H, c.experts + 1, Tn};
   gpu_.dispatch(pipe_["gemm_bf16_h"], rt, (c.experts + 1 + 63) / 64, (Tn + 63) / 64);
-  H512Push hr{R("cur"), addr(gw.signs), R("xrot"), H};
-  gpu_.dispatch(pipe_["h512_rot_hh"], hr, Tn);
   QuantPush qsg{R("cur"), sgw.rotated ? addr(sgw.signs) : 0ull, sgSi, 0, 0, 0, R("recd"), H, H, 0, 0, Rec4k};
   gpu_.dispatch(pipe_["quant_h_2048"], qsg, Tn);
   gpu_.barrier();
@@ -1222,9 +1237,9 @@ void Model::qwen4_layer_batch(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t g
   gpu_.barrier();
   stamp("router");
 
-  QuantPush q1{R("xrot"), 0, addr(gw.inputScale), R("rexp"), scale_map(gw), R("rtok"),
-               R("rece"), H, H, 0, 0, Rec4k};
-  gpu_.dispatch(pipe_["quant_h_2048"], q1, Tn * E);
+  QuantMoePush q1{R("cur"), addr(gw.signs), addr(gw.inputScale), R("sel"), scale_map(gw), R("pos"),
+                  R("rece"), H, E, Rec4k};
+  gpu_.dispatch(pipe_["quant_moe_h_2048"], q1, Tn);
   gpu_.barrier();
   stamp("moe.quant1");
 
@@ -1271,8 +1286,18 @@ void Model::qwen4_layer_batch(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t g
   stamp("moe.down");
 
   const bool nextIsLayer = (nextNormW != 0 && i + 1 < c.layers);
-  HcCombinePush hc2{R("res"), R("yd"), R("ys"), R("wts"), R("pos"), R("hc_inj"), nextNormW, R("xn"),
-                    nextIsLayer ? R("recd") : 0ull, H, E, nextIsLayer ? Rec8k : 0u, c.eps};
+  uint64_t nxtInjW = 0, nxtInjS = 0, nxtInjO = 0;
+  if (nextIsLayer) {
+    const sq::Weight &wNxtDi = ck_.weight(T4(i + 1) + "hc_attn.down_inject");
+    if (!wNxtDi.rotated && unitInScale_.count(wNxtDi.name)) {
+      nxtInjW = addr(wNxtDi.core) + uint64_t(LR) * HCD;
+      nxtInjS = addr(wNxtDi.outputScale) + uint64_t(LR) * 2u;
+      nxtInjO = R("hc_inj");
+    }
+  }
+  HcCombinePush hc2{R("res"), R("yd"), R("ys"), R("wts"), R("pos"), R("hc_inj2"), nextNormW, R("xn"),
+                    nextIsLayer ? R("recd") : 0ull, H, E, nextIsLayer ? Rec8k : 0u, c.eps,
+                    nxtInjW, nxtInjS, nxtInjO};
   gpu_.dispatch(pipe_["q4_hc_combine_moe_h_x16"], hc2, Tn);
   gpu_.barrier();
   stamp("combine");

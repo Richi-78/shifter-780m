@@ -18,6 +18,7 @@ layout(push_constant, scalar) uniform P {
   uint64_t res, yd, ys, wts, pos, inject, nextNormW, nextXn, a8Out;
   uint H, K, a8Stride;
   float eps;
+  uint64_t nextInjW, nextInjScale, nextInjOut;
 } p;
 
 shared float red[4][16];
@@ -167,14 +168,55 @@ void main() {
   uint64_t base = p.a8Out + uint64_t(t) * p.a8Stride;
   U32 codes4 = U32(base + A8_CODES);
 
+  int injAcc0 = 0, injAcc1 = 0, injAcc2 = 0, injAcc3 = 0;
+  float injSp0 = 0.0, injSp1 = 0.0, injSp2 = 0.0, injSp3 = 0.0;
+  uint K8 = 4u * H;
+
   [[unroll]] for (uint s = 0u; s < 4u; ++s) {
     uint qidx = s * H4 + tid;
     vec4 a = v[s];
     bvec4 isOut = greaterThan(abs(a), vec4(lthr));
     ivec4 q = ivec4(clamp(roundEven(a * invScl), vec4(-127.0), vec4(127.0)));
     q = mix(q, ivec4(0), isOut);
-    codes4.v[qidx] = (uint(q.x) & 0xFFu) | ((uint(q.y) & 0xFFu) << 8) |
-                     ((uint(q.z) & 0xFFu) << 16) | ((uint(q.w) & 0xFFu) << 24);
+    uint pk = (uint(q.x) & 0xFFu) | ((uint(q.y) & 0xFFu) << 8) |
+              ((uint(q.z) & 0xFFu) << 16) | ((uint(q.w) & 0xFFu) << 24);
+    codes4.v[qidx] = pk;
+    if (p.nextInjW != 0u) {
+      uint w0 = U32(p.nextInjW + uint64_t(0u) * K8).v[qidx];
+      uint w1 = U32(p.nextInjW + uint64_t(1u) * K8).v[qidx];
+      uint w2 = U32(p.nextInjW + uint64_t(2u) * K8).v[qidx];
+      uint w3 = U32(p.nextInjW + uint64_t(3u) * K8).v[qidx];
+      injAcc0 += dotPacked4x8EXT(int(w0), int(pk));
+      injAcc1 += dotPacked4x8EXT(int(w1), int(pk));
+      injAcc2 += dotPacked4x8EXT(int(w2), int(pk));
+      injAcc3 += dotPacked4x8EXT(int(w3), int(pk));
+      if (totalOut > 0u && any(isOut)) {
+        if (isOut.x) {
+          injSp0 = fma(float(bitfieldExtract(int(w0),  0, 8)), a.x, injSp0);
+          injSp1 = fma(float(bitfieldExtract(int(w1),  0, 8)), a.x, injSp1);
+          injSp2 = fma(float(bitfieldExtract(int(w2),  0, 8)), a.x, injSp2);
+          injSp3 = fma(float(bitfieldExtract(int(w3),  0, 8)), a.x, injSp3);
+        }
+        if (isOut.y) {
+          injSp0 = fma(float(bitfieldExtract(int(w0),  8, 8)), a.y, injSp0);
+          injSp1 = fma(float(bitfieldExtract(int(w1),  8, 8)), a.y, injSp1);
+          injSp2 = fma(float(bitfieldExtract(int(w2),  8, 8)), a.y, injSp2);
+          injSp3 = fma(float(bitfieldExtract(int(w3),  8, 8)), a.y, injSp3);
+        }
+        if (isOut.z) {
+          injSp0 = fma(float(bitfieldExtract(int(w0), 16, 8)), a.z, injSp0);
+          injSp1 = fma(float(bitfieldExtract(int(w1), 16, 8)), a.z, injSp1);
+          injSp2 = fma(float(bitfieldExtract(int(w2), 16, 8)), a.z, injSp2);
+          injSp3 = fma(float(bitfieldExtract(int(w3), 16, 8)), a.z, injSp3);
+        }
+        if (isOut.w) {
+          injSp0 = fma(float(bitfieldExtract(int(w0), 24, 8)), a.w, injSp0);
+          injSp1 = fma(float(bitfieldExtract(int(w1), 24, 8)), a.w, injSp1);
+          injSp2 = fma(float(bitfieldExtract(int(w2), 24, 8)), a.w, injSp2);
+          injSp3 = fma(float(bitfieldExtract(int(w3), 24, 8)), a.w, injSp3);
+        }
+      }
+    }
     if (totalOut > 0u && any(isOut)) {
       uint cbase = qidx * 4u;
       if (isOut.x) { uint sl = atomicAdd(slots, 1u); ocol[sl] = cbase + 0u; oval[sl] = a.x; }
@@ -184,15 +226,42 @@ void main() {
     }
   }
 
-  if (totalOut == 0u) {
-    if (tid == 0u) {
-      F32(base).v[0] = lscl;
-      U32(base).v[1] = 0u;
+  if (p.nextInjW != 0u) {
+    float f0 = float(subgroupAdd(injAcc0)) * lscl + subgroupAdd(injSp0);
+    float f1 = float(subgroupAdd(injAcc1)) * lscl + subgroupAdd(injSp1);
+    float f2 = float(subgroupAdd(injAcc2)) * lscl + subgroupAdd(injSp2);
+    float f3 = float(subgroupAdd(injAcc3)) * lscl + subgroupAdd(injSp3);
+    if (subgroupElect()) {
+      red[0][sg] = f0;
+      red[1][sg] = f1;
+      red[2][sg] = f2;
+      red[3][sg] = f3;
     }
+  }
+
+  if (totalOut == 0u && p.nextInjW == 0u) {
+    if (tid == 0u) V2U(base).v[0] = uvec2(floatBitsToUint(lscl), 0u);
     return;
   }
 
   barrier();
+  if (p.nextInjW != 0u && sg == 0u) {
+    float r0s = subgroupAdd(lane < 16u ? red[0][lane] : 0.0);
+    float r1s = subgroupAdd(lane < 16u ? red[1][lane] : 0.0);
+    float r2s = subgroupAdd(lane < 16u ? red[2][lane] : 0.0);
+    float r3s = subgroupAdd(lane < 16u ? red[3][lane] : 0.0);
+    if (lane == 0u) {
+      F4(p.nextInjOut + uint64_t(t) * 16u).v[0] = vec4(
+          r0s * bf16_at(p.nextInjScale, 0u) * 0.25,
+          r1s * bf16_at(p.nextInjScale, 1u) * 0.25,
+          r2s * bf16_at(p.nextInjScale, 2u) * 0.25,
+          r3s * bf16_at(p.nextInjScale, 3u) * 0.25);
+    }
+  }
+  if (totalOut == 0u) {
+    if (tid == 0u) V2U(base).v[0] = uvec2(floatBitsToUint(lscl), 0u);
+    return;
+  }
   if (tid == 0u) {
     uint n = slots;
     for (uint i = 1u; i < n; ++i) {
@@ -203,8 +272,7 @@ void main() {
       ocol[j] = c;
       oval[j] = a;
     }
-    F32(base).v[0] = lscl;
-    U32(base).v[1] = n;
+    V2U(base).v[0] = uvec2(floatBitsToUint(lscl), n);
     for (uint i = 0u; i < n; ++i) {
       U32(base).v[2u + i] = ocol[i];
       F32(base).v[34u + i] = oval[i];

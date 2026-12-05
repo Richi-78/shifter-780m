@@ -10,6 +10,7 @@
 #include "common.glsl"
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 512) in;
 layout(constant_id = 0) const uint CONV_FP16 = 0;
@@ -142,43 +143,41 @@ void main() {
     barrier();
 
     // --- Phase 2: Y = [K; Q] @ S_0 (unscaled!) via 2 halves of 128x64 ColumnMajor FP16 Sh ---
+    // Register-direct RDNA3 Wave32 pack: S[mi][nj][r] holds (row=2*r+(lane>>4), col=lane&15)
+    // in VGPRs -> shuffleXor(16) pairs adjacent rows and packs FP16 directly to Sh (0 tmpF, 2 barriers vs 6)!
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> Y[2];
     Y[0] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
     Y[1] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
-    for (uint halfS = 0; halfS < 2; ++halfS) {
-      [[unroll]] for (uint mi = 0; mi < 2; ++mi) {
+    {
+      uint sCol = lane & 15u;
+      uint sHalf = lane >> 4;
+      for (uint halfS = 0; halfS < 2; ++halfS) {
         if ((sgR >> 1) == halfS) {
-          uint lsg = sg & 7u;
-          coopMatStore(S[mi][0], tmpF[lsg * 2u + 0u], 0, 16, gl_CooperativeMatrixLayoutColumnMajor);
-          coopMatStore(S[mi][1], tmpF[lsg * 2u + 1u], 0, 16, gl_CooperativeMatrixLayoutColumnMajor);
+          [[unroll]] for (uint mi = 0; mi < 2; ++mi) {
+            uint rHalf = ((sgR & 1u) * 32u + mi * 16u) >> 1;
+            [[unroll]] for (uint nj = 0; nj < 2; ++nj) {
+              uint cIdx = sgC * 32u + nj * 16u + sCol;
+              [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+                float v = S[mi][nj][r];
+                float vo = subgroupShuffleXor(v, 16u);
+                if (sHalf == 0u) Sh[cIdx * SS + rHalf + r] = packHalf2x16(vec2(v, vo));
+              }
+            }
+          }
         }
         barrier();
-        [[unroll]] for (uint e = 0; e < 4; ++e) {
-          uint idx = tid + e * 512u;
-          uint tile = idx >> 7;
-          uint lsg = tile >> 1;
-          uint nj = tile & 1u;
-          uint inT = idx & 127u;
-          uint tc = inT >> 3;
-          uint tr2 = (inT & 7u) << 1;
-          uint rOff = (lsg >> 2) * 32u + mi * 16u;
-          uint cOff = (lsg & 3u) * 32u + nj * 16u;
-          Sh[(cOff + tc) * SS + ((rOff + tr2) >> 1)] =
-              packHalf2x16(vec2(tmpF[tile][tc * 16u + tr2], tmpF[tile][tc * 16u + tr2 + 1u]));
+        [[unroll]] for (uint kk = 0; kk < 4; ++kk) {
+          coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+          coopMatLoad(a, bufA, (sgR * 16u) * HS + (halfS * 4u + kk) * 8u, HS, gl_CooperativeMatrixLayoutRowMajor);
+          coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
+          coopMatLoad(b0, Sh, (sgC * 32u +  0u) * SS + kk * 8u, SS, gl_CooperativeMatrixLayoutColumnMajor);
+          coopMatLoad(b1, Sh, (sgC * 32u + 16u) * SS + kk * 8u, SS, gl_CooperativeMatrixLayoutColumnMajor);
+          Y[0] = coopMatMulAdd(a, b0, Y[0]);
+          Y[1] = coopMatMulAdd(a, b1, Y[1]);
         }
         barrier();
       }
-      [[unroll]] for (uint kk = 0; kk < 4; ++kk) {
-        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
-        coopMatLoad(a, bufA, (sgR * 16u) * HS + (halfS * 4u + kk) * 8u, HS, gl_CooperativeMatrixLayoutRowMajor);
-        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
-        coopMatLoad(b0, Sh, (sgC * 32u +  0u) * SS + kk * 8u, SS, gl_CooperativeMatrixLayoutColumnMajor);
-        coopMatLoad(b1, Sh, (sgC * 32u + 16u) * SS + kk * 8u, SS, gl_CooperativeMatrixLayoutColumnMajor);
-        Y[0] = coopMatMulAdd(a, b0, Y[0]);
-        Y[1] = coopMatMulAdd(a, b1, Y[1]);
-      }
-      barrier();
     }
 
     // --- Phase 3: R = bet * (v - exp2(gam) * (K @ S_0)) using coalesced F4 loads of v ---
@@ -220,27 +219,33 @@ void main() {
     }
     barrier();
 
-    // Warp-specialized Phase 3b:
-    // - Waves 0..3 (tid < 128): Exact FP32 forward substitution in Sh.
+    // --- Phase 3b + 4 (fused): Block-parallel (I + L)^{-1} + 16-wave load-balanced FP32 Delta = A @ R ---
+    // Step 1 (warp-specialized):
+    // - Wave 0 (tid < 16): A00 = (I + L00)^{-1} into tmpF[0] (16x16)
+    // - Wave 1 (32 <= tid < 48): A11 = (I + L11)^{-1} into tmpF[1] (16x16)
     // - Waves 4..11 (128 <= tid < 384): Concurrently decay & transpose K -> K_d^T in bufA[2304..4608)!
     float gEnd = gam[nt - 1u];
-    if (tid < 128u) {
-      uint j = tid;
-      for (uint t = 0; t < nt; ++t) {
-        float a0 = uintBitsToFloat(Sh[t * FS + j]), a1 = 0.0, a2 = 0.0, a3 = 0.0;
-        uint r = 0u;
-        for (; r + 3u < t; r += 4u) {
-          a0 = fma(-Lm[t][r + 0u], uintBitsToFloat(Sh[(r + 0u) * FS + j]), a0);
-          a1 = fma(-Lm[t][r + 1u], uintBitsToFloat(Sh[(r + 1u) * FS + j]), a1);
-          a2 = fma(-Lm[t][r + 2u], uintBitsToFloat(Sh[(r + 2u) * FS + j]), a2);
-          a3 = fma(-Lm[t][r + 3u], uintBitsToFloat(Sh[(r + 3u) * FS + j]), a3);
-        }
-        float acc = (a0 + a1) + (a2 + a3);
-        for (; r < t; ++r)
-          acc = fma(-Lm[t][r], uintBitsToFloat(Sh[r * FS + j]), acc);
-        Sh[t * FS + j] = floatBitsToUint(acc);
+    if (tid < 16u) {
+      uint c = tid;
+      for (uint r = 0u; r < c; ++r) tmpF[0][r * 16u + c] = 0.0;
+      tmpF[0][c * 16u + c] = 1.0;
+      for (uint r = c + 1u; r < 16u; ++r) {
+        float s = 0.0;
+        for (uint k = c; k < r; ++k)
+          s = fma(-Lm[r][k], tmpF[0][k * 16u + c], s);
+        tmpF[0][r * 16u + c] = s;
       }
-    } else if (tid < 384u) {
+    } else if (tid >= 32u && tid < 48u) {
+      uint c = tid - 32u;
+      for (uint r = 0u; r < c; ++r) tmpF[1][r * 16u + c] = 0.0;
+      tmpF[1][c * 16u + c] = 1.0;
+      for (uint r = c + 1u; r < 16u; ++r) {
+        float s = 0.0;
+        for (uint k = c; k < r; ++k)
+          s = fma(-Lm[16u + r][16u + k], tmpF[1][k * 16u + c], s);
+        tmpF[1][r * 16u + c] = s;
+      }
+    } else if (tid >= 128u && tid < 384u) {
       uint ktid = tid - 128u;
       uint col2 = ktid & 63u;
       uint tg = ktid >> 6; // 0..3 (8 consecutive time steps per thread)
@@ -258,17 +263,71 @@ void main() {
     }
     barrier();
 
-    // --- Phase 4: Pack Delta (Sh -> ColumnMajor Delta^T in bufA[0..2304)) ---
-    {
-      uint col = tid & 127u;
-      uint tg = tid >> 7; // 0..3 (8 consecutive time steps per thread)
-      uint tBase = tg * 8u;
-      uint dst = col * DS + tg * 4u;
-      [[unroll]] for (uint u = 0u; u < 4u; ++u) {
+    // Step 2a (warp-specialized):
+    // - Waves 0..7 (tid < 256): T = L10 @ A00 -> tmpF[2]
+    // - Waves 8..15 (tid >= 256): Pack FP32 R (Sh) -> ColumnMajor FP16 R^T in bufA[0..2304)!
+    if (tid < 256u) {
+      uint r = tid >> 4, c = tid & 15u;
+      float tSum = 0.0;
+      for (uint k = c; k < 16u; ++k)
+        tSum = fma(Lm[16u + r][k], tmpF[0][k * 16u + c], tSum);
+      tmpF[2][r * 16u + c] = tSum;
+    } else {
+      uint rtid = tid - 256u;
+      uint col = rtid & 127u;
+      uint halfT = rtid >> 7; // 0..1 (16 time steps per thread)
+      uint tBase = halfT * 16u;
+      uint dst = col * DS + halfT * 8u;
+      [[unroll]] for (uint u = 0u; u < 8u; ++u) {
         uint tA = tBase + u * 2u;
-        float dA = uintBitsToFloat(Sh[tA * FS + col]);
-        float dB = uintBitsToFloat(Sh[(tA + 1u) * FS + col]);
-        bufA[dst + u] = packHalf2x16(vec2(dA, dB));
+        bufA[dst + u] = packHalf2x16(vec2(uintBitsToFloat(Sh[tA * FS + col]),
+                                          uintBitsToFloat(Sh[(tA + 1u) * FS + col])));
+      }
+    }
+    barrier();
+
+    // Step 2b (Waves 0..7): A10 = -A11 @ T, and pack full 32x32 A into RowMajor FP16 Sh[0..32*MS)!
+    if (tid < 256u) {
+      uint r = tid >> 4, c = tid & 15u;
+      float a10 = 0.0;
+      for (uint k = 0u; k <= r; ++k)
+        a10 = fma(-tmpF[1][r * 16u + k], tmpF[2][k * 16u + c], a10);
+      float a00 = tmpF[0][r * 16u + c];
+      float a11 = tmpF[1][r * 16u + c];
+      float a00o = subgroupShuffleXor(a00, 1u);
+      float a10o = subgroupShuffleXor(a10, 1u);
+      float a11o = subgroupShuffleXor(a11, 1u);
+      if ((c & 1u) == 0u) {
+        Sh[r * MS + (c >> 1)] = packHalf2x16(vec2(a00, a00o));
+        Sh[r * MS + 8u + (c >> 1)] = 0u;
+        Sh[(16u + r) * MS + (c >> 1)] = packHalf2x16(vec2(a10, a10o));
+        Sh[(16u + r) * MS + 8u + (c >> 1)] = packHalf2x16(vec2(a11, a11o));
+      }
+    }
+    barrier();
+
+    // Step 3 (ALL 16 waves): WMMA Delta = A @ R (only 2 WMMAs/wave!), then register-direct pack -> bufA!
+    {
+      uint dR = (sg >> 3) * 16u;
+      uint dC = (sg & 7u) * 16u;
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> D =
+          coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+      [[unroll]] for (uint kk = 0; kk < 2; ++kk) {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma;
+        coopMatLoad(ma, Sh, dR * MS + kk * 8u, MS, gl_CooperativeMatrixLayoutRowMajor);
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> rb;
+        coopMatLoad(rb, bufA, dC * DS + kk * 8u, DS, gl_CooperativeMatrixLayoutColumnMajor);
+        D = coopMatMulAdd(ma, rb, D);
+      }
+      barrier();
+      uint sCol = lane & 15u;
+      uint sHalf = lane >> 4;
+      uint dstCol = dC + sCol;
+      uint rHalf = dR >> 1;
+      [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+        float v = D[r];
+        float vo = subgroupShuffleXor(v, 16u);
+        if (sHalf == 0u) bufA[dstCol * DS + rHalf + r] = packHalf2x16(vec2(v, vo));
       }
     }
     barrier();
