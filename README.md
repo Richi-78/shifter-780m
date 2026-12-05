@@ -17,7 +17,7 @@ Headlined by **[Qwen4-35B-A3B](https://huggingface.co/chrisjaustin/Qwen4-35B-A3B
 
 Zen 4 laptops and mini-PCs with a Radeon 780M iGPU and unified DDR5 memory can comfortably hold 35B MoE models, but generic Vulkan backends leave huge prompt-processing speed on the table when reading large codebases or multi-turn chats.
 
-`shifter-780m` combines **Shifter integer quantization** with hand-tuned **RDNA3 cooperative-matrix Vulkan shaders**, reaching **~950 tok/s prefill on Qwen4** and **1,205 tok/s prefill on Qwen3.6** (`2.8–3.4×` faster than `llama.cpp` Vulkan on the exact same machine), plus lossless speculative decoding for **34–55 tok/s generation**:
+`shifter-780m` combines **Shifter integer quantization** with hand-tuned **RDNA3 cooperative-matrix Vulkan shaders** (including FA3/FA4-style pipelined transposed FlashAttention, LPT causal scheduling, bank-conflict-free in-register `V` transposes, and WMMA ViT FlashAttention), reaching **~924–950+ tok/s prefill on Qwen4** and **1,205 tok/s prefill on Qwen3.6** (`2.8–3.4×` faster than `llama.cpp` Vulkan on the exact same machine), plus lossless speculative decoding for **34–55 tok/s generation**:
 
 | Model | Hugging Face Repo | Prefill (`4K–8K`) | Decode (1-tok) | Decode (Speculative) | Memory | Details |
 |---|---|---:|---:|---:|---|---|

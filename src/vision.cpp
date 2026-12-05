@@ -563,7 +563,7 @@ void VisionModel::encode_rgb_u8(const uint8_t *rgb, uint32_t width, uint32_t hei
     gpu_.barrier();
 
     VitAttnPush at{R("q"), R("k"), R("v"), R("attn_o"), nPatches, heads_, headDim_, attnScale};
-    gpu_.dispatch(pipe_["attn"], at, (nPatches + 3u) / 4u, heads_);
+    gpu_.dispatch(pipe_["attn"], at, (nPatches + 63u) / 64u, heads_);
     gpu_.barrier();
 
     gemm(pfx + "attn_out.weight", R("attn_o"), R("x"), nPatches, pfx + "attn_out.bias", R("x"));

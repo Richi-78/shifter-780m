@@ -21,10 +21,13 @@ shared uvec4 sQ[16 * RS]; //  4,352 B (1 head of 16 query tokens at a time) -> 2
 void main() {
   uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
   uint p0 = gl_WorkGroupID.x * 64u;
-  uint tok0 = gl_WorkGroupID.y * 16u;
+  // FA4 LPT causal scheduling: deepest token tiles first; skip strictly-future pool tiles!
+  uint tok0 = (gl_NumWorkGroups.y - 1u - gl_WorkGroupID.y) * 16u;
   if (tok0 >= p.bt || p0 >= p.maxRealPools) return;
   uint rowsT = min(16u, p.bt - tok0);
-  uint rowsP = min(64u, p.maxRealPools - p0);
+  uint tileMaxPools = (p.pos0 + tok0 + rowsT) >> 2;
+  if (p0 >= tileMaxPools) return;
+  uint rowsP = min(64u, tileMaxPools - p0);
 
   // Load 64 pooledK rows (64 x 16 uvec4 = 1024 uvec4 -> 8 uvec4/thread)
   V4 PK = V4(p.pooledK);

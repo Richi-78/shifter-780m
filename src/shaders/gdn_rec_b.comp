@@ -24,12 +24,14 @@ layout(push_constant, scalar) uniform P {
 
 const uint B = 32u;
 const uint HS = 66u;   // 132 halfs = 66 uints (264 B: conflict-free ds_load_b64)
+const uint SS = 34u;   // 68 halfs = 34 uints (136 B: conflict-free ColumnMajor S_0^T)
+const uint DS = 18u;   // 36 halfs = 18 uints (72 B: conflict-free K_d^T / Delta^T)
 const uint MS = 18u;   // 36 halfs = 18 uints (72 B: conflict-free ds_load_b64)
-const uint FS = 130u;  // 130 floats (conflict-free FP32 access in bufA)
+const uint FS = 130u;  // 130 floats (conflict-free FP32 access in Sh)
 const float LOG2E = 1.4426950408889634;
 
-shared uint Sh[64u * HS];     // 16,896 B: 64x128 FP16 half of S_0
-shared uint bufA[64u * HS];   // 16,896 B: [K_h; Q_h] / FP32 R&Delta / [Delta_h; K_d]
+shared uint Sh[128u * SS];       // 17,408 B: 128x64 ColumnMajor FP16 S_0 / FP32 R&Delta (4160)
+shared uint bufA[2u * 128u * DS];// 18,432 B: [K_h; Q_h] (4224) / [Delta^T (2304); K_d^T (2304)]
 shared float tmpF[16][256];   // 16,384 B: 16 x (16x16 FP32) staging (1 tile/wave)
 shared float Lm[32][33];      //  4,224 B: strictly lower-triangular L (FP32)
 shared uint Mm[32u * MS];     //  2,304 B: lower-triangular M (packed FP16 pairs)
@@ -139,7 +141,7 @@ void main() {
     }
     barrier();
 
-    // --- Phase 2: Y = [K; Q] @ S_0 (unscaled!) via 2 halves of 64x128 FP16 Sh ---
+    // --- Phase 2: Y = [K; Q] @ S_0 (unscaled!) via 2 halves of 128x64 ColumnMajor FP16 Sh ---
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> Y[2];
     Y[0] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
     Y[1] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
@@ -148,8 +150,8 @@ void main() {
       [[unroll]] for (uint mi = 0; mi < 2; ++mi) {
         if ((sgR >> 1) == halfS) {
           uint lsg = sg & 7u;
-          coopMatStore(S[mi][0], tmpF[lsg * 2u + 0u], 0, 16, gl_CooperativeMatrixLayoutRowMajor);
-          coopMatStore(S[mi][1], tmpF[lsg * 2u + 1u], 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatStore(S[mi][0], tmpF[lsg * 2u + 0u], 0, 16, gl_CooperativeMatrixLayoutColumnMajor);
+          coopMatStore(S[mi][1], tmpF[lsg * 2u + 1u], 0, 16, gl_CooperativeMatrixLayoutColumnMajor);
         }
         barrier();
         [[unroll]] for (uint e = 0; e < 4; ++e) {
@@ -158,12 +160,12 @@ void main() {
           uint lsg = tile >> 1;
           uint nj = tile & 1u;
           uint inT = idx & 127u;
-          uint tr = inT >> 3;
-          uint tc2 = (inT & 7u) << 1;
+          uint tc = inT >> 3;
+          uint tr2 = (inT & 7u) << 1;
           uint rOff = (lsg >> 2) * 32u + mi * 16u;
           uint cOff = (lsg & 3u) * 32u + nj * 16u;
-          Sh[(rOff + tr) * HS + ((cOff + tc2) >> 1)] =
-              packHalf2x16(vec2(tmpF[tile][tr * 16u + tc2], tmpF[tile][tr * 16u + tc2 + 1u]));
+          Sh[(cOff + tc) * SS + ((rOff + tr2) >> 1)] =
+              packHalf2x16(vec2(tmpF[tile][tc * 16u + tr2], tmpF[tile][tc * 16u + tr2 + 1u]));
         }
         barrier();
       }
@@ -171,8 +173,8 @@ void main() {
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
         coopMatLoad(a, bufA, (sgR * 16u) * HS + (halfS * 4u + kk) * 8u, HS, gl_CooperativeMatrixLayoutRowMajor);
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
-        coopMatLoad(b0, Sh, (kk * 16u) * HS + sgC * 16u,      HS, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(b1, Sh, (kk * 16u) * HS + sgC * 16u + 8u, HS, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b0, Sh, (sgC * 32u +  0u) * SS + kk * 8u, SS, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(b1, Sh, (sgC * 32u + 16u) * SS + kk * 8u, SS, gl_CooperativeMatrixLayoutColumnMajor);
         Y[0] = coopMatMulAdd(a, b0, Y[0]);
         Y[1] = coopMatMulAdd(a, b1, Y[1]);
       }
@@ -218,7 +220,10 @@ void main() {
     }
     barrier();
 
-    // Exact FP32 forward substitution with 4-way unrolled inner loop (zero barriers).
+    // Warp-specialized Phase 3b:
+    // - Waves 0..3 (tid < 128): Exact FP32 forward substitution in Sh.
+    // - Waves 4..11 (128 <= tid < 384): Concurrently decay & transpose K -> K_d^T in bufA[2304..4608)!
+    float gEnd = gam[nt - 1u];
     if (tid < 128u) {
       uint j = tid;
       for (uint t = 0; t < nt; ++t) {
@@ -235,38 +240,40 @@ void main() {
           acc = fma(-Lm[t][r], uintBitsToFloat(Sh[r * FS + j]), acc);
         Sh[t * FS + j] = floatBitsToUint(acc);
       }
+    } else if (tid < 384u) {
+      uint ktid = tid - 128u;
+      uint col2 = ktid & 63u;
+      uint tg = ktid >> 6; // 0..3 (8 consecutive time steps per thread)
+      uint tBase = tg * 8u;
+      uint dst0 = 2304u + (col2 * 2u + 0u) * DS + tg * 4u;
+      uint dst1 = 2304u + (col2 * 2u + 1u) * DS + tg * 4u;
+      [[unroll]] for (uint u = 0u; u < 4u; ++u) {
+        uint tA = tBase + u * 2u;
+        uint tB = tA + 1u;
+        vec2 kA = (tA < nt) ? (unpackHalf2x16(bufA[tA * HS + col2]) * exp2(gEnd - gam[tA])) : vec2(0.0);
+        vec2 kB = (tB < nt) ? (unpackHalf2x16(bufA[tB * HS + col2]) * exp2(gEnd - gam[tB])) : vec2(0.0);
+        bufA[dst0 + u] = packHalf2x16(vec2(kA.x, kB.x));
+        bufA[dst1 + u] = packHalf2x16(vec2(kA.y, kB.y));
+      }
     }
     barrier();
 
-    // --- Phase 4: Pack Delta (Sh -> bufA[32..64*HS)) and decay K in-place (bufA[0..32*HS)) ---
-    // Zero global memory K reload and one fewer barrier!
-    float gEnd = gam[nt - 1u];
-    [[unroll]] for (uint step = 0; step < 2; ++step) {
-      uint r = r0 + step * 16u;
-      uint col = c4 * 4u;
-      float d0 = uintBitsToFloat(Sh[r * FS + col + 0u]);
-      float d1 = uintBitsToFloat(Sh[r * FS + col + 1u]);
-      float d2 = uintBitsToFloat(Sh[r * FS + col + 2u]);
-      float d3 = uintBitsToFloat(Sh[r * FS + col + 3u]);
-      bufA[(32u + r) * HS + c4 * 2u + 0u] = packHalf2x16(vec2(d0, d1));
-      bufA[(32u + r) * HS + c4 * 2u + 1u] = packHalf2x16(vec2(d2, d3));
-      if (r < nt) {
-        float dec = exp2(gEnd - gam[r]);
-        vec2 k01 = unpackHalf2x16(bufA[r * HS + c4 * 2u + 0u]) * dec;
-        vec2 k23 = unpackHalf2x16(bufA[r * HS + c4 * 2u + 1u]) * dec;
-        bufA[r * HS + c4 * 2u + 0u] = packHalf2x16(k01);
-        bufA[r * HS + c4 * 2u + 1u] = packHalf2x16(k23);
+    // --- Phase 4: Pack Delta (Sh -> ColumnMajor Delta^T in bufA[0..2304)) ---
+    {
+      uint col = tid & 127u;
+      uint tg = tid >> 7; // 0..3 (8 consecutive time steps per thread)
+      uint tBase = tg * 8u;
+      uint dst = col * DS + tg * 4u;
+      [[unroll]] for (uint u = 0u; u < 4u; ++u) {
+        uint tA = tBase + u * 2u;
+        float dA = uintBitsToFloat(Sh[tA * FS + col]);
+        float dB = uintBitsToFloat(Sh[(tA + 1u) * FS + col]);
+        bufA[dst + u] = packHalf2x16(vec2(dA, dB));
       }
     }
     barrier();
 
     // --- Phase 5: Store unscaled Q@S_0, compute M@Delta into fresh Y, combine in Phase 7 ---
-    // Wait: Q@S_0 needs per-row exp2(gam[b]) BEFORE adding M@Delta!
-    // Store Q@S_0 (waves 8..15) into Sh (free now!) as FP32? No, tmpF[0..15] is free right now!
-    // Even cleaner: compute M@Delta in fresh Z[2], store Q@S_0 to tmpF, add in Phase 7!
-    // Wait: we only need Z[2] (16 VGPRs), and tmpF[0..15] holds Q@S_0 while we store Z to Sh!
-    // Or simpler: store Q@S_0 to tmpF, scale in Phase 7! Wait - we need both Q@S_0 and M@Delta
-    // in Phase 7: store Q@S_0 into Sh (reinterpret uint via floatBitsToUint: 32*130 = 4160 uints <= 4224)!
     if (sg >= 8u) {
       uint lsg = sg - 8u;
       coopMatStore(Y[0], tmpF[lsg * 2u + 0u], 0, 16, gl_CooperativeMatrixLayoutRowMajor);
@@ -278,25 +285,25 @@ void main() {
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma;
         coopMatLoad(ma, Mm, mmRow * MS + kk * 8u, MS, gl_CooperativeMatrixLayoutRowMajor);
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> db0, db1;
-        coopMatLoad(db0, bufA, (32u + kk * 16u) * HS + sgC * 16u,      HS, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(db1, bufA, (32u + kk * 16u) * HS + sgC * 16u + 8u, HS, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(db0, bufA, (sgC * 32u +  0u) * DS + kk * 8u, DS, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(db1, bufA, (sgC * 32u + 16u) * DS + kk * 8u, DS, gl_CooperativeMatrixLayoutColumnMajor);
         Y[0] = coopMatMulAdd(ma, db0, Y[0]);
         Y[1] = coopMatMulAdd(ma, db1, Y[1]);
       }
     }
 
-    // --- Phase 6: S = exp2(gEnd) * S + K_d^T @ Delta (all 16 waves) ---
+    // --- Phase 6: S = exp2(gEnd) * S + K_d^T @ Delta (all 16 waves, 100% ds_load_b64!) ---
     {
       float gChunk = exp2(gEnd);
       S[0][0] *= gChunk; S[0][1] *= gChunk;
       S[1][0] *= gChunk; S[1][1] *= gChunk;
       [[unroll]] for (uint kk = 0; kk < 2; ++kk) {
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ka0, ka1;
-        coopMatLoad(ka0, bufA, (kk * 16u) * HS + sgR * 16u,      HS, gl_CooperativeMatrixLayoutColumnMajor);
-        coopMatLoad(ka1, bufA, (kk * 16u) * HS + sgR * 16u + 8u, HS, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(ka0, bufA, 2304u + (sgR * 32u +  0u) * DS + kk * 8u, DS, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(ka1, bufA, 2304u + (sgR * 32u + 16u) * DS + kk * 8u, DS, gl_CooperativeMatrixLayoutRowMajor);
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> db0, db1;
-        coopMatLoad(db0, bufA, (32u + kk * 16u) * HS + sgC * 16u,      HS, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(db1, bufA, (32u + kk * 16u) * HS + sgC * 16u + 8u, HS, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(db0, bufA,         (sgC * 32u +  0u) * DS + kk * 8u, DS, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(db1, bufA,         (sgC * 32u + 16u) * DS + kk * 8u, DS, gl_CooperativeMatrixLayoutColumnMajor);
         S[0][0] = coopMatMulAdd(ka0, db0, S[0][0]);
         S[0][1] = coopMatMulAdd(ka0, db1, S[0][1]);
         S[1][0] = coopMatMulAdd(ka1, db0, S[1][0]);

@@ -23,13 +23,18 @@ layout(push_constant, scalar) uniform P {
   uint kbPer, pad_;
 } p;
 
-const uint RS = 33;
-shared uvec4 KV[64 * RS];   // 33,792 B (shared between K and V)
-shared uvec4 Ps[8][128];    // 16,384 B ([8 waves][64 keys * 2 uvec4]) -> 50,176 B total
+const uint RS2 = 65u; // K row stride: 256 halfs (64 uvec2) + 1 uvec2 pad (130 dwords, 0-way conflict)
+const uint VS2 = 17u; // V^T row stride: 64 halfs (16 uvec2) + 1 uvec2 pad (34 dwords, 0-way conflict)
+const uint PS2 = 5u;  // P^T col stride: 16 halfs (4 uvec2) + 1 uvec2 pad (10 dwords, 0-way conflict)
+const uint PB2 = 16u * PS2; // 80 uvec2 per 16-key block
+shared uvec2 KV[256u * VS2];   // 34,816 B (K[64*65=4160] or V^T[256*17=4352] or epilogue O)
+shared uvec2 Ps[8u][4u * PB2]; // 20,480 B -> 55,296 B total
 
 void main() {
   uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID, tid = gl_LocalInvocationID.x;
-  uint tok0 = gl_WorkGroupID.x * 16u, kvh = gl_WorkGroupID.y;
+  // FA4 LPT causal scheduling: longest causal query tiles launch first, shortest last.
+  uint gx = gl_NumWorkGroups.x - 1u - gl_WorkGroupID.x;
+  uint tok0 = gx * 16u, kvh = gl_WorkGroupID.y;
   uint h = kvh * (p.nh / p.nkv) + sg;
   uint rows = min(16u, p.T - tok0);
   uint firstPos = p.pos0 + tok0;
@@ -53,8 +58,6 @@ void main() {
   bool qr_ok = q_local < rows;
   uint qpos = firstPos + min(q_local, rows - 1u);
   const float scale = (1.0 / 16.0) * 1.4426950408889634;
-  uint p_col_v4 = q_local >> 3;
-  bool is_p_writer = (q_local & 7u) == 0u;
 
   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o[16];
   [[unroll]] for (uint d = 0; d < 16u; ++d)
@@ -63,14 +66,50 @@ void main() {
 
   uint srow = tid >> 5;   // 0..7
   uint scol = tid & 31u;  // 0..31
+  uint k_grp = lane >> 2; // 0..7 (8 groups of 8 consecutive keys for V transpose)
+  uint d_sub = lane & 3u; // 0..3 (4 uvec4 = 64 B = 1 cache line per key row)
+  uint vCol4 = sg * 4u + d_sub;
+  uint vDimBase = sg * 32u + d_sub * 8u;
+  bool vFlip = (d_sub & 1u) != 0u;
   uint maxRow = lastPos;
+
+  // Branchless FA3-style software prefetch: preload first K block before loop.
+  uint kBase0 = kbStart * 64u;
+  uvec4 nk0, nk1, nk2, nk3, nk4, nk5, nk6, nk7;
+  if (kbStart < nkb) {
+    nk0 = K.v[min(kBase0 +  0u + srow, maxRow) * 32u + scol];
+    nk1 = K.v[min(kBase0 +  8u + srow, maxRow) * 32u + scol];
+    nk2 = K.v[min(kBase0 + 16u + srow, maxRow) * 32u + scol];
+    nk3 = K.v[min(kBase0 + 24u + srow, maxRow) * 32u + scol];
+    nk4 = K.v[min(kBase0 + 32u + srow, maxRow) * 32u + scol];
+    nk5 = K.v[min(kBase0 + 40u + srow, maxRow) * 32u + scol];
+    nk6 = K.v[min(kBase0 + 48u + srow, maxRow) * 32u + scol];
+    nk7 = K.v[min(kBase0 + 56u + srow, maxRow) * 32u + scol];
+  }
 
   for (uint kb = kbStart; kb < nkb; ++kb) {
     uint kbBase = kb * 64u;
-    // Load 64 K rows (8 rows/thread) directly into KV LDS.
-    [[unroll]] for (uint u = 0; u < 8u; ++u)
-      KV[(u * 8u + srow) * RS + scol] = K.v[min(kbBase + u * 8u + srow, maxRow) * 32u + scol];
+    // Store prefetched 64 K rows into bank-conflict-free KV LDS (RS2 = 65 uvec2).
+    KV[( 0u + srow) * RS2 + scol * 2u] = nk0.xy; KV[( 0u + srow) * RS2 + scol * 2u + 1u] = nk0.zw;
+    KV[( 8u + srow) * RS2 + scol * 2u] = nk1.xy; KV[( 8u + srow) * RS2 + scol * 2u + 1u] = nk1.zw;
+    KV[(16u + srow) * RS2 + scol * 2u] = nk2.xy; KV[(16u + srow) * RS2 + scol * 2u + 1u] = nk2.zw;
+    KV[(24u + srow) * RS2 + scol * 2u] = nk3.xy; KV[(24u + srow) * RS2 + scol * 2u + 1u] = nk3.zw;
+    KV[(32u + srow) * RS2 + scol * 2u] = nk4.xy; KV[(32u + srow) * RS2 + scol * 2u + 1u] = nk4.zw;
+    KV[(40u + srow) * RS2 + scol * 2u] = nk5.xy; KV[(40u + srow) * RS2 + scol * 2u + 1u] = nk5.zw;
+    KV[(48u + srow) * RS2 + scol * 2u] = nk6.xy; KV[(48u + srow) * RS2 + scol * 2u + 1u] = nk6.zw;
+    KV[(56u + srow) * RS2 + scol * 2u] = nk7.xy; KV[(56u + srow) * RS2 + scol * 2u + 1u] = nk7.zw;
     barrier();
+
+    // Overlap V global loads with all 64 S^T WMMAs!
+    uint vkBase = kbBase + k_grp * 8u;
+    uvec4 vr0 = V.v[min(vkBase + 0u, maxRow) * 32u + vCol4];
+    uvec4 vr1 = V.v[min(vkBase + 1u, maxRow) * 32u + vCol4];
+    uvec4 vr2 = V.v[min(vkBase + 2u, maxRow) * 32u + vCol4];
+    uvec4 vr3 = V.v[min(vkBase + 3u, maxRow) * 32u + vCol4];
+    uvec4 vr4 = V.v[min(vkBase + 4u, maxRow) * 32u + vCol4];
+    uvec4 vr5 = V.v[min(vkBase + 5u, maxRow) * 32u + vCol4];
+    uvec4 vr6 = V.v[min(vkBase + 6u, maxRow) * 32u + vCol4];
+    uvec4 vr7 = V.v[min(vkBase + 7u, maxRow) * 32u + vCol4];
 
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s0 =
         coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
@@ -84,22 +123,17 @@ void main() {
       coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bq;
       coopMatLoad(bq, Q4.v, qBase4 + k * 2u, qStride4, gl_CooperativeMatrixLayoutColumnMajor);
       coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ak0, ak1, ak2, ak3;
-      coopMatLoad(ak0, KV, k * 2u, RS, gl_CooperativeMatrixLayoutRowMajor);
-      coopMatLoad(ak1, KV, 16u * RS + k * 2u, RS, gl_CooperativeMatrixLayoutRowMajor);
-      coopMatLoad(ak2, KV, 32u * RS + k * 2u, RS, gl_CooperativeMatrixLayoutRowMajor);
-      coopMatLoad(ak3, KV, 48u * RS + k * 2u, RS, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(ak0, KV, k * 4u, RS2, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(ak1, KV, 16u * RS2 + k * 4u, RS2, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(ak2, KV, 32u * RS2 + k * 4u, RS2, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(ak3, KV, 48u * RS2 + k * 4u, RS2, gl_CooperativeMatrixLayoutRowMajor);
       s0 = coopMatMulAdd(ak0, bq, s0);
       s1 = coopMatMulAdd(ak1, bq, s1);
       s2 = coopMatMulAdd(ak2, bq, s2);
       s3 = coopMatMulAdd(ak3, bq, s3);
     }
 
-    // Done reading K; load 64 V rows into KV LDS!
-    barrier();
-    [[unroll]] for (uint u = 0; u < 8u; ++u)
-      KV[(u * 8u + srow) * RS + scol] = V.v[min(kbBase + u * 8u + srow, maxRow) * 32u + scol];
-
-    // Online softmax while V loads are in flight!
+    // Online softmax while V global loads complete; pack P^T in ColumnMajor (PS2 = 5)!
     float mx = -1e30;
     if (kb < nFull) {
       [[unroll]] for (uint r = 0; r < 8u; ++r) {
@@ -122,6 +156,7 @@ void main() {
     float mn = max(m, mx);
     float alpha = (m <= -1e29 || mn <= -1e29) ? 0.0 : exp2(m - mn);
     float rs = 0.0;
+    uint pk0[8], pk1[8], pk2[8], pk3[8];
     if (kb < nFull) {
       [[unroll]] for (uint r = 0; r < 8u; ++r) {
         float p0 = exp2(s0[r] - mn);
@@ -129,18 +164,10 @@ void main() {
         float p2 = exp2(s2[r] - mn);
         float p3 = exp2(s3[r] - mn);
         rs += (p0 + p1) + (p2 + p3);
-        uint w0 = packHalf2x16(vec2(p0, subgroupShuffleXor(p0, 1)));
-        uint w1 = subgroupShuffleXor(w0, 2), w2 = subgroupShuffleXor(w0, 4), w3 = subgroupShuffleXor(w1, 4);
-        if (is_p_writer) Ps[sg][(halfId + r * 2u) * 2u + p_col_v4] = uvec4(w0, w1, w2, w3);
-        w0 = packHalf2x16(vec2(p1, subgroupShuffleXor(p1, 1)));
-        w1 = subgroupShuffleXor(w0, 2); w2 = subgroupShuffleXor(w0, 4); w3 = subgroupShuffleXor(w1, 4);
-        if (is_p_writer) Ps[sg][(16u + halfId + r * 2u) * 2u + p_col_v4] = uvec4(w0, w1, w2, w3);
-        w0 = packHalf2x16(vec2(p2, subgroupShuffleXor(p2, 1)));
-        w1 = subgroupShuffleXor(w0, 2); w2 = subgroupShuffleXor(w0, 4); w3 = subgroupShuffleXor(w1, 4);
-        if (is_p_writer) Ps[sg][(32u + halfId + r * 2u) * 2u + p_col_v4] = uvec4(w0, w1, w2, w3);
-        w0 = packHalf2x16(vec2(p3, subgroupShuffleXor(p3, 1)));
-        w1 = subgroupShuffleXor(w0, 2); w2 = subgroupShuffleXor(w0, 4); w3 = subgroupShuffleXor(w1, 4);
-        if (is_p_writer) Ps[sg][(48u + halfId + r * 2u) * 2u + p_col_v4] = uvec4(w0, w1, w2, w3);
+        pk0[r] = packHalf2x16(vec2(p0, subgroupShuffleXor(p0, 16)));
+        pk1[r] = packHalf2x16(vec2(p1, subgroupShuffleXor(p1, 16)));
+        pk2[r] = packHalf2x16(vec2(p2, subgroupShuffleXor(p2, 16)));
+        pk3[r] = packHalf2x16(vec2(p3, subgroupShuffleXor(p3, 16)));
       }
     } else {
       [[unroll]] for (uint r = 0; r < 8u; ++r) {
@@ -149,19 +176,30 @@ void main() {
         float p2 = (s2[r] <= -1e29) ? 0.0 : exp2(s2[r] - mn);
         float p3 = (s3[r] <= -1e29) ? 0.0 : exp2(s3[r] - mn);
         rs += (p0 + p1) + (p2 + p3);
-        uint w0 = packHalf2x16(vec2(p0, subgroupShuffleXor(p0, 1)));
-        uint w1 = subgroupShuffleXor(w0, 2), w2 = subgroupShuffleXor(w0, 4), w3 = subgroupShuffleXor(w1, 4);
-        if (is_p_writer) Ps[sg][(halfId + r * 2u) * 2u + p_col_v4] = uvec4(w0, w1, w2, w3);
-        w0 = packHalf2x16(vec2(p1, subgroupShuffleXor(p1, 1)));
-        w1 = subgroupShuffleXor(w0, 2); w2 = subgroupShuffleXor(w0, 4); w3 = subgroupShuffleXor(w1, 4);
-        if (is_p_writer) Ps[sg][(16u + halfId + r * 2u) * 2u + p_col_v4] = uvec4(w0, w1, w2, w3);
-        w0 = packHalf2x16(vec2(p2, subgroupShuffleXor(p2, 1)));
-        w1 = subgroupShuffleXor(w0, 2); w2 = subgroupShuffleXor(w0, 4); w3 = subgroupShuffleXor(w1, 4);
-        if (is_p_writer) Ps[sg][(32u + halfId + r * 2u) * 2u + p_col_v4] = uvec4(w0, w1, w2, w3);
-        w0 = packHalf2x16(vec2(p3, subgroupShuffleXor(p3, 1)));
-        w1 = subgroupShuffleXor(w0, 2); w2 = subgroupShuffleXor(w0, 4); w3 = subgroupShuffleXor(w1, 4);
-        if (is_p_writer) Ps[sg][(48u + halfId + r * 2u) * 2u + p_col_v4] = uvec4(w0, w1, w2, w3);
+        pk0[r] = packHalf2x16(vec2(p0, subgroupShuffleXor(p0, 16)));
+        pk1[r] = packHalf2x16(vec2(p1, subgroupShuffleXor(p1, 16)));
+        pk2[r] = packHalf2x16(vec2(p2, subgroupShuffleXor(p2, 16)));
+        pk3[r] = packHalf2x16(vec2(p3, subgroupShuffleXor(p3, 16)));
       }
+    }
+    if (halfId == 0u) {
+      uint pb = q_local * PS2;
+      Ps[sg][0u * PB2 + pb + 0u] = uvec2(pk0[0], pk0[1]);
+      Ps[sg][0u * PB2 + pb + 1u] = uvec2(pk0[2], pk0[3]);
+      Ps[sg][0u * PB2 + pb + 2u] = uvec2(pk0[4], pk0[5]);
+      Ps[sg][0u * PB2 + pb + 3u] = uvec2(pk0[6], pk0[7]);
+      Ps[sg][1u * PB2 + pb + 0u] = uvec2(pk1[0], pk1[1]);
+      Ps[sg][1u * PB2 + pb + 1u] = uvec2(pk1[2], pk1[3]);
+      Ps[sg][1u * PB2 + pb + 2u] = uvec2(pk1[4], pk1[5]);
+      Ps[sg][1u * PB2 + pb + 3u] = uvec2(pk1[6], pk1[7]);
+      Ps[sg][2u * PB2 + pb + 0u] = uvec2(pk2[0], pk2[1]);
+      Ps[sg][2u * PB2 + pb + 1u] = uvec2(pk2[2], pk2[3]);
+      Ps[sg][2u * PB2 + pb + 2u] = uvec2(pk2[4], pk2[5]);
+      Ps[sg][2u * PB2 + pb + 3u] = uvec2(pk2[6], pk2[7]);
+      Ps[sg][3u * PB2 + pb + 0u] = uvec2(pk3[0], pk3[1]);
+      Ps[sg][3u * PB2 + pb + 1u] = uvec2(pk3[2], pk3[3]);
+      Ps[sg][3u * PB2 + pb + 2u] = uvec2(pk3[4], pk3[5]);
+      Ps[sg][3u * PB2 + pb + 3u] = uvec2(pk3[6], pk3[7]);
     }
     rs += subgroupShuffleXor(rs, 16);
     l = l * alpha + rs;
@@ -171,19 +209,48 @@ void main() {
         [[unroll]] for (uint r = 0; r < 8u; ++r)
           o[d][r] *= alpha;
     }
+
+    // All waves done reading K; transpose 8x8 V tiles in-register and store V^T row-major!
+    barrier();
+    [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+      uint a0 = vr0[c], a1 = vr1[c], a2 = vr2[c], a3 = vr3[c];
+      uint b0 = vr4[c], b1 = vr5[c], b2 = vr6[c], b3 = vr7[c];
+      uvec2 lo0 = uvec2((a0 & 0xFFFFu) | (a1 << 16), (a2 & 0xFFFFu) | (a3 << 16));
+      uvec2 hi0 = uvec2((a0 >> 16) | (a1 & 0xFFFF0000u), (a2 >> 16) | (a3 & 0xFFFF0000u));
+      uvec2 lo1 = uvec2((b0 & 0xFFFFu) | (b1 << 16), (b2 & 0xFFFFu) | (b3 << 16));
+      uvec2 hi1 = uvec2((b0 >> 16) | (b1 & 0xFFFF0000u), (b2 >> 16) | (b3 & 0xFFFF0000u));
+      uint d0 = vDimBase + c * 2u + (vFlip ? 1u : 0u);
+      uint d1 = vDimBase + c * 2u + (vFlip ? 0u : 1u);
+      KV[d0 * VS2 + k_grp * 2u + 0u] = vFlip ? hi0 : lo0;
+      KV[d1 * VS2 + k_grp * 2u + 0u] = vFlip ? lo0 : hi0;
+      KV[d0 * VS2 + k_grp * 2u + 1u] = vFlip ? hi1 : lo1;
+      KV[d1 * VS2 + k_grp * 2u + 1u] = vFlip ? lo1 : hi1;
+    }
     barrier();
 
+    // Branchless next-K prefetch overlapped with all 64 O^T WMMAs!
+    uint nkbBase = min(kb + 1u, nkb - 1u) * 64u;
+    nk0 = K.v[min(nkbBase +  0u + srow, maxRow) * 32u + scol];
+    nk1 = K.v[min(nkbBase +  8u + srow, maxRow) * 32u + scol];
+    nk2 = K.v[min(nkbBase + 16u + srow, maxRow) * 32u + scol];
+    nk3 = K.v[min(nkbBase + 24u + srow, maxRow) * 32u + scol];
+    nk4 = K.v[min(nkbBase + 32u + srow, maxRow) * 32u + scol];
+    nk5 = K.v[min(nkbBase + 40u + srow, maxRow) * 32u + scol];
+    nk6 = K.v[min(nkbBase + 48u + srow, maxRow) * 32u + scol];
+    nk7 = K.v[min(nkbBase + 56u + srow, maxRow) * 32u + scol];
+
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bp0, bp1, bp2, bp3;
-    coopMatLoad(bp0, Ps[sg], 0u, 2u, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatLoad(bp1, Ps[sg], 32u, 2u, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatLoad(bp2, Ps[sg], 64u, 2u, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatLoad(bp3, Ps[sg], 96u, 2u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(bp0, Ps[sg], 0u * PB2, PS2, gl_CooperativeMatrixLayoutColumnMajor);
+    coopMatLoad(bp1, Ps[sg], 1u * PB2, PS2, gl_CooperativeMatrixLayoutColumnMajor);
+    coopMatLoad(bp2, Ps[sg], 2u * PB2, PS2, gl_CooperativeMatrixLayoutColumnMajor);
+    coopMatLoad(bp3, Ps[sg], 3u * PB2, PS2, gl_CooperativeMatrixLayoutColumnMajor);
     [[unroll]] for (uint d = 0; d < 16u; ++d) {
       coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> av0, av1, av2, av3;
-      coopMatLoad(av0, KV, d * 2u, RS, gl_CooperativeMatrixLayoutColumnMajor);
-      coopMatLoad(av1, KV, 16u * RS + d * 2u, RS, gl_CooperativeMatrixLayoutColumnMajor);
-      coopMatLoad(av2, KV, 32u * RS + d * 2u, RS, gl_CooperativeMatrixLayoutColumnMajor);
-      coopMatLoad(av3, KV, 48u * RS + d * 2u, RS, gl_CooperativeMatrixLayoutColumnMajor);
+      uint rowBase = (d * 16u) * VS2;
+      coopMatLoad(av0, KV, rowBase + 0u,  VS2, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(av1, KV, rowBase + 4u,  VS2, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(av2, KV, rowBase + 8u,  VS2, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(av3, KV, rowBase + 12u, VS2, gl_CooperativeMatrixLayoutRowMajor);
       o[d] = coopMatMulAdd(av0, bp0, o[d]);
       o[d] = coopMatMulAdd(av1, bp1, o[d]);
       o[d] = coopMatMulAdd(av2, bp2, o[d]);
@@ -204,14 +271,15 @@ void main() {
     }
     [[unroll]] for (uint d = 0; d < 16u; ++d) {
       subgroupBarrier();
-      coopMatStore(o[d], KV, sg * 64u, 4u, gl_CooperativeMatrixLayoutColumnMajor);
+      coopMatStore(o[d], KV, sg * 128u, 8u, gl_CooperativeMatrixLayoutColumnMajor);
       subgroupMemoryBarrierShared();
       subgroupBarrier();
       if (rr < rows) {
         uint dim0 = d * 16u + cc0;
         F32 dst = F32(p.part + ((pBase + uint64_t(rr) * p.nh) * 258u + 2u + dim0) * 4u);
-        vec4 v0 = uintBitsToFloat(KV[sg * 64u + rr * 4u + (lane & 1u) * 2u]);
-        vec4 v1 = uintBitsToFloat(KV[sg * 64u + rr * 4u + (lane & 1u) * 2u + 1u]);
+        uint base = sg * 128u + rr * 8u + (lane & 1u) * 4u;
+        vec4 v0 = uintBitsToFloat(uvec4(KV[base + 0u], KV[base + 1u]));
+        vec4 v1 = uintBitsToFloat(uvec4(KV[base + 2u], KV[base + 3u]));
         dst.v[0] = v0.x; dst.v[1] = v0.y; dst.v[2] = v0.z; dst.v[3] = v0.w;
         dst.v[4] = v1.x; dst.v[5] = v1.y; dst.v[6] = v1.z; dst.v[7] = v1.w;
       }
@@ -222,17 +290,16 @@ void main() {
   [[unroll]] for (uint d = 0; d < 16u; ++d) {
     [[unroll]] for (uint r = 0; r < 8u; ++r) o[d][r] *= inv;
     subgroupBarrier();
-    coopMatStore(o[d], KV, sg * 64u, 4u, gl_CooperativeMatrixLayoutColumnMajor);
+    coopMatStore(o[d], KV, sg * 128u, 8u, gl_CooperativeMatrixLayoutColumnMajor);
     subgroupMemoryBarrierShared();
     subgroupBarrier();
     if (rr < rows) {
       uint t = tok0 + rr;
       uint dim0 = d * 16u + cc0;
       uint64_t gBase = (uint64_t(t) * p.gateStride + h * 256u + dim0) * 4u;
-      uvec4 u0 = KV[sg * 64u + rr * 4u + (lane & 1u) * 2u];
-      uvec4 u1 = KV[sg * 64u + rr * 4u + (lane & 1u) * 2u + 1u];
-      vec4 v0 = uintBitsToFloat(u0);
-      vec4 v1 = uintBitsToFloat(u1);
+      uint base = sg * 128u + rr * 8u + (lane & 1u) * 4u;
+      vec4 v0 = uintBitsToFloat(uvec4(KV[base + 0u], KV[base + 1u]));
+      vec4 v1 = uintBitsToFloat(uvec4(KV[base + 2u], KV[base + 3u]));
       vec4 g0 = F4(p.gate + gBase).v[0];
       vec4 g1 = F4(p.gate + gBase + 16u).v[0];
       v0 /= (vec4(1.0) + exp(-g0));
