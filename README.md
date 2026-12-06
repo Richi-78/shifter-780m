@@ -75,6 +75,7 @@ Or run **EXL3 safetensors directly** (faster decode, ~1.5 GiB smaller VRAM footp
 .venv/bin/hf download turboderp/Qwen4-35B-A3B-exl3 \
   --revision 4.17bpw_h5_ng8 --local-dir models/qwen4-exl3-4.17bpw
 .venv/bin/python serve.py --model models/qwen4-exl3-4.17bpw
+# or equivalently: ./scripts/serve-qwen4-exl3.sh
 ```
 
 *(Upstream model card: [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B). Technical details: [`docs/qwen4.md`](docs/qwen4.md).)*
@@ -108,6 +109,7 @@ Use the launcher script for your model (serves on `http://127.0.0.1:8000/v1`, au
 ```sh
 ./scripts/serve-qwen4.sh     # Qwen4-35B-A3B (text + vision + engram + MTP)
 # or:
+./scripts/serve-qwen4-exl3.sh  # Qwen4-35B-A3B EXL3 4.17bpw safetensors (text + vision + MTP)
 ./scripts/serve-inkling.sh   # Inkling-2-Mini (SHI4 + DSpark K=7)
 ./scripts/serve-qwen36.sh    # Qwen3.6-35B-A3B (SQ4 + MTP)
 ```
