@@ -1440,8 +1440,10 @@ class Handler(BaseHTTPRequestHandler):
             calls = ip.calls
             if calls:
                 finish = "tool_calls"
+            cached = max(0, m.stats["prompt_tokens"] - m.stats["prefilled"])
             usage = {"prompt_tokens": m.stats["prompt_tokens"], "completion_tokens": m.stats["completion_tokens"],
-                     "total_tokens": m.stats["prompt_tokens"] + m.stats["completion_tokens"]}
+                     "total_tokens": m.stats["prompt_tokens"] + m.stats["completion_tokens"],
+                     "prompt_tokens_details": {"cached_tokens": cached}}
             sys.stderr.write("chat: %(prompt_tokens)d prompt (%(prefilled)d prefilled, %(prefill_s).2f s, %(cache)s), "
                              "%(completion_tokens)d out (%(decode_s).2f s, %(tok_s).1f tok/s%(spec_str)s)\n" % m.stats)
             if stream:
@@ -1500,8 +1502,10 @@ class Handler(BaseHTTPRequestHandler):
         content, calls = parse_tool_calls(content.strip("\n"))
         if calls:
             finish = "tool_calls"
+        cached = max(0, m.stats["prompt_tokens"] - m.stats["prefilled"])
         usage = {"prompt_tokens": m.stats["prompt_tokens"], "completion_tokens": m.stats["completion_tokens"],
-                 "total_tokens": m.stats["prompt_tokens"] + m.stats["completion_tokens"]}
+                 "total_tokens": m.stats["prompt_tokens"] + m.stats["completion_tokens"],
+                 "prompt_tokens_details": {"cached_tokens": cached}}
         sys.stderr.write("chat: %(prompt_tokens)d prompt (%(prefilled)d prefilled, %(prefill_s).2f s, %(cache)s), "
                          "%(completion_tokens)d out (%(decode_s).2f s, %(tok_s).1f tok/s%(spec_str)s)\n" % m.stats)
         if stream:
@@ -1546,7 +1550,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(200, {"id": "cmpl-" + uuid.uuid4().hex, "object": "text_completion",
                              "created": int(time.time()), "model": m.name,
                              "choices": [{"index": 0, "text": text, "finish_reason": finish}],
-                             "usage": {"prompt_tokens": len(ids), "completion_tokens": m.stats["completion_tokens"]}})
+                             "usage": {"prompt_tokens": len(ids), "completion_tokens": m.stats["completion_tokens"],
+                                       "prompt_tokens_details": {"cached_tokens": max(0, len(ids) - m.stats["prefilled"])}}})
 
 
 def main():
