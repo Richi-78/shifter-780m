@@ -1476,14 +1476,16 @@ class Model:
             limit = min(max_tokens, e.capacity - len(prompt_ids) - 1)
             if ephemeral:
                 fed = len(prompt_ids)
+                # Spec stays on even with stop sequences: the engine breaks
+                # drafting/verification on stop tokens inside the spec loop.
                 gen = e.run_ephemeral(prompt_ids, limit, self.sampling(body),
-                                      allow_spec=not stops, progress_cb=on_progress, images=images)
+                                      progress_cb=on_progress, images=images)
                 t1 = None
             else:
                 fed = e.prepare(prompt_ids, split=split, sys_split=sys_split,
                                 query_split=query_split, progress_cb=on_progress, images=images)
                 t1 = time.time()
-                gen = e.generate(limit, self.sampling(body), allow_spec=not stops)
+                gen = e.generate(limit, self.sampling(body))
             out, text, finish = [], "", "length"
             # Incremental detokenization over a short window (prefix/read offsets).
             pre, rd = 0, 0
