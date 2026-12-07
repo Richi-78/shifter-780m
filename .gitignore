@@ -5,3 +5,4 @@ __pycache__/
 probes/rocr-local/
 probes/wmma/hsa_wmma
 probes/wmma/*.hsaco
+*.bak
