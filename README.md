@@ -20,6 +20,18 @@ Zen 4 laptops and mini-PCs with a Radeon 780M iGPU and unified DDR5 memory can c
 
 `shifter-780m` combines **Shifter integer quantization** and **native EXL3 trellis quantization** with hand-tuned **RDNA3 cooperative-matrix Vulkan shaders** (including FA3/FA4-style pipelined transposed FlashAttention, LPT causal scheduling, bank-conflict-free in-register `V` transposes, token-major fused H512/H128+MoE quantization, WMMA GDN block inversion, and WMMA ViT FlashAttention), reaching **1,005–1,026 tok/s prefill on Qwen4** and **1,205 tok/s prefill on Qwen3.6** (`2.8–3.4×` faster than `llama.cpp` Vulkan on the exact same machine), plus lossless speculative decoding for **33–55 tok/s generation**:
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/prefill-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/charts/prefill-light.svg">
+  <img alt="Prompt prefill throughput on Radeon 780M: Qwen3.6 vs llama.cpp Vulkan and Qwen4 EXL3 vs SHI4" src="docs/charts/prefill-light.svg">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/decode-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/charts/decode-light.svg">
+  <img alt="Decode and speculative generation throughput on Radeon 780M across Qwen4, Qwen3.6, and Inkling-2-Mini" src="docs/charts/decode-light.svg">
+</picture>
+
 | Model | Hugging Face Repo | Prefill (`4K–8K`) | Decode (1-tok) | Decode (Speculative) | Memory | Details |
 |---|---|---:|---:|---:|---|---|
 | **Qwen4-35B-A3B (`EXL3 4.17bpw`)** *(Text + Vision)* | [`turboderp/Qwen4-35B-A3B-exl3`](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3) | **995–1,021 tok/s** *(warm)* | **24.1–24.2 tok/s** | **43.6–47.1 tok/s** *(MTP `K=3`, 1K–4K)* | `~20.9 GiB` + `889 MB` ViT | [`docs/qwen4.md`](docs/qwen4.md) |

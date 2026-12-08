@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="312" viewBox="0 0 840 312" role="img">
+  <rect x="0.5" y="0.5" width="839" height="311" rx="10" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
+  <text x="22.0" y="30.0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#1f2328" text-anchor="start">Decode &amp; Speculative Generation Throughput</text>
+  <text x="22.0" y="48.0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#59636e" text-anchor="start">Tokens/sec (higher is better) · Lossless MTP (K=3, 65K shortlist) &amp; DSpark (K=7) on Radeon 780M</text>
+  <rect x="22.0" y="61.0" width="11" height="11" rx="2.5" fill="#0969da"/>
+  <text x="38.0" y="70.0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#59636e" text-anchor="start">Updated Speculative (Dec 7 MTP / DSpark)</text>
+  <rect x="316.0" y="61.0" width="11" height="11" rx="2.5" fill="#bf8700"/>
+  <text x="332.0" y="70.0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#59636e" text-anchor="start">Previous MTP (K=3)</text>
+  <rect x="467.0" y="61.0" width="11" height="11" rx="2.5" fill="#6e7781"/>
+  <text x="483.0" y="70.0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#59636e" text-anchor="start">1-tok Decode</text>
+  <rect x="22" y="84" width="388" height="208" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <text x="36.0" y="106.0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#1f2328" text-anchor="start">Qwen4 at 4K: Dec 7 MTP vs. Prev (tok/s)</text>
+  <text x="124.0" y="166.5" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1f2328" text-anchor="end">EXL3 4.17bpw</text>
+  <rect x="132.0" y="143.5" width="136.4" height="10.0" rx="3" fill="#0969da"/>
+  <text x="274.4" y="152.0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#1f2328" text-anchor="start">47.1</text>
+  <rect x="132.0" y="157.5" width="92.7" height="10.0" rx="3" fill="#bf8700"/>
+  <text x="230.7" y="166.0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#59636e" text-anchor="start">32.0</text>
+  <rect x="132.0" y="171.5" width="69.8" height="10.0" rx="3" fill="#6e7781"/>
+  <text x="207.8" y="180.0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#59636e" text-anchor="start">24.1</text>
+  <text x="398.0" y="166.5" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#0550ae" text-anchor="end">1.95×</text>
+  <text x="124.0" y="247.5" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1f2328" text-anchor="end">SHI4 (SQ6)</text>
+  <rect x="132.0" y="224.5" width="117.0" height="10.0" rx="3" fill="#0969da"/>
+  <text x="255.0" y="233.0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#1f2328" text-anchor="start">40.4</text>
+  <rect x="132.0" y="238.5" width="98.8" height="10.0" rx="3" fill="#bf8700"/>
+  <text x="236.8" y="247.0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#59636e" text-anchor="start">34.1</text>
+  <rect x="132.0" y="252.5" width="64.3" height="10.0" rx="3" fill="#6e7781"/>
+  <text x="202.3" y="261.0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#59636e" text-anchor="start">22.2</text>
+  <text x="398.0" y="247.5" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#0550ae" text-anchor="end">1.82×</text>
+  <rect x="430" y="84" width="388" height="208" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <text x="444.0" y="106.0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#1f2328" text-anchor="start">All Models: Speculative vs. 1-Tok (tok/s)</text>
+  <text x="552.0" y="146.2" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1f2328" text-anchor="end">Qwen3.6 (MTP)</text>
+  <rect x="560.0" y="128.8" width="142.0" height="11.5" rx="3" fill="#0969da"/>
+  <text x="708.0" y="138.8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#1f2328" text-anchor="start">54.9</text>
+  <rect x="560.0" y="144.2" width="70.9" height="11.5" rx="3" fill="#6e7781"/>
+  <text x="636.9" y="154.2" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#59636e" text-anchor="start">27.4</text>
+  <text x="806.0" y="146.2" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#0550ae" text-anchor="end">2.00×</text>
+  <text x="552.0" y="186.8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1f2328" text-anchor="end">Qwen4 EXL3</text>
+  <rect x="560.0" y="169.2" width="121.8" height="11.5" rx="3" fill="#0969da"/>
+  <text x="687.8" y="179.2" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#1f2328" text-anchor="start">47.1</text>
+  <rect x="560.0" y="184.8" width="62.3" height="11.5" rx="3" fill="#6e7781"/>
+  <text x="628.3" y="194.8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#59636e" text-anchor="start">24.1</text>
+  <text x="806.0" y="186.8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#0550ae" text-anchor="end">1.95×</text>
+  <text x="552.0" y="227.2" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1f2328" text-anchor="end">Inkling-2 (DSpark)</text>
+  <rect x="560.0" y="209.8" width="107.8" height="11.5" rx="3" fill="#0969da"/>
+  <text x="673.8" y="219.8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#1f2328" text-anchor="start">41.7</text>
+  <rect x="560.0" y="225.2" width="48.9" height="11.5" rx="3" fill="#6e7781"/>
+  <text x="614.9" y="235.2" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#59636e" text-anchor="start">18.9</text>
+  <text x="806.0" y="227.2" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#0550ae" text-anchor="end">2.21×</text>
+  <text x="552.0" y="267.8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1f2328" text-anchor="end">Qwen4 SHI4</text>
+  <rect x="560.0" y="250.2" width="104.5" height="11.5" rx="3" fill="#0969da"/>
+  <text x="670.5" y="260.2" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#1f2328" text-anchor="start">40.4</text>
+  <rect x="560.0" y="265.8" width="57.4" height="11.5" rx="3" fill="#6e7781"/>
+  <text x="623.4" y="275.8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#59636e" text-anchor="start">22.2</text>
+  <text x="806.0" y="267.8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#0550ae" text-anchor="end">1.82×</text>
+</svg>
