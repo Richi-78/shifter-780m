@@ -54,6 +54,10 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
     : ck_(gguf), modelPath_(gguf), opt_(o), gpu_(o.verbose) {
   if (opt_.chunk > opt_.capacity)
     opt_.chunk = opt_.capacity;
+  // Standalone MTP override file (e.g. mtp4.safetensors): load/replace the MTP
+  // weights before anything reads ck_.has_mtp() / uploads weights.
+  if (!opt_.mtpFile.empty())
+    ck_.load_mtp_file(opt_.mtpFile);
   const auto &c = ck_.config();
   isInkling_ = (c.modelType == "inkling2_loop_text");
   isQwen4_ = (c.modelType == "qwen4_moe_text");

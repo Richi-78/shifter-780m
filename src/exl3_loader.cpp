@@ -907,4 +907,257 @@ void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
                weights_.at("text.output_head").exl3Bits, sec);
 }
 
+// Load (or replace) the MTP weights from a standalone EXL3 safetensors file
+// (e.g. mtp4.safetensors). The main shards may lack MTP tensors entirely; this
+// re-runs the MTP portion of load_exl3_dir against the override file. Must be
+// called after construction and before Model init (weights are not yet uploaded).
+void Checkpoint::load_mtp_file(const std::filesystem::path &path) {
+  if (!isExl3_)
+    throw Error("load_mtp_file requires an EXL3 directory model");
+  auto tStart = std::chrono::steady_clock::now();
+
+  int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) throw Error("cannot open MTP file " + path.string());
+  struct stat sb {};
+  fstat(fd, &sb);
+  std::size_t sz = std::size_t(sb.st_size);
+  void *m = mmap(nullptr, sz, PROT_READ, MAP_SHARED, fd, 0);
+  if (m == MAP_FAILED) {
+    ::close(fd);
+    throw Error("mmap failed for " + path.string());
+  }
+  const uint8_t *base = static_cast<const uint8_t *>(m);
+  shards_.push_back({fd, base, sz});
+  size_ += sz;
+
+  uint64_t hdrLen = 0;
+  std::memcpy(&hdrLen, base, 8);
+  json hdr = json::parse(base + 8, base + 8 + hdrLen);
+  const uint8_t *dataBase = base + 8 + hdrLen;
+  StStore st;
+  for (auto &[name, info] : hdr.items()) {
+    if (name == "__metadata__") continue;
+    uint64_t o0 = info["data_offsets"][0], o1 = info["data_offsets"][1];
+    StTensor t;
+    t.data = dataBase + o0;
+    t.size = std::size_t(o1 - o0);
+    t.dtype = info["dtype"].get<std::string>();
+    for (auto &d : info["shape"]) t.shape.push_back(d.get<uint64_t>());
+    st.tensors[name] = std::move(t);
+  }
+
+  load_mtp_into(&st);
+
+  double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count();
+  std::fprintf(stderr, "exl3: loaded MTP override %s in %.2f s\n", path.filename().c_str(), sec);
+}
+
+// Decode + register every MTP weight from `st` (a standalone MTP safetensors
+// store). Mirrors the MTP portions of load_exl3_dir: top-level norms and
+// input projection, MoE expert stack (native EXL3), HC mixers, router, shared
+// expert and QSA attention. Replaces any previously registered MTP weights.
+void Checkpoint::load_mtp_into(const void *stStorePtr) {
+  const auto &st = *static_cast<const StStore *>(stStorePtr);
+  Config &k = config_;
+  const uint32_t H = k.hidden, HCD = k.hcCount * H, LR = k.hcLowrank;
+  const std::string hfP = "mtp.layers.0.";
+  const std::string shP = "mtp.layers.0.";
+
+  std::mutex mu;
+  auto store_owned = [&](const std::string &name, std::vector<uint8_t> &&buf) {
+    std::lock_guard<std::mutex> lk(mu);
+    owned_.push_back(std::move(buf));
+    const auto &b = owned_.back();
+    direct_[name] = {b.data(), b.size()};
+  };
+  auto reg_i8 = [&](const std::string &name, const float *W, uint32_t N, uint32_t K) {
+    std::vector<uint8_t> c, s;
+    quantize_i8_channel(W, N, K, c, s);
+    store_owned(name + ".weight", std::move(c));
+    store_owned(name + ".scale_out", std::move(s));
+    std::lock_guard<std::mutex> lk(mu);
+    Weight w;
+    w.name = name;
+    w.codec = Codec::I8;
+    w.n = N;
+    w.k = K;
+    w.core = name + ".weight";
+    w.outputScale = name + ".scale_out";
+    weights_[name] = std::move(w);
+  };
+  auto reg_bf16 = [&](const std::string &name, const std::vector<float> &vals, uint32_t N, uint32_t K) {
+    std::vector<uint8_t> buf(vals.size() * 2);
+    auto *p = reinterpret_cast<uint16_t *>(buf.data());
+    for (size_t i = 0; i < vals.size(); ++i) p[i] = f32_to_bf16(vals[i]);
+    store_owned(name, std::move(buf));
+    std::lock_guard<std::mutex> lk(mu);
+    Weight w;
+    w.name = name;
+    w.codec = Codec::BF16;
+    w.n = N;
+    w.k = K;
+    w.core = name;
+    weights_[name] = std::move(w);
+  };
+  auto reg_f32 = [&](const std::string &name, const std::vector<float> &vals, uint32_t N, uint32_t K) {
+    std::vector<uint8_t> buf(vals.size() * 4);
+    std::memcpy(buf.data(), vals.data(), buf.size());
+    store_owned(name, std::move(buf));
+    std::lock_guard<std::mutex> lk(mu);
+    Weight w;
+    w.name = name;
+    w.codec = Codec::F32;
+    w.n = N;
+    w.k = K;
+    w.core = name;
+    weights_[name] = std::move(w);
+  };
+  auto add_one = [](std::vector<float> v) {
+    for (float &x : v) x += 1.0f;
+    return v;
+  };
+
+  // Drop any previously registered MTP weights/tensors so the override is clean.
+  for (auto it = weights_.begin(); it != weights_.end();) {
+    if (it->first.rfind("mtp.", 0) == 0) it = weights_.erase(it); else ++it;
+  }
+  for (auto it = direct_.begin(); it != direct_.end();) {
+    if (it->first.rfind("mtp.", 0) == 0) it = direct_.erase(it); else ++it;
+  }
+  for (auto it = scatter_.begin(); it != scatter_.end();) {
+    if (it->first.rfind("mtp.", 0) == 0) it = scatter_.erase(it); else ++it;
+  }
+
+  // Top-level MTP head: norms, hc_head, input projection [H, 2H].
+  reg_f32("mtp.embedding_norm", add_one(st.read_f32("mtp.pre_fc_norm_embedding.weight")), 1, H);
+  reg_f32("mtp.hidden_norm", add_one(st.read_f32("mtp.pre_fc_norm_hidden.weight")), 1, HCD);
+  reg_f32("mtp.hc_head.norm", add_one(st.read_f32("mtp.hyper_connection_mixer.hc_norm.weight")), 1, HCD);
+  auto mhd = st.read_f32("mtp.hyper_connection_mixer.input_mix_weight_down.weight");
+  reg_i8("mtp.hc_head.down", mhd.data(), LR, HCD);
+  auto mhu = st.read_f32("mtp.hyper_connection_mixer.input_mix_weight_up.weight");
+  reg_i8("mtp.hc_head.up", mhu.data(), HCD, LR);
+  uint32_t ne = 0, ke = 0, nh = 0, kh = 0;
+  auto fe = decode_exl3_matrix(st, "mtp.fc_embedding", ne, ke);
+  auto fh = decode_exl3_matrix(st, "mtp.fc_hidden", nh, kh);
+  std::vector<float> cat(size_t(H) * 2u * H);
+  for (uint32_t r = 0; r < H; ++r) {
+    std::memcpy(&cat[size_t(r) * 2u * H], &fe[size_t(r) * H], H * sizeof(float));
+    std::memcpy(&cat[size_t(r) * 2u * H + H], &fh[size_t(r) * H], H * sizeof(float));
+  }
+  reg_i8("mtp.input_projection", cat.data(), H, 2u * H);
+
+  // Routed MoE expert stack (gate, up, down) in native EXL3 trellis format.
+  {
+    struct Spec { const char *hfName; const char *shName; uint32_t N; uint32_t K; };
+    Spec specs[] = {
+        {"gate_proj", "moe.experts.0.gate", k.expertFf, k.hidden},
+        {"up_proj",   "moe.experts.0.up",   k.expertFf, k.hidden},
+        {"down_proj", "moe.experts.0.down", k.hidden,   k.expertFf},
+    };
+    for (const auto &sp : specs) {
+      std::string wname = shP + sp.shName;
+      std::vector<Bytes> trVec, suhVec, svhVec;
+      trVec.reserve(k.experts);
+      suhVec.reserve(k.experts);
+      svhVec.reserve(k.experts);
+      uint32_t bits = 0;
+      for (uint32_t e = 0; e < k.experts; ++e) {
+        std::string ep = hfP + "mlp.experts." + std::to_string(e) + "." + sp.hfName;
+        const auto &tr = st.at(ep + ".trellis");
+        const auto &su = st.at(ep + ".suh");
+        const auto &sv = st.at(ep + ".svh");
+        if (e == 0) bits = uint32_t(tr.shape[2] / 16u);
+        trVec.push_back({tr.data, tr.size});
+        suhVec.push_back({su.data, su.size});
+        svhVec.push_back({sv.data, sv.size});
+      }
+      scatter_[wname + ".trellis"] = std::move(trVec);
+      scatter_[wname + ".suh"] = std::move(suhVec);
+      scatter_[wname + ".svh"] = std::move(svhVec);
+      Weight w;
+      w.name = wname;
+      w.codec = Codec::EXL3;
+      w.n = uint64_t(k.experts) * sp.N;
+      w.k = sp.K;
+      w.exl3Bits = bits;
+      w.core = wname + ".trellis";
+      w.suh = wname + ".suh";
+      w.svh = wname + ".svh";
+      weights_[wname] = std::move(w);
+    }
+  }
+
+  // Hyper-Connections (attn + ffn).
+  for (auto [hfHc, shHc] : std::vector<std::pair<const char *, const char *>>{
+           {"attn_hyper_connection", "hc_attn"}, {"mlp_hyper_connection", "hc_ffn"}}) {
+    std::string hp = hfP + hfHc + ".";
+    std::string sp = shP + shHc + ".";
+    reg_f32(sp + "norm", add_one(st.read_f32(hp + "hc_norm.weight")), 1, HCD);
+    auto dn = st.read_f32(hp + "input_mix_weight_down.weight");
+    auto inj = st.read_f32(hp + "block_inject_weight.weight");
+    dn.insert(dn.end(), inj.begin(), inj.end());
+    reg_i8(sp + "down_inject", dn.data(), LR + k.hcCount, HCD);
+    auto up = st.read_f32(hp + "input_mix_weight_up.weight");
+    reg_i8(sp + "up", up.data(), HCD, LR);
+  }
+
+  // Router + shared expert.
+  {
+    auto rt = st.read_f32(hfP + "mlp.gate.weight");
+    auto sg = st.read_f32(hfP + "mlp.shared_expert_gate.weight");
+    rt.insert(rt.end(), sg.begin(), sg.end());
+    reg_bf16(shP + "moe.router", rt, k.experts + 1u, H);
+
+    uint32_t n1 = 0, k1 = 0, n2 = 0, k2 = 0;
+    auto wg = decode_exl3_matrix(st, hfP + "mlp.shared_expert.gate_proj", n1, k1);
+    auto wu = decode_exl3_matrix(st, hfP + "mlp.shared_expert.up_proj", n2, k2);
+    wg.insert(wg.end(), wu.begin(), wu.end());
+    reg_i8(shP + "moe.shared.gate", wg.data(), n1 + n2, k1);
+
+    auto wd = decode_exl3_matrix(st, hfP + "mlp.shared_expert.down_proj", n1, k1);
+    reg_i8(shP + "moe.shared.down", wd.data(), n1, k1);
+  }
+
+  // QSA attention (MTP layer is always full attention).
+  {
+    uint32_t nq = 0, kq = 0, nk = 0, kk = 0, nv = 0, kv = 0, no = 0, ko = 0;
+    auto wq = decode_exl3_matrix(st, hfP + "self_attn.q_proj", nq, kq);
+    auto wk = decode_exl3_matrix(st, hfP + "self_attn.k_proj", nk, kk);
+    auto wv = decode_exl3_matrix(st, hfP + "self_attn.v_proj", nv, kv);
+    const uint32_t qRows = k.heads * k.headDim;
+    const uint32_t kvRows = k.kvHeads * k.headDim;
+    std::vector<float> qkvg(size_t(2u * qRows + 2u * kvRows) * H);
+    for (uint32_t h = 0; h < k.heads; ++h) {
+      std::memcpy(&qkvg[size_t(h * k.headDim) * H],
+                  &wq[size_t(h * 2u * k.headDim) * H], size_t(k.headDim) * H * sizeof(float));
+      std::memcpy(&qkvg[size_t(qRows + kvRows + h * k.headDim) * H],
+                  &wq[size_t((h * 2u + 1u) * k.headDim) * H], size_t(k.headDim) * H * sizeof(float));
+    }
+    std::memcpy(&qkvg[size_t(qRows) * H], wk.data(), size_t(kvRows) * H * sizeof(float));
+    std::memcpy(&qkvg[size_t(2u * qRows + kvRows) * H], wv.data(), size_t(kvRows) * H * sizeof(float));
+    reg_i8(shP + "attention.query", qkvg.data(), 2u * qRows + 2u * kvRows, H);
+
+    auto wo = decode_exl3_matrix(st, hfP + "self_attn.o_proj", no, ko);
+    reg_i8(shP + "attention.output", wo.data(), no, ko);
+
+    reg_bf16(shP + "attention.query_norm", st.read_f32(hfP + "self_attn.q_norm.weight"), 1u, k.headDim);
+    reg_bf16(shP + "attention.key_norm", st.read_f32(hfP + "self_attn.k_norm.weight"), 1u, k.headDim);
+
+    uint32_t niq = 0, kiq = 0;
+    auto wiqk = decode_exl3_matrix(st, hfP + "self_attn.indexer.index_qk_proj", niq, kiq);
+    reg_bf16(shP + "indexer.qk_proj", wiqk, niq, kiq);
+    reg_f32(shP + "indexer.q_norm", add_one(st.read_f32(hfP + "self_attn.indexer.q_layernorm.weight")), 1u, 128u);
+    reg_f32(shP + "indexer.k_norm", add_one(st.read_f32(hfP + "self_attn.indexer.k_layernorm.weight")), 1u, 128u);
+  }
+
+  hasMtp_ = true;
+  // Build the MTP proposal shortlist (markdown fence 71093 + BPE merge IDs 0..131071),
+  // mirroring load_exl3_dir.
+  mtpProposal_.clear();
+  mtpProposal_.reserve(std::min<uint32_t>(131072u, k.vocab));
+  if (71093u < k.vocab) mtpProposal_.push_back(71093u);
+  for (uint32_t i = 0; i < std::min<uint32_t>(131072u, k.vocab); ++i)
+    if (i != 71093u) mtpProposal_.push_back(i);
+}
+
 } // namespace sq

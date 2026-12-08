@@ -82,7 +82,7 @@ def prefix_key(model_fp, tokens):
 class Engine:
     """The C++ worker process and the token sequence its state holds."""
 
-    def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", mmproj="", spec_k=3, mtp_vocab=65536, eos=QWEN_EOS):
+    def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", mmproj="", spec_k=3, mtp_vocab=65536, eos=QWEN_EOS, mtp_file=""):
         cmd = [engine, "--model", model, "--serve", "--capacity", str(capacity)]
         if draft:
             cmd += ["--draft", draft]
@@ -90,6 +90,8 @@ class Engine:
             cmd += ["--engram", engram]
         if mmproj:
             cmd += ["--mmproj", mmproj]
+        if mtp_file:
+            cmd += ["--mtp-file", mtp_file]
         if spec_k > 0:
             cmd += ["--spec-k", str(spec_k), "--mtp-vocab", str(mtp_vocab)]
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
@@ -1146,9 +1148,15 @@ class Model:
         self.image_max_pixels = max(DEFAULT_IMAGE_MIN_PIXELS, int(args.image_max_tokens) * 1024)
         self._img_cache = {}
         self._img_lock = threading.Lock()
+        mtp_file = args.mtp_file or ""
+        if not mtp_file and self.is_qwen4 and spec_k > 0 and not args.draft:
+            cand = os.path.join(args.model, "mtp4.safetensors")
+            if os.path.isfile(cand):
+                mtp_file = cand
         self.engine = Engine(args.model, args.capacity, args.engine, cache_dir=args.cache_dir,
                              draft=args.draft, engram=args.engram, mmproj=mmproj,
-                             spec_k=spec_k, mtp_vocab=mtp_vocab, eos=self.eos)
+                             spec_k=spec_k, mtp_vocab=mtp_vocab, eos=self.eos,
+                             mtp_file=mtp_file)
         if g is not None:
             del g
 
@@ -1787,6 +1795,9 @@ def main():
                     help="Speculative draft tokens per step (0 to disable; defaults to 7 with --draft, else 3)")
     ap.add_argument("--mtp-vocab", type=int, default=None,
                     help="Draft shortlist vocabulary size (0 for full vocab; defaults to 0 with --draft, else 65536)")
+    ap.add_argument("--mtp-file", default="",
+                    help="Standalone MTP safetensors override (e.g. mtp4.safetensors); "
+                         "auto-detected as <model>/mtp4.safetensors when set")
     ap.add_argument("--stats-log", default=os.path.join(DEFAULT_CACHE_DIR, "stats.jsonl"),
                     help="Append per-request stats here for cross-restart history (empty to disable)")
     args = ap.parse_args()

@@ -72,6 +72,7 @@ int main(int argc, char **argv) try {
     else if (a == "--draft") { o.draft = next(); o.mtp = true; }
     else if (a == "--engram") o.engram = next();
     else if (a == "--mmproj") o.mmproj = next();
+    else if (a == "--mtp-file") { o.mtpFile = next(); o.mtp = true; }
     else if (a == "--probe-vision") {
       probeVisIn = next();
       probeVisW = uint32_t(std::stoul(next()));

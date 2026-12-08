@@ -84,6 +84,9 @@ public:
   const Config &config() const { return config_; }
   bool is_exl3() const { return isExl3_; }
   bool has_mtp() const { return hasMtp_; }
+  // Load (or replace) MTP weights from a standalone EXL3 safetensors file
+  // (e.g. mtp4.safetensors) after construction; must run before Model init.
+  void load_mtp_file(const std::filesystem::path &path);
   const std::vector<uint32_t> &mtp_proposal() const { return mtpProposal_; }
   Bytes tensor(const std::string &name) const; // by model-map storage name
   bool has_tensor(const std::string &name) const {
@@ -109,6 +112,7 @@ private:
   void parse_header();
   void parse_map(const std::string &json);
   void load_exl3_dir(const std::filesystem::path &dir);
+  void load_mtp_into(const void *stStore); // sq::StStore (defined in exl3_loader.cpp)
 
   struct MappedFile {
     int fd = -1;
