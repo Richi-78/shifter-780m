@@ -1961,8 +1961,9 @@ void Model::qwen4_mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useCha
     Exl3GemvPush hd{addr(hw.core), R("a8"), addr(hw.svh), logitsAddr, 0, H, outRows, 0u, Rec4k, outRows, 0u};
     gpu_.dispatch(pipe_.at("exl3_gemv_" + std::to_string(hw.exl3Bits) + "_r1"), hd, outRows / 128u, 1u);
   } else {
-    QuantPush qh{R("cur"), (!doShort && hw.rotated) ? addr(hw.signs) : 0ull,
-                 (doShort || unitInScale_.count(hw.name)) ? 0ull : addr(hw.inputScale),
+    const bool unrotatedShort = (doShort && hw.codec == sq::Codec::EXL3);
+    QuantPush qh{R("cur"), (!unrotatedShort && hw.rotated) ? addr(hw.signs) : 0ull,
+                 (unrotatedShort || unitInScale_.count(hw.name)) ? 0ull : addr(hw.inputScale),
                  0, 0, 0, R("a8"), H, 0, 0, 0, Rec4k};
     gpu_.dispatch(pipe_["quant_2048"], qh, 1);
     gpu_.barrier();

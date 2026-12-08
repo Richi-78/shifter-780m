@@ -521,6 +521,16 @@ void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
     if (fn == "ngram_embedding.safetensors") continue;
     shardFiles.insert(fn);
   }
+  // Pick up standalone mtp*.safetensors shards (e.g. mtp4.safetensors / mtp3.safetensors
+  // when updated MTP weights are split out without rewriting model.safetensors.index.json).
+  for (const auto &ent : std::filesystem::directory_iterator(dir)) {
+    if (!ent.is_regular_file()) continue;
+    std::string fn = ent.path().filename().string();
+    if (fn.rfind("mtp", 0) == 0 && fn.size() > 12 &&
+        fn.compare(fn.size() - 12, 12, ".safetensors") == 0) {
+      shardFiles.insert(fn);
+    }
+  }
 
   StStore st;
   size_ = 0;

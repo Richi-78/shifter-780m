@@ -13,16 +13,16 @@ Model-specific architecture, vision pipeline, performance measurements, and tool
 ## Architecture summary
 
 - **Layers:** `40`-layer hybrid GDN-sigmoid + QSA Lightning Indexer block-sparse attention (`30` GDN + `10` QSA layers, giving `O(1)` top-512 sparse attention past `pos=2051`) + 4-stream Hyper-Connections.
-- **Format & footprint:** `SHI4-G8` (`4.5 bpw`, `H512`) routed experts + `SQ6-G8A1S1` (`H512`) output head + `int8-channel` dense weights (`~22.4 GiB` Vulkan resident @ 65K MTP shortlist; `+ ~889 MB` VRAM when vision `mmproj-F16.gguf` is loaded).
+- **Format & footprint:** `SHI4-G8` (`4.5 bpw`, `H512`) routed experts + `SQ6-G8A1S1` (`H512`) output head + `int8-channel` dense weights (`~22.86 GiB` Vulkan resident @ 65K MTP shortlist; `+ ~889 MB` VRAM when vision `mmproj-F16.gguf` is loaded).
 - **External SSD Engram (PLE):** Layer-1 Per-Layer N-gram Embedding table (`160M` rows, `21.76 GB` in `Q8_0`; `Q5_1`, `IQ4_NL`, and `BF16` also supported) streamed asynchronously from NVMe SSD via a persistent 16-thread CPU/io pool overlapped with Layer-0 Vulkan work.
-- **Built-in drafter:** `mtp.layers.0` QSA + Hyper-Connections (`--spec-k 3 --mtp-vocab 65536` packed shortlist default in `serve.py`).
+- **Built-in drafter:** `mtp.layers.0` QSA + Hyper-Connections (updated with the Dec 7 `Qwen/Qwen4-35B-A3B` MTP weights; `--spec-k 3 --mtp-vocab 65536` packed shortlist default in `serve.py`).
 - **Thinking control:** Binary `enable_thinking` (`true`/`false`) or tiered `reasoning_effort` (`"off"`, `"low"`, `"high"`, `"xhigh"`).
 
 ---
 
 ## Measured performance (Radeon 780M, Ryzen 7 8745HS, DDR5-5600, RADV)
 
-Measured with `Qwen4-35B-A3B-SHI4-SQ6Head.gguf` (`~22.4 GiB` resident with 65K MTP) and SSD-backed `Qwen4-35B-A3B-engram-Q8_0.gguf_file`:
+Measured with `Qwen4-35B-A3B-SHI4-SQ6Head.gguf` (`~22.86 GiB` resident with 65K MTP, patched with the Dec 7 MTP head) and SSD-backed `Qwen4-35B-A3B-engram-Q8_0.gguf_file`:
 
 | Workload | Cold-engram (evicted NVMe) | Warm-engram | Notes |
 |---|---:|---:|---|
@@ -30,8 +30,8 @@ Measured with `Qwen4-35B-A3B-SHI4-SQ6Head.gguf` (`~22.4 GiB` resident with 65K M
 | **Prefill, 4,000 tokens** | **799–808 tok/s** (`4.95–5.01 s`) | **1,017 tok/s** (`3.93 s`) | Grouped masked WMMA QSA + fused H512 MoE quant + fused HC inject |
 | **Prefill, 8,000 tokens** | **807 tok/s** (`9.91 s`) | **1,026 tok/s** (`7.79 s`) | Linear scaling past `2K` via top-512 QSA (`7.74 s` GPU) |
 | **Decode, 1.5K / 4K / 8K (1-tok)** | — | **22.1–22.5 tok/s** (`42.3–43.5 ms`) | `0.42–0.57 ms` wall-vs-GPU gap via Layer-0 PLE overlap |
-| **Decode + lossless MTP (`K=3`), `4K` (`ids4000`)** | — | **34.1 tok/s** (`2.52 tok/rnd`, 66.7% accept) | `--mtp-vocab 65536`, `2.80 ms/draft` wall (`84.4%` step-1) |
-| **Decode + lossless MTP (`K=3`), `1.5K / 8K` (WikiText-2)** | — | **25.1–26.3 / 25.7 tok/s** | `1.43–1.57 tok/rnd` |
+| **Decode + lossless MTP (`K=3`), `1K` / `4K` (`ids`)** | — | **39.3 / 40.4 tok/s** (`2.65 / 2.95 tok/rnd`, `76.7% / 74.3%` accept) | `--mtp-vocab 65536`, `2.39 ms` GPU / `2.89 ms` wall (`79.7%` step-1, `52.4%` chain-2, `32.3%` chain-3) |
+| **Decode + lossless MTP (`K=3`), `1.5K` (WikiText-2) / `8K` (`ids8000`)** | — | **31.7 / 33.4 tok/s** | `2.05 / 2.15 tok/rnd` (`51.6% / 61.8%` accept) |
 
 ---
 
@@ -61,16 +61,16 @@ Measured with `Qwen4-35B-A3B-SHI4-SQ6Head.gguf` (`~22.4 GiB` resident with 65K M
 |---|---:|---:|---|
 | **Prefill, 1K / 4K / 8K (warm)** | **785 / 1,005–1,021 / 995 tok/s** | 801–818 / 1,017–1,018 / 1,007–1,026 tok/s | `TM=128` fused INT8 WMMA `exl3_gemm.comp` + `posix_fadvise` page-cache release |
 | **Decode, 1K / 4K / 8K (1-tok)** | **24.2 / 24.1 / 24.1 tok/s** | 22.3 / 22.2 / 21.8 tok/s | EXL3 GEMVs at `89–95%` DDR5 peak (`moe.gateup` 74 GB/s, `head` 71.5 GB/s, `moe.down` 69.4 GB/s) |
-| **Decode + lossless MTP (`K=3`), 1K** | **38.3 tok/s** (`2.62 tok/rnd`) | 33.5 tok/s | `1.97 ms/draft` GPU via `SQ4` 65K shortlist (`68 MiB`) |
-| **Decode + lossless MTP (`K=3`), 4K** | **36.4 tok/s** (`2.52 tok/rnd`) | 33.3–34.1 tok/s | `T=4` verify **`58.3 ms` GPU** (vs `65.4 ms` on `SHI4`) |
-| **Decode + lossless MTP (`K=3`), 8K** | **32.7–33.6 tok/s** | 31.5 tok/s | `60.2–60.5 ms/round` |
+| **Decode + lossless MTP (`K=3`), 1K (`ids1000`)** | **43.6 tok/s** (`2.89 tok/rnd`, `79.0%` accept) | 39.3 tok/s (`2.65 tok/rnd`) | `2.00 ms` GPU / `2.19 ms` wall via `SQ4` 65K shortlist (`68 MiB`) |
+| **Decode + lossless MTP (`K=3`), 4K (`ids4000`)** | **47.1 tok/s** (`3.34 tok/rnd`, `80.9%` accept) | 40.4 tok/s (`2.95 tok/rnd`) | Dec 7 MTP: `chain2=63.5%`, `chain3=48.4%`, `avg_toks=2.92`; `T=4` verify `61.9 ms` |
+| **Decode + lossless MTP (`K=3`), 1.5K (WikiText-2) / 8K (`ids8000`)** | **32.7 / 31.6 tok/s** (`1.98 / 1.92 tok/rnd`) | 31.7 / 33.4 tok/s | `53.4% / 51.7%` accept on EXL3; `51.6% / 61.8%` on SHI4 |
 | **WikiText-2 PPL (40 chunks, ctx 512)** | **6.4518** | 6.4113 | `+0.6%` PPL delta; `100%` `argmax=OK` on `--check-verify` (`T=2..5`) & `--check-decode` |
 
-*`3.17bpw_h4_ng8` (`3 bpw` experts, `4 bpw` head, `~16.94 GiB` resident with MTP) is also supported out of the box (`988–996 tok/s` prefill @ 4K–8K, `23.8–24.0 tok/s` 1-tok decode, `100%` `argmax=OK` verify).*
+*`3.17bpw_h4_ng8` (`3 bpw` experts, `4 bpw` head, `~16.97 GiB` resident with MTP) is also supported out of the box (`948–996 tok/s` prefill @ 4K–8K, `23.8–24.0 tok/s` 1-tok decode, **43.5 tok/s** MTP `K=3` @ 4K with `3.10 tok/rnd` / `75.7%` accept / `3.22` `avg_toks`, `100%` `argmax=OK` verify).*
 
 ### EXL3 Vulkan kernel highlights
 
-- **Direct safetensors loader (`src/exl3_loader.cpp`):** Reads `model.safetensors.index.json` + `.safetensors` shards directly via `mmap`, decodes dense/attention/HC weights in parallel across 16 CPU threads, runs 16-thread CPU `embed_exl3` during prefill, and calls `posix_fadvise(POSIX_FADV_DONTNEED)` after Vulkan upload (preserving `embed_tokens`) so the 20 GB load does not evict the SSD engram from OS page cache.
+- **Direct safetensors loader (`src/exl3_loader.cpp`):** Reads `model.safetensors.index.json` + `.safetensors` shards directly via `mmap`, auto-discovers standalone `mtp*.safetensors` shards (`mtp4.safetensors` / `mtp3.safetensors`) even when not listed in `model.safetensors.index.json`, decodes dense/attention/HC weights in parallel across 16 CPU threads, runs 16-thread CPU `embed_exl3` during prefill, and calls `posix_fadvise(POSIX_FADV_DONTNEED)` after Vulkan upload (preserving `embed_tokens`) so the 20 GB load does not evict the SSD engram from OS page cache.
 - **Fused gate+up activation quantizer (`exl3_quant_gu.comp`):** 128-thread (4 waves/WG, `64 VGPRs` / max `16 waves/SIMD`) token-major (`TOKEN_MAJOR=1`) prefill quantizer that reads FP16 `x[t]` once per token across all 8 experts and writes coalesced gate/up `H128` records (`TOKEN_MAJOR=0` for decode/verify/MTP).
 - **Fused INT8 WMMA prefill (`exl3_gemm.comp`):** Decodes 3/4-bit `mul1` trellis tiles on the fly via `(dotPacked4x8EXT(mul1_hash(w), 0x01010101u) + 3u) >> 2u` directly into WMMA shared memory (`TM=64` @ `64 VGPRs`, `TM=128` @ `112 VGPRs` for `Tn >= 512`) with fused right-`H128 * svh` epilogue.
 - **Hybrid 1-tok & batched verify GEMVs (`exl3_gemv.comp`, `exl3_gemv_b.comp`):**
@@ -107,4 +107,4 @@ build/engine \
   --ids 760,6511,314,9338,369 --spec-k 3 --mtp-vocab 65536 --gen 64
 ```
 
-Conversion & oracle tooling: `tools/qwen4_ref.py`, `tools/convert_qwen4_shi4.cpp`, `tools/pack_qwen4_shi4.py`, `tools/patch_qwen4_sq6_head.py`.
+Conversion & oracle tooling: `tools/qwen4_ref.py`, `tools/convert_qwen4_shi4.cpp`, `tools/pack_qwen4_shi4.py`, `tools/patch_qwen4_sq6_head.py`, `tools/patch_qwen4_mtp.py`.

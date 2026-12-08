@@ -671,6 +671,7 @@ int main(int argc, char **argv) try {
   int l0 = 0, l1 = -1;
   bool onlyExperts = false;
   bool onlyHead = false;
+  bool onlyMtp = false;
   bool sq6Head = false;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -681,6 +682,7 @@ int main(int argc, char **argv) try {
     else if (a == "--threads") nThreads = uint32_t(std::stoul(argv[++i]));
     else if (a == "--only-experts") onlyExperts = true;
     else if (a == "--only-head") onlyHead = true;
+    else if (a == "--only-mtp") onlyMtp = true;
     else if (a == "--sq6-head") sq6Head = true;
     else if (a == "--layers") {
       std::string s = argv[++i];
@@ -697,7 +699,13 @@ int main(int argc, char **argv) try {
   MultiGgufReader gguf(ggufPaths);
   const uint32_t totalBlocks = gguf.block_count(); // 41 (40 trunk + 1 MTP)
   const uint32_t trunkLayers = totalBlocks - gguf.nextn_layers(); // 40
-  if (l1 < 0) l1 = int(totalBlocks) - 1;
+  if (onlyMtp) {
+    if (gguf.nextn_layers() == 0) throw std::runtime_error("--only-mtp requires nextn_predict_layers > 0");
+    l0 = int(trunkLayers);
+    l1 = int(totalBlocks) - 1;
+  } else if (l1 < 0) {
+    l1 = int(totalBlocks) - 1;
+  }
 
   std::printf("Qwen4 converter: %u trunk layers + %u MTP layers, H=%u, E=%u, F=%u, H%u\n",
               trunkLayers, gguf.nextn_layers(), gguf.hidden(), gguf.experts(),
@@ -723,7 +731,7 @@ int main(int argc, char **argv) try {
   const uint32_t H = gguf.hidden();
   const uint32_t nh = gguf.heads(), nkv = gguf.kv_heads(), hd = gguf.head_dim();
 
-  if (!onlyExperts) {
+  if (!onlyExperts && !onlyMtp) {
     encode_i8_tensor(gguf, "token_embd.weight", "text.token_embedding", outDir, manifest);
     save_manifest();
     if (sq6Head)
