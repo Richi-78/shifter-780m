@@ -37,6 +37,7 @@ struct Options {
   std::filesystem::path draft;  // optional DSpark draft GGUF for Inkling-2-Mini
   std::filesystem::path engram; // optional PLE engram GGUF for Qwen4-35B-A3B
   std::filesystem::path mmproj; // optional vision mmproj GGUF for Qwen4-35B-A3B
+  std::filesystem::path mtpFile; // optional standalone MTP safetensors override (e.g. mtp4.safetensors)
 };
 
 struct ImageSpan {

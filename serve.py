@@ -160,7 +160,7 @@ def _is_worker_input_error(message):
 class Engine:
     """The C++ worker process and the token sequence its state holds."""
 
-    def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", mmproj="", spec_k=3, mtp_vocab=65536, eos=QWEN_EOS,
+    def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", mmproj="", spec_k=3, mtp_vocab=65536, eos=QWEN_EOS, mtp_file="",
                  session_slots=0, session_max_tokens=32768, stall_timeout=0.0,
                  preempt=False, preempt_chunk=FEED_CHUNK):
         self.preempt = bool(preempt)  # --preempt: a newer foreground request stops the one in flight
@@ -172,6 +172,8 @@ class Engine:
             cmd += ["--engram", engram]
         if mmproj:
             cmd += ["--mmproj", mmproj]
+        if mtp_file:
+            cmd += ["--mtp-file", mtp_file]
         if spec_k > 0:
             cmd += ["--spec-k", str(spec_k), "--mtp-vocab", str(mtp_vocab)]
         self.cmd = cmd  # a replacement worker reuses the exact original argv
@@ -1691,9 +1693,14 @@ class Model:
         )
         self.compactor = CompactionManager(self.compaction_config, text_tok_fn=self._count_text_tokens)
         self._compaction_lock = threading.Lock()
+        mtp_file = args.mtp_file or ""
+        if not mtp_file and self.is_qwen4 and spec_k > 0 and not args.draft:
+            cand = os.path.join(args.model, "mtp4.safetensors")
+            if os.path.isfile(cand):
+                mtp_file = cand
         self.engine = Engine(args.model, args.capacity, args.engine, cache_dir=args.cache_dir,
                              draft=args.draft, engram=args.engram, mmproj=mmproj,
-                             spec_k=spec_k, mtp_vocab=mtp_vocab, eos=self.eos,
+                             spec_k=spec_k, mtp_vocab=mtp_vocab, eos=self.eos, mtp_file=mtp_file,
                              session_slots=args.session_slots, session_max_tokens=args.session_max_tokens,
                              stall_timeout=args.worker_stall_timeout,
                              preempt=getattr(args, "preempt", False),
@@ -2909,6 +2916,9 @@ def main():
                     help="Draft shortlist vocabulary size (0 for full vocab; defaults to 0 with --draft, else 65536)")
     ap.add_argument("--report-effective-usage", action="store_true",
                     help="Report post-compaction effective tokens in OpenAI usage.prompt_tokens")
+    ap.add_argument("--mtp-file", default="",
+                    help="Standalone MTP safetensors override (e.g. mtp4.safetensors); "
+                         "auto-detected as <model>/mtp4.safetensors when set")
     ap.add_argument("--stats-log", default=os.path.join(DEFAULT_CACHE_DIR, "stats.jsonl"),
                     help="Append per-request stats here for cross-restart history (empty to disable)")
     args = ap.parse_args()
