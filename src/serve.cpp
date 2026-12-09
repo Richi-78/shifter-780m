@@ -106,6 +106,17 @@ int serve_stdio(Model &m) {
       } else if (op == "load_snapshot") {
         bool ok = m.load_snapshot(r.value("slot", 0u), r.at("path").get<std::string>());
         reply({{"ok", ok}});
+      } else if (op == "free_snapshot") {
+        m.free_snapshot(r.value("slot", 0u));
+        reply({{"ok", true}});
+      } else if (op == "mem_info") {
+        const auto &gi = m.gpu_info();
+        reply({{"allocated_bytes", m.gpu_allocated()},
+               {"device_local_bytes", gi.deviceLocalBytes},
+               {"device_local_budget", gi.deviceLocalBudget},
+               {"host_bytes", gi.hostBytes},
+               {"host_budget", gi.hostBudget},
+               {"pos", m.position()}});
       } else if (op == "feed") {
         auto ids = r["ids"].get<std::vector<uint32_t>>();
         if (m.position() + ids.size() > m.capacity())

@@ -61,6 +61,9 @@ public:
   void snapshot(uint32_t slot, bool saveKv = false);
   bool save_snapshot(uint32_t slot, const std::filesystem::path &path);
   bool load_snapshot(uint32_t slot, const std::filesystem::path &path);
+  void free_snapshot(uint32_t slot);
+  uint64_t gpu_allocated() const { return gpu_.allocated(); }
+  const vk::Info &gpu_info() const { return gpu_.info(); }
   void prefill(const std::vector<uint32_t> &ids);
   void prefill_multimodal(const std::vector<uint32_t> &ids, const std::vector<ImageSpan> &images);
   VisionModel *vision() { return vision_.get(); }

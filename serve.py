@@ -29,6 +29,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools"))
 import sqref  # noqa: E402  (GGUF + embedded resources)
+from compaction import (  # noqa: E402
+    CompactionConfig,
+    CompactionManager,
+    CompactionResult,
+    DEFAULT_BG_CHUNK,
+    DEFAULT_MIN_FREE_MIB,
+    DEFAULT_MIN_SAVINGS,
+    DEFAULT_MIN_TOOL_TOKENS,
+    DEFAULT_PROTECT_TOKENS,
+    DEFAULT_START_TOKENS,
+    DEFAULT_TARGET_TOKENS,
+)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 QWEN_EOS = (248046, 248044)     # <|im_end|>, <|endoftext|>
@@ -40,13 +52,33 @@ DEFAULT_IMAGE_MAX_TOKENS = 4096
 
 PIN_SLOTS = 2          # full KV+state slots in GPU VRAM for reusable system+tools prefixes
 MAX_DISK_PINS = 4      # max persistent prefix caches kept on disk
-PIN_MIN_TOKENS = 1024  # ignore tiny background prompts (e.g. title generation)
+PIN_MIN_TOKENS = 256   # ignore tiny background prompts (e.g. title generation)
 PIN_MAX_TOKENS = 32768 # cap pinned KV VRAM (~640 MiB max per slot)
 ACTIVE_SYS_SLOT = PIN_SLOTS + 0
 ACTIVE_QUERY_SLOT = PIN_SLOTS + 1
 ACTIVE_SPLIT_SLOT = PIN_SLOTS + 2
 EPHEMERAL_SAVE_SLOT = PIN_SLOTS + 3
+CAND_SLOT = PIN_SLOTS + 4
+FG_SAVE_SLOT = PIN_SLOTS + 5
 DEFAULT_CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "shifter-780m")
+
+
+def _http_url(host, port):
+    host = host or "0.0.0.0"
+    if ":" in host:
+        host = f"[{host}]"
+    return f"http://{host}:{port}/v1"
+
+
+def _mem_available_mib():
+    try:
+        with open("/proc/meminfo", "r") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) / 1024.0
+    except OSError:
+        pass
+    return None
 
 
 def model_fingerprint(path):
@@ -112,11 +144,41 @@ class Engine:
         self.pinned = {}      # slot -> {"tokens": [...], "key": str, "last_used": float} (GPU KV+state)
         self.disk_pins = {}   # key -> {"tokens": [...], "kv_path": str, "meta_path": str, "updated": float}
         self.last_cache = "miss"
+        self.last_cached_tokens = 0
         self.last_spec = (0, 0, 0)  # (rounds, accepted, drafted)
         self._progress_ctx = None
         self.lock = threading.Lock()
+        self.live_owner = "active"  # "active" | "candidate"
+        self.fg_saved_tokens = None
+        self.fg_waiting = 0
+        self._fg_wait_lock = threading.Lock()
         if self.cache_dir:
             self._load_disk_cache()
+
+    def begin_fg_wait(self):
+        with self._fg_wait_lock:
+            self.fg_waiting += 1
+
+    def end_fg_wait(self):
+        with self._fg_wait_lock:
+            self.fg_waiting = max(0, self.fg_waiting - 1)
+
+    def ensure_active_live(self):
+        """Restore foreground KV+state if the engine currently holds a background candidate."""
+        if self.live_owner != "candidate":
+            return
+        if self.fg_saved_tokens is not None:
+            res = self.call(op="restore", slot=FG_SAVE_SLOT)
+            if res.get("ok"):
+                self.tokens = list(self.fg_saved_tokens)
+            else:
+                self.call(op="reset")
+                self.tokens = []
+        else:
+            self.call(op="reset")
+            self.tokens = []
+        self.live_owner = "active"
+        self.active = {}
 
     def _start_progress(self, prompt_tokens, cached_tokens, cache_label, progress_cb=None):
         """Initialize per-prefill progress state across one or more `feed` calls."""
@@ -357,6 +419,8 @@ class Engine:
            preloaded at startup and surviving session clears / background requests)
         4. `self.disk_pins` (additional persisted KV+GDN prefixes on disk, loaded on demand)
         """
+        self.ensure_active_live()
+        self.fg_saved_tokens = None
         if len(prompt) >= self.capacity:
             raise ValueError(f"prompt of {len(prompt)} tokens exceeds capacity {self.capacity}")
         if split is None or not 0 < split <= len(prompt):
@@ -478,17 +542,21 @@ class Engine:
         finally:
             self._finish_progress(completed=completed)
         self.tokens = list(prompt)
+        self.last_cached_tokens = max(0, len(prompt) - fed)
         return fed
 
     def run_ephemeral(self, prompt, max_tokens, sampling, allow_spec=True, progress_cb=None, images=None):
         """Run a one-shot utility request (e.g. session title) without caching it
         or clobbering the active conversation or pinned system prompts."""
+        self.ensure_active_live()
+        self.fg_saved_tokens = None
         if len(prompt) >= self.capacity:
             raise ValueError(f"prompt of {len(prompt)} tokens exceeds capacity {self.capacity}")
         saved_live = False
         saved_tokens = self.tokens
         saved_active = self.active
         self.last_spec = (0, 0, 0)
+        self.last_cached_tokens = 0
         if 0 < len(self.tokens) <= PIN_MAX_TOKENS:
             self.call(op="snapshot", slot=EPHEMERAL_SAVE_SLOT, kv=True)
             saved_live = True
@@ -955,9 +1023,37 @@ class Model:
         self.image_max_pixels = max(DEFAULT_IMAGE_MIN_PIXELS, int(args.image_max_tokens) * 1024)
         self._img_cache = {}
         self._img_lock = threading.Lock()
+        self._tok_count_cache = {}
+        self._tok_count_lock = threading.Lock()
+        self.compaction_config = CompactionConfig(
+            mode=getattr(args, "compaction", "off"),
+            start_tokens=getattr(args, "compact_start_tokens", DEFAULT_START_TOKENS),
+            target_tokens=getattr(args, "compact_target_tokens", DEFAULT_TARGET_TOKENS),
+            protect_tokens=getattr(args, "compact_protect_tokens", DEFAULT_PROTECT_TOKENS),
+            min_savings=getattr(args, "compact_min_savings", DEFAULT_MIN_SAVINGS),
+            min_tool_tokens=getattr(args, "compact_min_tool_tokens", DEFAULT_MIN_TOOL_TOKENS),
+            mask_reasoning=bool(getattr(args, "compact_mask_reasoning", False)),
+            report_effective_usage=bool(getattr(args, "report_effective_usage", False)),
+            bg_chunk=max(64, int(getattr(args, "compact_bg_chunk", DEFAULT_BG_CHUNK))),
+            bg_start_tokens=max(0, int(getattr(args, "compact_bg_start_tokens", 0))),
+            min_free_mib=max(0, int(getattr(args, "compact_min_free_mib", DEFAULT_MIN_FREE_MIB))),
+        )
+        self.compactor = CompactionManager(self.compaction_config, text_tok_fn=self._count_text_tokens)
+        self._compaction_lock = threading.Lock()
         self.engine = Engine(args.model, args.capacity, args.engine, cache_dir=args.cache_dir,
                              draft=args.draft, engram=args.engram, mmproj=mmproj,
                              spec_k=spec_k, mtp_vocab=mtp_vocab, eos=self.eos)
+        self._bg_state_lock = threading.Lock()
+        self._bg_event = threading.Event()
+        self._bg_stop = False
+        self._latest_convo = None
+        self._convo_rev = 0
+        self._bg_candidate = None
+        self._bg_promoted_info = None
+        self._bg_thread = None
+        if self.compaction_config.background_enabled():
+            self._bg_thread = threading.Thread(target=self._bg_compaction_loop, daemon=True)
+            self._bg_thread.start()
         if g is not None:
             del g
 
@@ -1163,6 +1259,48 @@ class Model:
             keys.extend(self.tok.encode(text[pos:], add_special_tokens=False).ids)
         return keys, spans
 
+    def _count_text_tokens(self, text):
+        if not text:
+            return 0
+        key = hashlib.sha256(text.encode("utf-8", errors="replace")).digest()
+        with self._tok_count_lock:
+            hit = self._tok_count_cache.get(key)
+            if hit is not None:
+                return hit
+        count = len(self.tok.encode(text, add_special_tokens=False).ids)
+        with self._tok_count_lock:
+            if len(self._tok_count_cache) >= 8192:
+                self._tok_count_cache.pop(next(iter(self._tok_count_cache)))
+            self._tok_count_cache[key] = count
+        return count
+
+    def _compute_masked_token_delta(self, orig_msgs, eff_msgs):
+        """Exact token difference across messages whose text content changed."""
+        delta = 0
+        for om, em in zip(orig_msgs, eff_msgs):
+            if om is em:
+                continue
+            oc = om.get("content")
+            ec = em.get("content")
+            if oc != ec and isinstance(oc, str) and isinstance(ec, str):
+                delta += self._count_text_tokens("\n" + oc + "\n") - self._count_text_tokens("\n" + ec + "\n")
+            for rk in ("reasoning_content", "reasoning"):
+                orv = om.get(rk)
+                erv = em.get(rk)
+                if orv != erv and isinstance(orv, str) and isinstance(erv, str):
+                    delta += self._count_text_tokens(orv) - self._count_text_tokens(erv)
+        return max(0, delta)
+
+    def _render_and_encode(self, msgs, tools, tkw, add_generation_prompt=True):
+        msgs_sub, sentinels = self._substitute_images(msgs)
+        prompt = self.template.render(
+            messages=msgs_sub, tools=tools, add_generation_prompt=add_generation_prompt, **tkw
+        )
+        if add_generation_prompt and self.is_inkling and not tools and tkw.get("reasoning_effort") in (0.0, "none"):
+            prompt += "<|message_model|><|content_text|>"
+        keys, spans = self._encode_with_sentinels(prompt, sentinels)
+        return prompt, keys, spans, msgs_sub, sentinels
+
     def prepare_chat(self, body, ephemeral=False):
         tkw = self.template_kwargs(body, ephemeral=ephemeral)
         preserve = tkw.pop("preserve_thinking", True) if self.is_inkling else True
@@ -1170,12 +1308,220 @@ class Model:
         if self.is_inkling and not preserve:
             msgs = [{k: v for k, v in m.items() if k != "reasoning_content"} if m.get("role") == "assistant" else m
                     for m in msgs]
-        msgs_sub, sentinels = self._substitute_images(msgs)
-        prompt = self.template.render(messages=msgs_sub, tools=body.get("tools"), add_generation_prompt=True, **tkw)
-        if self.is_inkling and not body.get("tools") and tkw.get("reasoning_effort") in (0.0, "none"):
-            prompt += "<|message_model|><|content_text|>"
-        keys, spans = self._encode_with_sentinels(prompt, sentinels)
-        return prompt, keys, spans, (msgs_sub, sentinels)
+        comp_res = None
+        tok_delta = 0
+        if not ephemeral and self.compaction_config.enabled():
+            with self._compaction_lock:
+                comp_res = self.compactor.apply(msgs, tools=body.get("tools"))
+            if comp_res.applied:
+                tok_delta = self._compute_masked_token_delta(msgs, comp_res.messages)
+                msgs = comp_res.messages
+            if comp_res.rebuilt and self.compaction_config.background_enabled():
+                with self._bg_state_lock:
+                    self._bg_candidate = None
+                    self._bg_promoted_info = None
+        prompt, keys, spans, msgs_sub, sentinels = self._render_and_encode(
+            msgs, body.get("tools"), tkw, add_generation_prompt=True
+        )
+        return prompt, keys, spans, (msgs_sub, sentinels, comp_res, tok_delta)
+
+    def notify_turn_finished(self, orig_messages, assistant_msg, tools, tkw):
+        """Record latest authoritative conversation and wake background compaction."""
+        if not self.compaction_config.background_enabled():
+            return
+        full_msgs = normalize_messages(list(orig_messages) + [assistant_msg])
+        with self._bg_state_lock:
+            self._convo_rev += 1
+            self._latest_convo = {
+                "messages": full_msgs,
+                "tools": tools,
+                "tkw": dict(tkw),
+                "revision": self._convo_rev,
+            }
+        self._bg_event.set()
+
+    def _abandon_bg_candidate(self, e):
+        if e.live_owner == "candidate":
+            e.ensure_active_live()
+        e.call(op="free_snapshot", slot=CAND_SLOT)
+        e.call(op="free_snapshot", slot=FG_SAVE_SLOT)
+        e.fg_saved_tokens = None
+
+    def _bg_compaction_loop(self):
+        """Opportunistic, resumable background candidate prefill loop (Phase 3)."""
+        e = self.engine
+        bg_chunk = self.compaction_config.bg_chunk
+        while not self._bg_stop:
+            self._bg_event.wait(timeout=1.0)
+            self._bg_event.clear()
+            while not self._bg_stop:
+                if e.fg_waiting > 0:
+                    break
+                avail_mib = _mem_available_mib()
+                if avail_mib is not None and avail_mib < self.compaction_config.min_free_mib:
+                    with self._bg_state_lock:
+                        had_cand = self._bg_candidate is not None
+                        self._bg_candidate = None
+                    if had_cand:
+                        with e.lock:
+                            self._abandon_bg_candidate(e)
+                        sys.stderr.write(f"bg_compact: paused due to low MemAvailable ({avail_mib:.0f} MiB)\n")
+                    break
+
+                with self._bg_state_lock:
+                    latest = self._latest_convo
+                    cand = self._bg_candidate
+                if latest is None:
+                    break
+
+                # Plan or update candidate tokens when conversation advanced.
+                need_abandon = False
+                if cand is None:
+                    with self._compaction_lock:
+                        plan = self.compactor.plan_candidate(
+                            latest["messages"], tools=latest["tools"], allow_last_turn=True
+                        )
+                    if plan is None:
+                        break
+                    _, keys, spans, _, _ = self._render_and_encode(
+                        plan.compacted_messages, latest["tools"], latest["tkw"], add_generation_prompt=False
+                    )
+                    if len(keys) >= e.capacity:
+                        break
+                    cand = {
+                        "session_key": plan.session_key,
+                        "target_turn_hashes": plan.target_turn_hashes,
+                        "pos": 0,
+                        "tokens": keys,
+                        "images": spans,
+                        "revision": latest["revision"],
+                        "bg_tokens_fed": 0,
+                    }
+                    with self._bg_state_lock:
+                        self._bg_candidate = cand
+                    sys.stderr.write(
+                        f"bg_compact: planned candidate@{len(keys)} "
+                        f"(orig~={plan.original_est_tokens}, turns={plan.target_k})\n"
+                    )
+                elif cand["revision"] != latest["revision"]:
+                    with self._compaction_lock:
+                        eff_msgs = self.compactor.render_for_candidate(
+                            latest["messages"], cand["target_turn_hashes"], tools=latest["tools"]
+                        )
+                    if eff_msgs is None:
+                        need_abandon = True
+                    else:
+                        _, keys, spans, _, _ = self._render_and_encode(
+                            eff_msgs, latest["tools"], latest["tkw"], add_generation_prompt=False
+                        )
+                        if len(keys) >= e.capacity:
+                            need_abandon = True
+                        else:
+                            old_pos = cand["pos"]
+                            if old_pos > len(keys) or keys[:old_pos] != cand["tokens"][:old_pos]:
+                                cand["pos"] = 0
+                            cand["tokens"] = keys
+                            cand["images"] = spans
+                            cand["revision"] = latest["revision"]
+                            sys.stderr.write(
+                                f"bg_compact: catchup candidate@{len(keys)} (pos={cand['pos']})\n"
+                            )
+
+                if need_abandon:
+                    with self._bg_state_lock:
+                        self._bg_candidate = None
+                    with e.lock:
+                        self._abandon_bg_candidate(e)
+                    sys.stderr.write("bg_compact: abandoned diverged candidate\n")
+                    continue
+
+                # Run preemptible prefill slices under Engine.lock while idle.
+                if e.fg_waiting > 0:
+                    break
+                promoted = False
+                with e.lock:
+                    if e.fg_waiting > 0:
+                        break
+                    if e.live_owner == "active" and e.fg_saved_tokens != e.tokens and len(e.tokens) > 0:
+                        e.call(op="snapshot", slot=FG_SAVE_SLOT, kv=True)
+                        e.fg_saved_tokens = list(e.tokens)
+
+                    toks = cand["tokens"]
+                    imgs = cand["images"]
+                    if e.live_owner != "candidate":
+                        if cand["pos"] > 0:
+                            res = e.call(op="restore", slot=CAND_SLOT)
+                            if not res.get("ok"):
+                                cand["pos"] = 0
+                        if cand["pos"] == 0:
+                            best_len, best_slot = 0, None
+                            for slot, rec in e.pinned.items():
+                                ptoks = rec["tokens"]
+                                n = len(ptoks)
+                                if n < len(toks) and n > best_len and toks[:n] == ptoks:
+                                    best_len, best_slot = n, slot
+                            if best_slot is not None:
+                                e.call(op="restore", slot=best_slot)
+                                cand["pos"] = best_len
+                            else:
+                                e.call(op="reset")
+                                cand["pos"] = 0
+                        e.live_owner = "candidate"
+
+                    while not self._bg_stop and cand["pos"] < len(toks):
+                        if e.fg_waiting > 0:
+                            break
+                        with self._bg_state_lock:
+                            if self._convo_rev != cand["revision"]:
+                                break
+                        avail_now = _mem_available_mib()
+                        if avail_now is not None and avail_now < self.compaction_config.min_free_mib:
+                            break
+                        start = cand["pos"]
+                        end = min(len(toks), start + bg_chunk)
+                        for im in imgs or ():
+                            s0 = im["offset"]
+                            s1 = s0 + im["n_vis"]
+                            if s0 < end < s1:
+                                end = s1
+                        e._feed_slice(toks, start, end, images=imgs)
+                        cand["bg_tokens_fed"] += end - start
+                        cand["pos"] = end
+
+                    with self._bg_state_lock:
+                        cur_rev = self._convo_rev
+                        fg_wait = e.fg_waiting
+
+                    if cand["pos"] == len(toks) and cur_rev == cand["revision"] and fg_wait == 0:
+                        e.tokens = list(toks)
+                        e.live_owner = "active"
+                        e.active = {}
+                        e.fg_saved_tokens = None
+                        e.call(op="free_snapshot", slot=CAND_SLOT)
+                        e.call(op="free_snapshot", slot=FG_SAVE_SLOT)
+                        with self._compaction_lock:
+                            self.compactor.promote_candidate(cand["session_key"], cand["target_turn_hashes"])
+                        with self._bg_state_lock:
+                            self._bg_promoted_info = {
+                                "session_key": cand["session_key"],
+                                "bg_tokens": cand["bg_tokens_fed"],
+                            }
+                            self._bg_candidate = None
+                        promoted = True
+                        sys.stderr.write(
+                            f"bg_compact: promoted candidate@{len(toks)} "
+                            f"(turns={len(cand['target_turn_hashes'])}, bg_fed={cand['bg_tokens_fed']})\n"
+                        )
+                    else:
+                        e.call(op="snapshot", slot=CAND_SLOT, kv=True)
+                        sys.stderr.write(
+                            f"bg_compact: paused candidate@{cand['pos']}/{len(toks)} "
+                            f"(fg_wait={fg_wait}, rev={cur_rev}/{cand['revision']})\n"
+                        )
+
+                if promoted:
+                    break
+                time.sleep(0.01)
 
     def render(self, body, ephemeral=False):
         prompt, _, _, _ = self.prepare_chat(body, ephemeral=ephemeral)
@@ -1207,7 +1553,7 @@ class Model:
     def compute_splits(self, body, ids, prep_ctx=None):
         """Return (split, sys_split, query_split) token boundaries for prefix caching."""
         if prep_ctx is not None:
-            msgs, sentinels = prep_ctx
+            msgs, sentinels = prep_ctx[0], prep_ctx[1]
         else:
             msgs = normalize_messages(body["messages"])
             sentinels = {}
@@ -1271,7 +1617,7 @@ class Model:
         return split, sys_split, query_split
 
     def run(self, prompt_ids, body, split=None, sys_split=None, query_split=None, ephemeral=False,
-            skip_special_tokens=None, on_progress=None, images=None):
+            skip_special_tokens=None, on_progress=None, images=None, comp_ctx=None):
         """Yield (delta_text, finish) pieces; holds the engine lock throughout."""
         if skip_special_tokens is None:
             skip_special_tokens = not (self.is_inkling or self.is_qwen4)
@@ -1325,12 +1671,36 @@ class Model:
             decode_s = max(1e-6, time.time() - t1)
             rounds, acc, dr = e.last_spec
             spec_str = f", spec {len(out)/rounds:.2f}/rnd ({acc}/{dr})" if rounds and dr else ""
-            self.stats = {"prompt_tokens": len(prompt_ids), "prefilled": fed,
+            eff_prompt_tokens = len(prompt_ids)
+            comp_res, tok_delta = comp_ctx if comp_ctx is not None else (None, 0)
+            orig_prompt_tokens = eff_prompt_tokens + (tok_delta if comp_res and comp_res.applied else 0)
+            comp_meta = None
+            if comp_res is not None and self.compaction_config.enabled():
+                bg_toks = 0
+                if self.compaction_config.background_enabled():
+                    with self._bg_state_lock:
+                        pinfo = self._bg_promoted_info
+                        if pinfo is not None and (not comp_res.session_key or pinfo["session_key"] == comp_res.session_key):
+                            bg_toks = pinfo["bg_tokens"]
+                            self._bg_promoted_info = None
+                comp_meta = comp_res.to_metadata(
+                    original_prompt_tokens=orig_prompt_tokens,
+                    effective_prompt_tokens=eff_prompt_tokens,
+                    cached_tokens=e.last_cached_tokens,
+                    newly_prefilled_tokens=fed,
+                    background_compaction_tokens=bg_toks,
+                )
+            self.stats = {"prompt_tokens": eff_prompt_tokens,
+                          "original_prompt_tokens": orig_prompt_tokens,
+                          "effective_prompt_tokens": eff_prompt_tokens,
+                          "cached_tokens": e.last_cached_tokens,
+                          "prefilled": fed,
                           "cache": e.last_cache,
                           "completion_tokens": len(out), "prefill_s": t1 - t0,
                           "decode_s": decode_s,
                           "tok_s": len(out) / decode_s if len(out) else 0.0,
-                          "spec_str": spec_str}
+                          "spec_str": spec_str,
+                          "compaction": comp_meta}
             yield "", finish
 
 
@@ -1392,10 +1762,40 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(b"e\r\ndata: [DONE]\n\n\r\n0\r\n\r\n")
         self.wfile.flush()
 
+    def _build_usage(self, m, reasoning_text):
+        eff_toks = m.stats["effective_prompt_tokens"]
+        orig_toks = m.stats["original_prompt_tokens"]
+        report_eff = m.compaction_config.report_effective_usage
+        prompt_toks = eff_toks if report_eff else orig_toks
+        comp_toks = m.stats["completion_tokens"]
+        r_clean = (reasoning_text or "").strip("\n")
+        reasoning_toks = m._count_text_tokens(r_clean) if r_clean else 0
+        usage = {
+            "prompt_tokens": prompt_toks,
+            "completion_tokens": comp_toks,
+            "total_tokens": prompt_toks + comp_toks,
+            "prompt_tokens_details": {"cached_tokens": m.stats["cached_tokens"]},
+            "completion_tokens_details": {"reasoning_tokens": reasoning_toks},
+        }
+        if m.stats.get("compaction") is not None:
+            usage["shifter_compaction"] = m.stats["compaction"]
+        return usage
+
     def chat(self, body):
         m = self.model
         ephemeral = is_ephemeral_request(body)
+        if not ephemeral:
+            m.engine.begin_fg_wait()
+        try:
+            self._chat_locked(body, ephemeral)
+        finally:
+            if not ephemeral:
+                m.engine.end_fg_wait()
+
+    def _chat_locked(self, body, ephemeral):
+        m = self.model
         prompt, ids, images, prep_ctx = m.prepare_chat(body, ephemeral=ephemeral)
+        comp_ctx = (prep_ctx[2], prep_ctx[3])
         thinking = prompt.endswith(("<think>\n", "<think>"))
         cid, created = "chatcmpl-" + uuid.uuid4().hex, int(time.time())
         base = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": m.name}
@@ -1423,7 +1823,7 @@ class Handler(BaseHTTPRequestHandler):
             ip = InklingParser(initial_mode=init_mode)
             for delta, fin in m.run(ids, body, split=split, sys_split=sys_split,
                                     query_split=query_split, ephemeral=ephemeral,
-                                    on_progress=on_progress, images=images):
+                                    on_progress=on_progress, images=images, comp_ctx=comp_ctx):
                 if fin:
                     finish = fin
                 if delta:
@@ -1440,8 +1840,7 @@ class Handler(BaseHTTPRequestHandler):
             calls = ip.calls
             if calls:
                 finish = "tool_calls"
-            usage = {"prompt_tokens": m.stats["prompt_tokens"], "completion_tokens": m.stats["completion_tokens"],
-                     "total_tokens": m.stats["prompt_tokens"] + m.stats["completion_tokens"]}
+            usage = self._build_usage(m, reasoning)
             sys.stderr.write("chat: %(prompt_tokens)d prompt (%(prefilled)d prefilled, %(prefill_s).2f s, %(cache)s), "
                              "%(completion_tokens)d out (%(decode_s).2f s, %(tok_s).1f tok/s%(spec_str)s)\n" % m.stats)
             if stream:
@@ -1450,6 +1849,13 @@ class Handler(BaseHTTPRequestHandler):
                         dict(c, index=i) for i, c in enumerate(calls)]}, "finish_reason": None}]))
                 self.sse(dict(base, choices=[{"index": 0, "delta": {}, "finish_reason": finish}], usage=usage))
                 self.end_stream()
+                if not ephemeral:
+                    msg = {"role": "assistant", "content": content}
+                    if reasoning:
+                        msg["reasoning_content"] = reasoning.strip("\n")
+                    if calls:
+                        msg["tool_calls"] = calls
+                    m.notify_turn_finished(body["messages"], msg, body.get("tools"), m.template_kwargs(body, ephemeral=False))
                 return
             msg = {"role": "assistant", "content": content}
             if reasoning:
@@ -1458,10 +1864,12 @@ class Handler(BaseHTTPRequestHandler):
                 msg["tool_calls"] = calls
             self.send_json(200, {"id": cid, "object": "chat.completion", "created": created, "model": m.name,
                                  "choices": [{"index": 0, "message": msg, "finish_reason": finish}], "usage": usage})
+            if not ephemeral:
+                m.notify_turn_finished(body["messages"], msg, body.get("tools"), m.template_kwargs(body, ephemeral=False))
             return
         for delta, fin in m.run(ids, body, split=split, sys_split=sys_split,
                                 query_split=query_split, ephemeral=ephemeral,
-                                on_progress=on_progress, images=images):
+                                on_progress=on_progress, images=images, comp_ctx=comp_ctx):
             text += delta
             if fin:
                 finish = fin
@@ -1500,10 +1908,16 @@ class Handler(BaseHTTPRequestHandler):
         content, calls = parse_tool_calls(content.strip("\n"))
         if calls:
             finish = "tool_calls"
-        usage = {"prompt_tokens": m.stats["prompt_tokens"], "completion_tokens": m.stats["completion_tokens"],
-                 "total_tokens": m.stats["prompt_tokens"] + m.stats["completion_tokens"]}
-        sys.stderr.write("chat: %(prompt_tokens)d prompt (%(prefilled)d prefilled, %(prefill_s).2f s, %(cache)s), "
-                         "%(completion_tokens)d out (%(decode_s).2f s, %(tok_s).1f tok/s%(spec_str)s)\n" % m.stats)
+        usage = self._build_usage(m, reasoning)
+        if m.stats.get("compaction"):
+            cm = m.stats["compaction"]
+            comp_note = (f", compact orig={cm['original_prompt_tokens']} eff={cm['effective_prompt_tokens']} "
+                         f"turns={cm['compacted_turns']}/{cm['completed_turns']} masked={cm['masked_tool_outputs']}")
+        else:
+            comp_note = ""
+        sys.stderr.write(("chat: %(prompt_tokens)d prompt (%(prefilled)d prefilled, %(prefill_s).2f s, %(cache)s), "
+                          "%(completion_tokens)d out (%(decode_s).2f s, %(tok_s).1f tok/s%(spec_str)s)" % m.stats)
+                         + comp_note + "\n")
         if stream:
             if held and not in_think and not calls:
                 if not sent_content:
@@ -1526,6 +1940,13 @@ class Handler(BaseHTTPRequestHandler):
                     dict(c, index=i) for i, c in enumerate(calls)]}, "finish_reason": None}]))
             self.sse(dict(base, choices=[{"index": 0, "delta": {}, "finish_reason": finish}], usage=usage))
             self.end_stream()
+            if not ephemeral:
+                msg = {"role": "assistant", "content": content}
+                if reasoning:
+                    msg["reasoning_content"] = reasoning.strip("\n")
+                if calls:
+                    msg["tool_calls"] = calls
+                m.notify_turn_finished(body["messages"], msg, body.get("tools"), m.template_kwargs(body, ephemeral=False))
             return
         msg = {"role": "assistant", "content": content}
         if reasoning:
@@ -1534,6 +1955,8 @@ class Handler(BaseHTTPRequestHandler):
             msg["tool_calls"] = calls
         self.send_json(200, {"id": cid, "object": "chat.completion", "created": created, "model": m.name,
                              "choices": [{"index": 0, "message": msg, "finish_reason": finish}], "usage": usage})
+        if not ephemeral:
+            m.notify_turn_finished(body["messages"], msg, body.get("tools"), m.template_kwargs(body, ephemeral=False))
 
     def completion(self, body):
         m = self.model
@@ -1576,14 +1999,40 @@ def main():
                     help="Speculative draft tokens per step (0 to disable; defaults to 7 with --draft, else 3)")
     ap.add_argument("--mtp-vocab", type=int, default=None,
                     help="Draft shortlist vocabulary size (0 for full vocab; defaults to 0 with --draft, else 65536)")
+    ap.add_argument("--compaction", choices=("off", "mask", "bg_mask"), default="off",
+                    help="Transparent server-side context compaction mode (default: off)")
+    ap.add_argument("--compact-start-tokens", type=int, default=DEFAULT_START_TOKENS,
+                    help="Effective prompt token threshold to trigger compaction (default: 24576)")
+    ap.add_argument("--compact-target-tokens", type=int, default=DEFAULT_TARGET_TOKENS,
+                    help="Target effective prompt tokens after compaction (default: 16384)")
+    ap.add_argument("--compact-protect-tokens", type=int, default=DEFAULT_PROTECT_TOKENS,
+                    help="Minimum recent tokens protected verbatim at turn boundaries (default: 12288)")
+    ap.add_argument("--compact-min-savings", type=int, default=DEFAULT_MIN_SAVINGS,
+                    help="Minimum estimated token reduction required before compacting (default: 2048)")
+    ap.add_argument("--compact-min-tool-tokens", type=int, default=DEFAULT_MIN_TOOL_TOKENS,
+                    help="Minimum tool output size in tokens eligible for masking (default: 128)")
+    ap.add_argument("--compact-mask-reasoning", action="store_true",
+                    help="Also strip historical reasoning_content inside compacted turns")
+    ap.add_argument("--compact-bg-chunk", type=int, default=DEFAULT_BG_CHUNK,
+                    help="Tokens per preemptible background prefill slice in bg_mask mode (default: 512)")
+    ap.add_argument("--compact-bg-start-tokens", type=int, default=0,
+                    help="Effective tokens to start background candidate prefill (default: auto)")
+    ap.add_argument("--compact-min-free-mib", type=int, default=DEFAULT_MIN_FREE_MIB,
+                    help="Minimum MemAvailable MiB required for background candidate state (default: 4096)")
+    ap.add_argument("--report-effective-usage", action="store_true",
+                    help="Report post-compaction effective tokens in OpenAI usage.prompt_tokens")
     args = ap.parse_args()
     try:
         os.nice(10)
     except OSError:
         pass
+    sys.stderr.write(f"starting server on {_http_url(args.host, args.port)} (loading model)\n")
+    sys.stderr.flush()
     Handler.model = Model(args)
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
-    sys.stderr.write(f"serving {Handler.model.name} on http://{args.host}:{args.port}/v1\n")
+    url = _http_url(args.host, srv.server_address[1])
+    sys.stderr.write(f"serving {Handler.model.name} on {url} (port {srv.server_address[1]})\n")
+    sys.stderr.flush()
     srv.serve_forever()
 
 

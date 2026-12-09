@@ -1141,6 +1141,30 @@ bool Model::restore(uint32_t slot) {
   return true;
 }
 
+void Model::free_snapshot(uint32_t slot) {
+  if (slot >= snapshots_.size())
+    return;
+  auto &sn = snapshots_[slot];
+  gpu_.free(sn.state);
+  gpu_.free(sn.kv);
+  gpu_.free(sn.dsparkKv);
+  gpu_.free(sn.qsaRawK);
+  gpu_.free(sn.qsaPooledK);
+  sn.logits.clear();
+  sn.logits.shrink_to_fit();
+  sn.lastHidden.clear();
+  sn.lastHidden.shrink_to_fit();
+  sn.ropeCoords.clear();
+  sn.ropeCoords.shrink_to_fit();
+  sn.pos = 0;
+  sn.hasKv = false;
+  sn.mropeActive = false;
+  sn.ropeDelta = 0;
+  sn.pleTokenRing[0] = -1;
+  sn.pleTokenRing[1] = -1;
+  sn.valid = false;
+}
+
 namespace {
 struct KvSnapHeader {
   char magic[8];        // "SHFTKV01"
