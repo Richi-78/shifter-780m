@@ -1,0 +1,220 @@
+#version 460
+// EXL3 mul1 Fused INT8-Activation dp4a Decode GEMV v2 (pure Vulkan RDNA3) + fused H128 * svh epilogue.
+// Key RDNA3 optimizations over v1:
+//   - 4-tile / 8-tile VMEM load batching (4-8x MLP) so global DRAM fetches fully overlap with
+//     v_mul_lo_u32 + v_dot4_i32_i8 instead of serializing on vmcnt(0) every tile!
+//   - Zero-LDS subgroupShuffle extraction for BOTH K=4 (32 words/tile) AND K=3 (24 words/tile)!
+//   - Branchless 64-bit funnel shift for K=3 (eliminates s==0 / s>=32 branches).
+//   - Configurable WAVES_K (4 or 8 waves splitting K across TN=128) for high occupancy on small-N shapes.
+#extension GL_EXT_control_flow_attributes : require
+#include "exl3_common.glsl"
+
+layout(local_size_x_id = 4) in; // 128 (4 waves) or 256 (8 waves)
+layout(constant_id = 0) const uint BITS = 3;
+layout(constant_id = 1) const uint MUL_MODE = 0;   // 0 = v_mul_lo_u32 (empirically fastest on RDNA3!)
+layout(constant_id = 2) const uint RESIDUAL = 0;   // 0 = 1-pass INT8, 1 = 2-pass residual INT8+INT8
+layout(constant_id = 3) const uint DO_HAD_OUT = 1;
+layout(constant_id = 4) const uint WG_THREADS = 128;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t trellis, a_rec, svh, out_, sel;
+  uint K, N, expertStrideBytes, aStrideB, outStrideF;
+} p;
+
+const uint WAVES = WG_THREADS / 32u;
+const uint TILE_U32 = 8u * BITS;
+
+// Only needed for K=7 (56 words/tile > 32 lanes); K=3 and K=4 use ZERO tile LDS!
+shared uint s_tile[8][4 * TILE_U32];
+shared float s_red[8][128];
+
+void acc_tile_dp4a(uint w0, uint w1, uint w2, uint w3,
+                   uint w4, uint w5, uint w6, uint w7,
+                   int s1_0, int s1_1, int s1_2, int s1_3,
+                   int s2_0, int s2_1, int s2_2, int s2_3,
+                   inout ivec2 a1, inout ivec2 a2) {
+  int p0 = int(mul1_hash(w0, MUL_MODE) ^ 0x80808080u);
+  int p1 = int(mul1_hash(w1, MUL_MODE) ^ 0x80808080u);
+  int p2 = int(mul1_hash(w2, MUL_MODE) ^ 0x80808080u);
+  int p3 = int(mul1_hash(w3, MUL_MODE) ^ 0x80808080u);
+  int p4 = int(mul1_hash(w4, MUL_MODE) ^ 0x80808080u);
+  int p5 = int(mul1_hash(w5, MUL_MODE) ^ 0x80808080u);
+  int p6 = int(mul1_hash(w6, MUL_MODE) ^ 0x80808080u);
+  int p7 = int(mul1_hash(w7, MUL_MODE) ^ 0x80808080u);
+
+  a1.x += dotPacked4x8EXT(p0, s1_0) + dotPacked4x8EXT(p1, s1_1)
+        + dotPacked4x8EXT(p2, s1_2) + dotPacked4x8EXT(p3, s1_3);
+  a1.y += dotPacked4x8EXT(p4, s1_0) + dotPacked4x8EXT(p5, s1_1)
+        + dotPacked4x8EXT(p6, s1_2) + dotPacked4x8EXT(p7, s1_3);
+  if (RESIDUAL != 0u) {
+    a2.x += dotPacked4x8EXT(p0, s2_0) + dotPacked4x8EXT(p1, s2_1)
+          + dotPacked4x8EXT(p2, s2_2) + dotPacked4x8EXT(p3, s2_3);
+    a2.y += dotPacked4x8EXT(p4, s2_0) + dotPacked4x8EXT(p5, s2_1)
+          + dotPacked4x8EXT(p6, s2_2) + dotPacked4x8EXT(p7, s2_3);
+  }
+}
+
+void main() {
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint nb0 = gl_WorkGroupID.x * 8u;
+  uint slot = gl_WorkGroupID.y;
+  uint expert = (p.sel != uint64_t(0)) ? U32(p.sel).v[slot] : slot;
+
+  uint KT = p.K >> 4u;
+  uint NT = p.N >> 4u;
+  uint64_t tBase = p.trellis + uint64_t(expert) * uint64_t(p.expertStrideBytes);
+  uint64_t aBase = p.a_rec + uint64_t(slot) * uint64_t(p.aStrideB);
+
+  uint m = lane & 3u;
+  uint col0 = lane >> 2u;
+
+  // Precompute lane-constant K=3 shuffle/shift metadata outside the K loop!
+  uint k3_i0 = 0u, k3_i2 = 0u, k3_s2 = 0u;
+  if (BITS == 3u) {
+    uint t0 = lane << 3u;
+    uint b1 = (t0 + 257u) * 3u;
+    uint b0 = b1 - 16u;
+    uint b2 = b1 + 21u;
+    k3_i0 = wrap_w(b0 >> 5u, 24u);
+    k3_i2 = wrap_w((b2 - 1u) >> 5u, 24u);
+    k3_s2 = (0u - b2) & 31u;
+  }
+  uint k7_idx0 = 0u, k7_idx1 = 0u, k7_idx2 = 0u, k7_sh = 0u;
+  if (BITS == 7u) {
+    uint i0 = (56u * lane + 1783u) >> 5u;
+    k7_idx0 = wrap_w(i0, 56u);
+    k7_idx1 = k7_idx0 == 55u ? 0u : k7_idx0 + 1u;
+    k7_idx2 = k7_idx1 == 55u ? 0u : k7_idx1 + 1u;
+    k7_sh = ((lane + 1u) & 3u) << 3u;
+  }
+
+  ivec2 acc1[8], acc2[8];
+  [[unroll]] for (uint ni = 0u; ni < 8u; ++ni) {
+    acc1[ni] = ivec2(0);
+    acc2[ni] = ivec2(0);
+  }
+
+  uint shuf4 = (lane + 31u) & 31u;
+
+  for (uint kt = sg; kt < KT; kt += WAVES) {
+    U16 A1 = U16(aBase + 16u + uint64_t(kt * 16u));
+    uint b01 = uint(A1.v[m]);
+    uint b23 = uint(A1.v[m + 4u]);
+    int s1_0 = int(splat_u8(b01));
+    int s1_1 = int(splat_u8(b01 >> 8u));
+    int s1_2 = int(splat_u8(b23));
+    int s1_3 = int(splat_u8(b23 >> 8u));
+
+    int s2_0 = 0, s2_1 = 0, s2_2 = 0, s2_3 = 0;
+    if (RESIDUAL != 0u) {
+      U16 A2 = U16(aBase + 16u + uint64_t(p.K) + uint64_t(kt * 16u));
+      uint r01 = uint(A2.v[m]);
+      uint r23 = uint(A2.v[m + 4u]);
+      s2_0 = int(splat_u8(r01));
+      s2_1 = int(splat_u8(r01 >> 8u));
+      s2_2 = int(splat_u8(r23));
+      s2_3 = int(splat_u8(r23 >> 8u));
+    }
+
+    uint64_t rowTileBase = tBase + uint64_t((kt * NT + nb0) * TILE_U32) * 4u;
+
+    if (BITS == 4u) {
+      // Issue ALL 8 tile loads in 1 burst (8x MLP, 1024 contiguous bytes = 16 cache lines!)
+      U32 T = U32(rowTileBase);
+      uint tb[8];
+      [[unroll]] for (uint ni = 0u; ni < 8u; ++ni) tb[ni] = T.v[ni * 32u + lane];
+      [[unroll]] for (uint ni = 0u; ni < 8u; ++ni) {
+        uint b = tb[ni];
+        uint a = subgroupShuffle(b, shuf4);
+        uint s = (b >> 20u) | (a << 12u);
+        acc_tile_dp4a(
+          (s >> 8u) & 0xFFFFu, (s >> 4u) & 0xFFFFu, s & 0xFFFFu, b >> 16u,
+          (b >> 12u) & 0xFFFFu, (b >> 8u) & 0xFFFFu, (b >> 4u) & 0xFFFFu, b & 0xFFFFu,
+          s1_0, s1_1, s1_2, s1_3, s2_0, s2_1, s2_2, s2_3, acc1[ni], acc2[ni]);
+      }
+    } else if (BITS == 3u) {
+      // Zero-LDS K=3! 8 tiles = 192 words = 6 coalesced words/lane -> load all 8 tiles at once!
+      // Each tile is 24 words (< 32 lanes): lanes 0..23 hold each tile's 24 words in registers,
+      // wait: even better, lanes 0..23 load tile[ni] directly (8 loads/lane, 8x MLP, ZERO LDS!),
+      // and subgroupShuffle distributes a and b to all 32 lanes!
+      U32 T = U32(rowTileBase);
+      uint tw[8];
+      uint clampLane = min(lane, 23u);
+      [[unroll]] for (uint ni = 0u; ni < 8u; ++ni) tw[ni] = T.v[ni * 24u + clampLane];
+      [[unroll]] for (uint ni = 0u; ni < 8u; ++ni) {
+        uint a = subgroupShuffle(tw[ni], k3_i0);
+        uint b = subgroupShuffle(tw[ni], k3_i2);
+        uint64_t m64 = (uint64_t(a) << 32ul) | uint64_t(b);
+        uint t7 = uint(m64 >> k3_s2);
+        uint t3 = uint(m64 >> (k3_s2 + 12u));
+        acc_tile_dp4a(
+          (t3 >> 9u) & 0xFFFFu, (t3 >> 6u) & 0xFFFFu, (t3 >> 3u) & 0xFFFFu, t3 & 0xFFFFu,
+          (t7 >> 9u) & 0xFFFFu, (t7 >> 6u) & 0xFFFFu, (t7 >> 3u) & 0xFFFFu, t7 & 0xFFFFu,
+          s1_0, s1_1, s1_2, s1_3, s2_0, s2_1, s2_2, s2_3, acc1[ni], acc2[ni]);
+      }
+    } else {
+      // K=7: 2 groups of 4 adjacent n-tiles, issue all 7 words/lane in 1 burst!
+      [[unroll]] for (uint grp = 0u; grp < 2u; ++grp) {
+        U32 T = U32(rowTileBase + uint64_t(grp * 4u * TILE_U32) * 4u);
+        uint vld[7];
+        [[unroll]] for (uint u = 0u; u < 7u; ++u) vld[u] = T.v[u * 32u + lane];
+        [[unroll]] for (uint u = 0u; u < 7u; ++u) s_tile[sg][u * 32u + lane] = vld[u];
+        subgroupMemoryBarrierShared();
+        [[unroll]] for (uint ti = 0u; ti < 4u; ++ti) {
+          uint baseOff = ti * 56u;
+          uint u0 = s_tile[sg][baseOff + k7_idx0];
+          uint u1 = s_tile[sg][baseOff + k7_idx1];
+          uint u2 = s_tile[sg][baseOff + k7_idx2];
+          uint64_t m12 = (uint64_t(u1) << 32ul) | uint64_t(u2);
+          uint64_t m01 = (uint64_t(u0) << 32ul) | uint64_t(u1);
+          uint lo  = uint(m12 >> k7_sh);
+          uint mid = uint(m01 >> k7_sh);
+          uint hi  = u0 >> k7_sh;
+          uint m0  = (lo >> 21u) | (mid << 11u);
+          uint w0  = ((mid >> 17u) | (hi << 15u)) & 0xFFFFu;
+          uint ni = grp * 4u + ti;
+          acc_tile_dp4a(
+            w0, (mid >> 10u) & 0xFFFFu, (m0 >> 14u) & 0xFFFFu, (m0 >> 7u) & 0xFFFFu,
+            m0 & 0xFFFFu, (lo >> 14u) & 0xFFFFu, (lo >> 7u) & 0xFFFFu, lo & 0xFFFFu,
+            s1_0, s1_1, s1_2, s1_3, s2_0, s2_1, s2_2, s2_3, acc1[ni], acc2[ni]);
+        }
+      }
+    }
+  }
+
+  float q1 = F32(aBase).v[0];
+  float q2 = F32(aBase).v[1];
+  float biasTerm = (1536.0 * MUL1_K_INV_F + MUL1_K_BIAS_F) * F32(aBase).v[2];
+
+  [[unroll]] for (uint ni = 0u; ni < 8u; ++ni) {
+    acc1[ni] += subgroupShuffleXor(acc1[ni], 1u);
+    acc1[ni] += subgroupShuffleXor(acc1[ni], 2u);
+    if (RESIDUAL != 0u) {
+      acc2[ni] += subgroupShuffleXor(acc2[ni], 1u);
+      acc2[ni] += subgroupShuffleXor(acc2[ni], 2u);
+    }
+    if (m == 0u) {
+      vec2 val = MUL1_K_INV_F * (q1 * vec2(acc1[ni]) + (RESIDUAL != 0u ? q2 * vec2(acc2[ni]) : vec2(0.0)));
+      s_red[sg][ni * 16u + col0]      = val.x;
+      s_red[sg][ni * 16u + col0 + 8u] = val.y;
+    }
+  }
+  barrier();
+
+  if (sg == 0u) {
+    uint base4 = lane * 4u;
+    vec4 v = vec4(biasTerm);
+    [[unroll]] for (uint w = 0u; w < WAVES; ++w) {
+      v += vec4(s_red[w][base4 + 0u], s_red[w][base4 + 1u], s_red[w][base4 + 2u], s_red[w][base4 + 3u]);
+    }
+    if (DO_HAD_OUT != 0u) {
+      had128_wave(v, lane);
+      V2U SV = V2U(p.svh + uint64_t(expert * p.N + nb0 * 16u) * 2u);
+      uvec2 svp = SV.v[lane];
+      v *= vec4(unpackHalf2x16(svp.x), unpackHalf2x16(svp.y));
+    }
+    F4 OUT4 = F4(p.out_ + uint64_t(slot) * uint64_t(p.outStrideF) * 4u + uint64_t(nb0 * 16u) * 4u);
+    OUT4.v[lane] = v;
+  }
+}

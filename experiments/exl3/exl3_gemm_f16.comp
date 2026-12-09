@@ -1,0 +1,250 @@
+#version 460
+// EXL3 mul1 128x128 FP16 WMMA Prefill GEMM (pure Vulkan RDNA3) with optional fused H128 * svh epilogue.
+// Supports BOTH dense prefill (cnt == 0) and MoE routed-expert prefill (cnt != 0, 3D grid z = expert).
+// - 256 threads (8 waves, 4x2 subgroup grid): each wave owns 32 N-cols x 64 tokens (acc[2][4] FP32).
+// - KS = 32 (2 k-tiles of 16): wave sg (0..7) decodes n-tile sg for kt=0,1 directly into Wp[128][18]
+//   as packed f16vec2 with ZERO lane shuffles and ZERO LDS bank conflicts!
+// - Fused H128 * svh epilogue reuses Wp/Ap staging (0 extra DRAM passes!).
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+#include "exl3_common.glsl"
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint BITS = 3;
+layout(constant_id = 1) const uint MUL_MODE = 1;
+layout(constant_id = 2) const uint DO_HAD_OUT = 1;
+layout(constant_id = 3) const uint SW = 4;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t trellis, x_had, svh, y, cnt, off;
+  uint K, N, T, expertStrideBytes, xStrideH, yStrideF;
+} p;
+
+const uint TN = 128u, TM = 128u, KS = 32u;
+const uint KP_U32 = 18u; // 18 uint32 = 36 halfs = 72 B row stride (0-way bank conflict!)
+const uint TILE_U32 = 8u * BITS;
+
+// Wp: 128 * 18 * 4 = 9,216 B, Ap: 128 * 18 * 4 = 9,216 B
+shared uint Wp[TN * KP_U32];
+shared uint Ap[TM * KP_U32];
+// Epilogue staging for 16 tokens x 128 cols x 2 sgM groups = 16,384 B (kept separate or wait:
+// total LDS with s_tile[8][56]=1792 B + Wp(9216) + Ap(9216) = 20,224 B -> 3 WGs/CU if epilogue reuses Wp+Ap!)
+// We reuse Wp (first 8192 B = 16*128 floats for sgM=0) and Ap (first 8192 B = 16*128 floats for sgM=1)!
+shared uint s_tile[8][TILE_U32];
+
+void extract8_from_lds(uint sg, uint lane,
+                       out uint w0, out uint w1, out uint w2, out uint w3,
+                       out uint w4, out uint w5, out uint w6, out uint w7) {
+  if (BITS == 3u) {
+    uint t0 = lane << 3u;
+    uint b1 = (t0 + 257u) * 3u;
+    uint b0 = b1 - 16u;
+    uint b2 = b1 + 21u;
+    uint i0 = wrap_w(b0 >> 5u, 24u);
+    uint i2 = wrap_w((b2 - 1u) >> 5u, 24u);
+    uint s2 = (0u - b2) & 31u;
+    uint a = s_tile[sg][i0];
+    uint b = s_tile[sg][i2];
+    uint t7 = fshf_r(b, a, s2);
+    w7 = t7 & 0xFFFFu;
+    w6 = (t7 >> 3u) & 0xFFFFu;
+    w5 = (t7 >> 6u) & 0xFFFFu;
+    w4 = (t7 >> 9u) & 0xFFFFu;
+    uint t3 = fshift_any(b, a, s2 + 12u);
+    w3 = t3 & 0xFFFFu;
+    w2 = (t3 >> 3u) & 0xFFFFu;
+    w1 = (t3 >> 6u) & 0xFFFFu;
+    w0 = (t3 >> 9u) & 0xFFFFu;
+  } else if (BITS == 7u) {
+    uint i0 = (56u * lane + 1783u) >> 5u;
+    uint idx0 = wrap_w(i0, 56u);
+    uint idx1 = idx0 == 55u ? 0u : idx0 + 1u;
+    uint idx2 = idx1 == 55u ? 0u : idx1 + 1u;
+    uint u0 = s_tile[sg][idx0];
+    uint u1 = s_tile[sg][idx1];
+    uint u2 = s_tile[sg][idx2];
+    uint sh = ((lane + 1u) & 3u) << 3u;
+    uint lo  = fshf_r(u2, u1, sh);
+    uint mid = fshf_r(u1, u0, sh);
+    uint hi  = u0 >> sh;
+    uint m0  = fshf_r(lo, mid, 21u);
+    w7 = lo & 0xFFFFu;
+    w6 = (lo >> 7u) & 0xFFFFu;
+    w5 = (lo >> 14u) & 0xFFFFu;
+    w4 = m0 & 0xFFFFu;
+    w3 = (m0 >> 7u) & 0xFFFFu;
+    w2 = (m0 >> 14u) & 0xFFFFu;
+    w1 = (mid >> 10u) & 0xFFFFu;
+    w0 = fshf_r(mid, hi, 17u) & 0xFFFFu;
+  } else {
+    uint words = TILE_U32;
+    uint t0 = lane << 3u;
+    uint w[8];
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+      uint b0 = (t0 + j + 257u) * BITS - 16u;
+      uint b1 = b0 + 16u;
+      uint i0 = wrap_w(b0 >> 5u, words);
+      uint i1 = wrap_w((b1 - 1u) >> 5u, words);
+      uint s0 = (0u - b1) & 31u;
+      uint a = s_tile[sg][i0];
+      uint b = s_tile[sg][i1];
+      w[j] = fshf_r(b, a, s0) & 0xFFFFu;
+    }
+    w0 = w[0]; w1 = w[1]; w2 = w[2]; w3 = w[3];
+    w4 = w[4]; w5 = w[5]; w6 = w[6]; w7 = w[7];
+  }
+}
+
+void decode_tile_to_wp(uint64_t tilePtr, uint sg, uint lane, uint ktLocal) {
+  uint w0, w1, w2, w3, w4, w5, w6, w7;
+  if (BITS == 4u) {
+    U32 T = U32(tilePtr);
+    uint b = T.v[lane];
+    uint a = subgroupShuffle(b, (lane + 31u) & 31u);
+    uint s = (b >> 20u) | (a << 12u);
+    w7 = b & 0xFFFFu;
+    w6 = (b >> 4u) & 0xFFFFu;
+    w5 = (b >> 8u) & 0xFFFFu;
+    w4 = (b >> 12u) & 0xFFFFu;
+    w3 = b >> 16u;
+    w2 = s & 0xFFFFu;
+    w1 = (s >> 4u) & 0xFFFFu;
+    w0 = (s >> 8u) & 0xFFFFu;
+  } else {
+    U32 T = U32(tilePtr);
+    if (lane < TILE_U32) s_tile[sg][lane] = T.v[lane];
+    if (TILE_U32 > 32u && (lane + 32u) < TILE_U32) s_tile[sg][lane + 32u] = T.v[lane + 32u];
+    subgroupMemoryBarrierShared();
+    extract8_from_lds(sg, lane, w0, w1, w2, w3, w4, w5, w6, w7);
+  }
+  uint col0 = lane >> 2u;
+  uint m = lane & 3u;
+  uint nBase0 = (sg * 16u + col0) * KP_U32 + ktLocal * 8u;
+  uint nBase1 = (sg * 16u + col0 + 8u) * KP_U32 + ktLocal * 8u;
+  Wp[nBase0 + m]      = packFloat2x16(decode_mul1_f16x2(w0, w1, MUL_MODE));
+  Wp[nBase0 + m + 4u] = packFloat2x16(decode_mul1_f16x2(w2, w3, MUL_MODE));
+  Wp[nBase1 + m]      = packFloat2x16(decode_mul1_f16x2(w4, w5, MUL_MODE));
+  Wp[nBase1 + m + 4u] = packFloat2x16(decode_mul1_f16x2(w6, w7, MUL_MODE));
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint gx = gl_WorkGroupID.x;
+  uint gy = gl_WorkGroupID.y;
+  uint expert = gl_WorkGroupID.z;
+
+  uint tStart = 0u, tCount = p.T;
+  if (p.cnt != uint64_t(0)) {
+    tCount = U32(p.cnt).v[expert];
+    tStart = U32(p.off).v[expert];
+  } else if (SW > 1u) {
+    uint nx = gl_NumWorkGroups.x, ny = gl_NumWorkGroups.y;
+    uint lin = gy * nx + gx;
+    uint gsz = SW * ny;
+    uint gid = lin / gsz;
+    uint x0 = gid * SW;
+    uint w = min(SW, nx - x0);
+    uint rem = lin - gid * gsz;
+    gx = x0 + (rem % w);
+    gy = rem / w;
+  }
+
+  uint nb0 = gx * 8u; // 8 n-tiles = 128 cols
+  uint t0 = gy * TM;
+  if (t0 >= tCount || nb0 * 16u >= p.N) return;
+  uint nt = min(TM, tCount - t0);
+
+  uint sgN = sg & 3u, sgM = sg >> 2u;
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[2][4];
+  [[unroll]] for (uint j = 0u; j < 2u; ++j)
+    [[unroll]] for (uint i = 0u; i < 4u; ++i)
+      acc[j][i] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+  uint KT = p.K >> 4u;
+  uint NT = p.N >> 4u;
+  uint64_t tBase = p.trellis + uint64_t(expert) * uint64_t(p.expertStrideBytes);
+
+  // Activation loader: 256 threads load 128 tokens x 32 halfs (64B/tok) = 2 threads/token, uvec4 (16B) x 2 each!
+  uint ar = tid >> 1u, ah = tid & 1u;
+  uint aTok = tStart + t0 + min(ar, nt - 1u);
+  bool aOk = ar < nt;
+  uint64_t xRowPtr = p.x_had + uint64_t(aTok) * uint64_t(p.xStrideH) * 2u;
+
+  for (uint kt = 0u; kt < KT; kt += 2u) {
+    if (kt > 0u) barrier();
+    // Stage activations Ap[128][18] (32 halfs = 16 uint32 = 4 uvec4 per row; 2 threads/row -> 2 uvec4 each)
+    V4 X4 = V4(xRowPtr + uint64_t(kt * 16u) * 2u);
+    uvec4 xa = aOk ? X4.v[ah * 2u + 0u] : uvec4(0u);
+    uvec4 xb = aOk ? X4.v[ah * 2u + 1u] : uvec4(0u);
+    uint aDst = ar * KP_U32 + ah * 8u;
+    Ap[aDst + 0u] = xa.x; Ap[aDst + 1u] = xa.y; Ap[aDst + 2u] = xa.z; Ap[aDst + 3u] = xa.w;
+    Ap[aDst + 4u] = xb.x; Ap[aDst + 5u] = xb.y; Ap[aDst + 6u] = xb.z; Ap[aDst + 7u] = xb.w;
+
+    // Decode 2 k-tiles for wave sg's n-tile directly into Wp[128][18]
+    uint64_t tp0 = tBase + uint64_t(((kt + 0u) * NT + nb0 + sg) * TILE_U32) * 4u;
+    uint64_t tp1 = tBase + uint64_t(((kt + 1u) * NT + nb0 + sg) * TILE_U32) * 4u;
+    decode_tile_to_wp(tp0, sg, lane, 0u);
+    decode_tile_to_wp(tp1, sg, lane, 1u);
+    barrier();
+
+    [[unroll]] for (uint kk = 0u; kk < 2u; ++kk) {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
+      coopMatLoad(b0, Wp, (sgN * 32u +  0u) * KP_U32 + kk * 8u, KP_U32, gl_CooperativeMatrixLayoutColumnMajor);
+      coopMatLoad(b1, Wp, (sgN * 32u + 16u) * KP_U32 + kk * 8u, KP_U32, gl_CooperativeMatrixLayoutColumnMajor);
+      [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+        coopMatLoad(a, Ap, (sgM * 64u + i * 16u) * KP_U32 + kk * 8u, KP_U32, gl_CooperativeMatrixLayoutRowMajor);
+        acc[0][i] = coopMatMulAdd(a, b0, acc[0][i]);
+        acc[1][i] = coopMatMulAdd(a, b1, acc[1][i]);
+      }
+    }
+  }
+
+  // Epilogue: reuse Wp (sgM=0) and Ap (sgM=1) as 16 x 128 float staging (8,192 B each)
+  // Process 16 tokens per sgM group at a time (4 iterations for i = 0..3) so we can run fused H128 * svh!
+  vec4 sv = vec4(1.0);
+  if (DO_HAD_OUT != 0u) {
+    V2U SV = V2U(p.svh + uint64_t(expert * p.N + nb0 * 16u) * 2u);
+    uvec2 svp = SV.v[lane];
+    sv = vec4(unpackHalf2x16(svp.x), unpackHalf2x16(svp.y));
+  }
+
+  [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+    barrier();
+    // Each wave stores its 16x32 block into Wp (sgM==0) or Ap (sgM==1), stride = 128 uint32 (floats)
+    if (sgM == 0u) {
+      coopMatStore(acc[0][i], Wp, sgN * 32u +  0u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatStore(acc[1][i], Wp, sgN * 32u + 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+    } else {
+      coopMatStore(acc[0][i], Ap, sgN * 32u +  0u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatStore(acc[1][i], Ap, sgN * 32u + 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+    // Each of the 4 waves in sgM group owns 4 of the 16 tokens, runs register H128 * svh, stores F4!
+    [[unroll]] for (uint rt = 0u; rt < 4u; ++rt) {
+      uint tokLocal = sgN * 4u + rt;
+      uint tokInTile = sgM * 64u + i * 16u + tokLocal;
+      if (tokInTile < nt) {
+        uint base = tokLocal * 128u + lane * 4u;
+        vec4 v;
+        if (sgM == 0u) {
+          v = vec4(uintBitsToFloat(Wp[base + 0u]), uintBitsToFloat(Wp[base + 1u]),
+                   uintBitsToFloat(Wp[base + 2u]), uintBitsToFloat(Wp[base + 3u]));
+        } else {
+          v = vec4(uintBitsToFloat(Ap[base + 0u]), uintBitsToFloat(Ap[base + 1u]),
+                   uintBitsToFloat(Ap[base + 2u]), uintBitsToFloat(Ap[base + 3u]));
+        }
+        if (DO_HAD_OUT != 0u) {
+          had128_wave(v, lane);
+          v *= sv;
+        }
+        uint gTok = tStart + t0 + tokInTile;
+        F4 OUT4 = F4(p.y + uint64_t(gTok) * uint64_t(p.yStrideF) * 4u + uint64_t(nb0 * 16u) * 4u);
+        OUT4.v[lane] = v;
+      }
+    }
+  }
+}

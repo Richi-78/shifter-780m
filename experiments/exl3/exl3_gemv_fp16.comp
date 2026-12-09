@@ -1,0 +1,160 @@
+#version 460
+// EXL3 mul1 FP16-activation Decode GEMV v2 (pure Vulkan RDNA3) + fused H128 * svh epilogue.
+// Key RDNA3 optimizations over v1:
+//   - 8-tile VMEM load batching (8x MLP) so global DRAM fetches overlap with decode math.
+//   - Zero-LDS subgroupShuffle extraction for BOTH K=4 and K=3!
+//   - Branchless 64-bit funnel shift for K=3 and K=7.
+//   - Configurable WG_THREADS (128 = 4 waves, 256 = 8 waves).
+#extension GL_EXT_control_flow_attributes : require
+#include "exl3_common.glsl"
+
+layout(local_size_x_id = 3) in;
+layout(constant_id = 0) const uint BITS = 3;
+layout(constant_id = 1) const uint MUL_MODE = 0;
+layout(constant_id = 2) const uint DO_HAD_OUT = 1;
+layout(constant_id = 3) const uint WG_THREADS = 128;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t trellis, x_had, svh, out_, sel;
+  uint K, N, expertStrideBytes, xStrideH, outStrideF;
+} p;
+
+const uint WAVES = WG_THREADS / 32u;
+const uint TILE_U32 = 8u * BITS;
+
+shared uint s_tile[8][4 * TILE_U32];
+shared float s_red[8][128];
+
+void main() {
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint nb0 = gl_WorkGroupID.x * 8u;
+  uint slot = gl_WorkGroupID.y;
+  uint expert = (p.sel != uint64_t(0)) ? U32(p.sel).v[slot] : slot;
+
+  uint KT = p.K >> 4u;
+  uint NT = p.N >> 4u;
+  uint64_t tBase = p.trellis + uint64_t(expert) * uint64_t(p.expertStrideBytes);
+  uint64_t xBase = p.x_had + uint64_t(slot) * uint64_t(p.xStrideH) * 2u;
+
+  uint m = lane & 3u;
+  uint col0 = lane >> 2u;
+
+  uint k3_i0 = 0u, k3_i2 = 0u, k3_s2 = 0u;
+  if (BITS == 3u) {
+    uint t0 = lane << 3u;
+    uint b1 = (t0 + 257u) * 3u;
+    k3_i0 = wrap_w((b1 - 16u) >> 5u, 24u);
+    k3_i2 = wrap_w((b1 + 20u) >> 5u, 24u);
+    k3_s2 = (0u - (b1 + 21u)) & 31u;
+  }
+  uint k7_idx0 = 0u, k7_idx1 = 0u, k7_idx2 = 0u, k7_sh = 0u;
+  if (BITS == 7u) {
+    uint i0 = (56u * lane + 1783u) >> 5u;
+    k7_idx0 = wrap_w(i0, 56u);
+    k7_idx1 = k7_idx0 == 55u ? 0u : k7_idx0 + 1u;
+    k7_idx2 = k7_idx1 == 55u ? 0u : k7_idx1 + 1u;
+    k7_sh = ((lane + 1u) & 3u) << 3u;
+  }
+
+  vec2 acc[8];
+  [[unroll]] for (uint ni = 0u; ni < 8u; ++ni) acc[ni] = vec2(0.0);
+
+  uint shuf4 = (lane + 31u) & 31u;
+  uint clampLane = min(lane, 23u);
+
+  for (uint kt = sg; kt < KT; kt += WAVES) {
+    F16V2 XH2 = F16V2(xBase + uint64_t(kt * 16u) * 2u);
+    vec2 x01 = vec2(XH2.v[m]);
+    vec2 x23 = vec2(XH2.v[m + 4u]);
+    uint64_t rowTileBase = tBase + uint64_t((kt * NT + nb0) * TILE_U32) * 4u;
+
+    if (BITS == 4u) {
+      U32 T = U32(rowTileBase);
+      uint tb[8];
+      [[unroll]] for (uint ni = 0u; ni < 8u; ++ni) tb[ni] = T.v[ni * 32u + lane];
+      [[unroll]] for (uint ni = 0u; ni < 8u; ++ni) {
+        uint b = tb[ni];
+        uint a = subgroupShuffle(b, shuf4);
+        uint s = (b >> 20u) | (a << 12u);
+        vec2 d01 = vec2(decode_mul1_f16x2((s >> 8u) & 0xFFFFu, (s >> 4u) & 0xFFFFu, MUL_MODE));
+        vec2 d23 = vec2(decode_mul1_f16x2(s & 0xFFFFu, b >> 16u, MUL_MODE));
+        vec2 d45 = vec2(decode_mul1_f16x2((b >> 12u) & 0xFFFFu, (b >> 8u) & 0xFFFFu, MUL_MODE));
+        vec2 d67 = vec2(decode_mul1_f16x2((b >> 4u) & 0xFFFFu, b & 0xFFFFu, MUL_MODE));
+        acc[ni].x += dot(d01, x01) + dot(d23, x23);
+        acc[ni].y += dot(d45, x01) + dot(d67, x23);
+      }
+    } else if (BITS == 3u) {
+      U32 T = U32(rowTileBase);
+      uint tw[8];
+      [[unroll]] for (uint ni = 0u; ni < 8u; ++ni) tw[ni] = T.v[ni * 24u + clampLane];
+      [[unroll]] for (uint ni = 0u; ni < 8u; ++ni) {
+        uint a = subgroupShuffle(tw[ni], k3_i0);
+        uint b = subgroupShuffle(tw[ni], k3_i2);
+        uint64_t m64 = (uint64_t(a) << 32ul) | uint64_t(b);
+        uint t7 = uint(m64 >> k3_s2);
+        uint t3 = uint(m64 >> (k3_s2 + 12u));
+        vec2 d01 = vec2(decode_mul1_f16x2((t3 >> 9u) & 0xFFFFu, (t3 >> 6u) & 0xFFFFu, MUL_MODE));
+        vec2 d23 = vec2(decode_mul1_f16x2((t3 >> 3u) & 0xFFFFu, t3 & 0xFFFFu, MUL_MODE));
+        vec2 d45 = vec2(decode_mul1_f16x2((t7 >> 9u) & 0xFFFFu, (t7 >> 6u) & 0xFFFFu, MUL_MODE));
+        vec2 d67 = vec2(decode_mul1_f16x2((t7 >> 3u) & 0xFFFFu, t7 & 0xFFFFu, MUL_MODE));
+        acc[ni].x += dot(d01, x01) + dot(d23, x23);
+        acc[ni].y += dot(d45, x01) + dot(d67, x23);
+      }
+    } else {
+      [[unroll]] for (uint grp = 0u; grp < 2u; ++grp) {
+        U32 T = U32(rowTileBase + uint64_t(grp * 4u * TILE_U32) * 4u);
+        uint vld[7];
+        [[unroll]] for (uint u = 0u; u < 7u; ++u) vld[u] = T.v[u * 32u + lane];
+        [[unroll]] for (uint u = 0u; u < 7u; ++u) s_tile[sg][u * 32u + lane] = vld[u];
+        subgroupMemoryBarrierShared();
+        [[unroll]] for (uint ti = 0u; ti < 4u; ++ti) {
+          uint baseOff = ti * 56u;
+          uint u0 = s_tile[sg][baseOff + k7_idx0];
+          uint u1 = s_tile[sg][baseOff + k7_idx1];
+          uint u2 = s_tile[sg][baseOff + k7_idx2];
+          uint64_t m12 = (uint64_t(u1) << 32ul) | uint64_t(u2);
+          uint64_t m01 = (uint64_t(u0) << 32ul) | uint64_t(u1);
+          uint lo  = uint(m12 >> k7_sh);
+          uint mid = uint(m01 >> k7_sh);
+          uint hi  = u0 >> k7_sh;
+          uint m0  = (lo >> 21u) | (mid << 11u);
+          uint w0  = ((mid >> 17u) | (hi << 15u)) & 0xFFFFu;
+          vec2 d01 = vec2(decode_mul1_f16x2(w0, (mid >> 10u) & 0xFFFFu, MUL_MODE));
+          vec2 d23 = vec2(decode_mul1_f16x2((m0 >> 14u) & 0xFFFFu, (m0 >> 7u) & 0xFFFFu, MUL_MODE));
+          vec2 d45 = vec2(decode_mul1_f16x2(m0 & 0xFFFFu, (lo >> 14u) & 0xFFFFu, MUL_MODE));
+          vec2 d67 = vec2(decode_mul1_f16x2((lo >> 7u) & 0xFFFFu, lo & 0xFFFFu, MUL_MODE));
+          uint ni = grp * 4u + ti;
+          acc[ni].x += dot(d01, x01) + dot(d23, x23);
+          acc[ni].y += dot(d45, x01) + dot(d67, x23);
+        }
+      }
+    }
+  }
+
+  [[unroll]] for (uint ni = 0u; ni < 8u; ++ni) {
+    acc[ni] += subgroupShuffleXor(acc[ni], 1u);
+    acc[ni] += subgroupShuffleXor(acc[ni], 2u);
+    if (m == 0u) {
+      s_red[sg][ni * 16u + col0]      = acc[ni].x;
+      s_red[sg][ni * 16u + col0 + 8u] = acc[ni].y;
+    }
+  }
+  barrier();
+
+  if (sg == 0u) {
+    uint base4 = lane * 4u;
+    vec4 v = vec4(0.0);
+    [[unroll]] for (uint w = 0u; w < WAVES; ++w) {
+      v += vec4(s_red[w][base4 + 0u], s_red[w][base4 + 1u], s_red[w][base4 + 2u], s_red[w][base4 + 3u]);
+    }
+    if (DO_HAD_OUT != 0u) {
+      had128_wave(v, lane);
+      V2U SV = V2U(p.svh + uint64_t(expert * p.N + nb0 * 16u) * 2u);
+      uvec2 svp = SV.v[lane];
+      v *= vec4(unpackHalf2x16(svp.x), unpackHalf2x16(svp.y));
+    }
+    F4 OUT4 = F4(p.out_ + uint64_t(slot) * uint64_t(p.outStrideF) * 4u + uint64_t(nb0 * 16u) * 4u);
+    OUT4.v[lane] = v;
+  }
+}
