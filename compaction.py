@@ -516,6 +516,16 @@ class CompactionManager:
         t0_h = turns[0].turn_hash[:16] if turns else "empty"
         return f"{sys_h}:{t0_h}"
 
+    def session_key_for(self, messages: List[Dict[str, Any]], tools: Any = None) -> Optional[str]:
+        """Session key for `messages`, computed without the real token counts.
+
+        Turn hashes are estimator-independent (pure content hashes), so this
+        matches the key `apply()` / `plan_candidate()` would derive."""
+        prefix_end, turns = segment_turns(messages, default_text_token_estimator)
+        if not turns:
+            return None
+        return self._session_key(messages[:prefix_end], tools, turns)
+
     def _get_session(self, key: str) -> _SessionState:
         st = self._sessions.get(key)
         if st is not None:

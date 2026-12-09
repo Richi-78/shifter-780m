@@ -276,6 +276,24 @@ class TestCompactionPolicyAndSawtooth(unittest.TestCase):
         self.assertFalse(post_promote.rebuilt)
         self.assertEqual(post_promote.compacted_turns, plan.target_k)
 
+    def test_session_key_for_matches_plan_candidate(self):
+        cfg = compaction.CompactionConfig(
+            mode="bg_mask", start_tokens=2000, bg_start_tokens=1300,
+            target_tokens=700, protect_tokens=400, min_savings=200, min_tool_tokens=100,
+        )
+        mgr = compaction.CompactionManager(cfg)
+        convo = [{"role": "system", "content": "sys"}]
+        for t in range(3):
+            convo.extend(make_tool_turn(t, f"User {t}", ["Z" * 1800]))
+        plan = mgr.plan_candidate(convo, allow_last_turn=True)
+        self.assertIsNotNone(plan)
+        # The cheap key used when recording a finished turn must match the
+        # planner's key so an in-flight candidate is never spuriously diverged.
+        self.assertEqual(mgr.session_key_for(convo), plan.session_key)
+        # An interleaved conversation must map to a different session key.
+        other = [{"role": "system", "content": "sys"}] + make_tool_turn(0, "Other", ["Q" * 1800])
+        self.assertNotEqual(mgr.session_key_for(other), plan.session_key)
+
 
 class TestServeIntegrationAndQwen4Template(unittest.TestCase):
     def test_usage_reporting_flag(self):

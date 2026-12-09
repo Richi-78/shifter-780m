@@ -107,6 +107,7 @@ For tool responses inside compacted turns (`index < k`) whose original size exce
   - GPU `snapshot(kv=True)` / `restore`: `39.40 ms` / `14.68 ms` @ `16K`, `79.44 ms` / `25.27 ms` @ `32K`.
 - **Phase 3 (`bg_mask`, implemented in `src/model.cpp`, `src/serve.cpp`, `compaction.py`, `serve.py`):**
   - Added `free_snapshot` and `mem_info` stdio ops in C++ plus `CAND_SLOT`/`FG_SAVE_SLOT` preemptible background prefill, conversation-growth catch-up, and atomic promotion in `serve.py`.
+  - Background candidates are tracked **per conversation session key**: an interleaved conversation (title request, another client, LXA compaction probe) updates only its own recorded state and revision, so it cannot abandon an in-flight candidate for the main session.
   - Verified on `qwen4-exl3-4.17bpw`: background candidate prefill preempted cleanly (`3s` gap, foreground restored `23,125` cached tokens with `6.605s` TTFT), resumed from `pos=3662` with catch-up to `19,810`, atomically promoted (`background_compaction_tokens=19,220`), and served `turn_7` (`30,623` original -> `23,553` effective) with `19,810` cached tokens (`8.767s` TTFT, `constraint_ok=true`).
 
 ### Phase 4–6 Roadmap

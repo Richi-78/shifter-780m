@@ -25,6 +25,7 @@ import threading
 import time
 import urllib.request
 import uuid
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools"))
@@ -60,6 +61,7 @@ ACTIVE_SPLIT_SLOT = PIN_SLOTS + 2
 EPHEMERAL_SAVE_SLOT = PIN_SLOTS + 3
 CAND_SLOT = PIN_SLOTS + 4
 FG_SAVE_SLOT = PIN_SLOTS + 5
+BG_MAX_SESSIONS = 8    # conversational sessions tracked for background compaction
 DEFAULT_CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "shifter-780m")
 
 
@@ -1046,7 +1048,7 @@ class Model:
         self._bg_state_lock = threading.Lock()
         self._bg_event = threading.Event()
         self._bg_stop = False
-        self._latest_convo = None
+        self._latest_convos: "OrderedDict[str, dict]" = OrderedDict()
         self._convo_rev = 0
         self._bg_candidate = None
         self._bg_promoted_info = None
@@ -1318,26 +1320,38 @@ class Model:
                 msgs = comp_res.messages
             if comp_res.rebuilt and self.compaction_config.background_enabled():
                 with self._bg_state_lock:
-                    self._bg_candidate = None
-                    self._bg_promoted_info = None
+                    cand = self._bg_candidate
+                    if cand is not None and comp_res.session_key and cand["session_key"] == comp_res.session_key:
+                        self._bg_candidate = None
+                    pinfo = self._bg_promoted_info
+                    if pinfo is not None and comp_res.session_key and pinfo["session_key"] == comp_res.session_key:
+                        self._bg_promoted_info = None
         prompt, keys, spans, msgs_sub, sentinels = self._render_and_encode(
             msgs, body.get("tools"), tkw, add_generation_prompt=True
         )
         return prompt, keys, spans, (msgs_sub, sentinels, comp_res, tok_delta)
 
     def notify_turn_finished(self, orig_messages, assistant_msg, tools, tkw):
-        """Record latest authoritative conversation and wake background compaction."""
+        """Record the latest authoritative state of this conversation's session."""
         if not self.compaction_config.background_enabled():
             return
         full_msgs = normalize_messages(list(orig_messages) + [assistant_msg])
+        key = self.compactor.session_key_for(full_msgs, tools)
+        if key is None:
+            return
         with self._bg_state_lock:
             self._convo_rev += 1
-            self._latest_convo = {
-                "messages": full_msgs,
-                "tools": tools,
-                "tkw": dict(tkw),
-                "revision": self._convo_rev,
-            }
+            rec = self._latest_convos.get(key)
+            if rec is None:
+                rec = {"messages": [], "tools": None, "tkw": {}, "revision": 0}
+                self._latest_convos[key] = rec
+            rec["messages"] = full_msgs
+            rec["tools"] = tools
+            rec["tkw"] = dict(tkw)
+            rec["revision"] = self._convo_rev
+            self._latest_convos.move_to_end(key)
+            while len(self._latest_convos) > BG_MAX_SESSIONS:
+                self._latest_convos.popitem(last=False)
         self._bg_event.set()
 
     def _abandon_bg_candidate(self, e):
@@ -1369,20 +1383,36 @@ class Model:
                     break
 
                 with self._bg_state_lock:
-                    latest = self._latest_convo
+                    convos = dict(self._latest_convos)
                     cand = self._bg_candidate
-                if latest is None:
+                if not convos:
                     break
 
-                # Plan or update candidate tokens when conversation advanced.
+                # Resume/update the active candidate for its own session, or pick
+                # the most recently updated session that still warrants one.
                 need_abandon = False
-                if cand is None:
-                    with self._compaction_lock:
-                        plan = self.compactor.plan_candidate(
-                            latest["messages"], tools=latest["tools"], allow_last_turn=True
-                        )
-                    if plan is None:
-                        break
+                latest = None
+                plan = None
+                if cand is not None:
+                    latest = convos.get(cand["session_key"])
+                    if latest is None:
+                        need_abandon = True
+                else:
+                    for key in reversed(list(convos)):
+                        rec = convos[key]
+                        with self._compaction_lock:
+                            plan = self.compactor.plan_candidate(
+                                rec["messages"], tools=rec["tools"], allow_last_turn=True
+                            )
+                        if plan is not None:
+                            latest = rec
+                            break
+
+                if cand is None and latest is None:
+                    break
+                if need_abandon:
+                    pass
+                elif cand is None:
                     _, keys, spans, _, _ = self._render_and_encode(
                         plan.compacted_messages, latest["tools"], latest["tkw"], add_generation_prompt=False
                     )
@@ -1472,7 +1502,8 @@ class Model:
                         if e.fg_waiting > 0:
                             break
                         with self._bg_state_lock:
-                            if self._convo_rev != cand["revision"]:
+                            rec = self._latest_convos.get(cand["session_key"])
+                            if rec is None or rec["revision"] != cand["revision"]:
                                 break
                         avail_now = _mem_available_mib()
                         if avail_now is not None and avail_now < self.compaction_config.min_free_mib:
@@ -1489,7 +1520,8 @@ class Model:
                         cand["pos"] = end
 
                     with self._bg_state_lock:
-                        cur_rev = self._convo_rev
+                        rec = self._latest_convos.get(cand["session_key"])
+                        cur_rev = rec["revision"] if rec is not None else None
                         fg_wait = e.fg_waiting
 
                     if cand["pos"] == len(toks) and cur_rev == cand["revision"] and fg_wait == 0:
