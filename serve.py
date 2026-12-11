@@ -67,6 +67,8 @@ PROMPT_SAVE_SLOT = PIN_SLOTS + 6  # state-only rewind point at end-of-prompt (ab
 # pair per conversation plus one spare pair growing up from PIN_SLOTS+8, so
 # +6/+7 here can never collide for any --session-slots N.
 SESSION_BASE_SLOT = PIN_SLOTS + 8  # --session-slots: (KV, split-state) slot pairs of parked conversations
+# Sampling defaults for requests that omit them (--temperature / --top-p / --top-k).
+DEFAULT_SAMPLING = {"temperature": 0.6, "top_p": 0.95, "top_k": 20}
 SESSION_MIN_TOKENS = 2048  # shorter conversations are cheap to prefill again
 SESSION_MIN_FREE_MIB = 1024  # do not park a conversation when host memory is this low
 FEED_CHUNK = 4096          # max tokens per engine feed call, so long prefills stay preemptible
@@ -2458,15 +2460,15 @@ class Model:
             v = body.get(key)
             return default if v is None else cast(v)
 
-        top_k = num("top_k", 20, int)
+        top_k = num("top_k", DEFAULT_SAMPLING["top_k"], int)
         if top_k < 0:
             raise ValueError("top_k must be >= 0")
         rep = num("repetition_penalty", 1.0)
         if not (rep > 0.0):
             raise ValueError("repetition_penalty must be > 0")
         s = {
-            "temperature": num("temperature", 0.6),
-            "top_p": num("top_p", 0.95),
+            "temperature": num("temperature", DEFAULT_SAMPLING["temperature"]),
+            "top_p": num("top_p", DEFAULT_SAMPLING["top_p"]),
             "top_k": top_k,
             "min_p": num("min_p", 0.0),
             "presence_penalty": num("presence_penalty", 0.0),
@@ -3094,6 +3096,9 @@ def main():
     ap.add_argument("--worker-stall-timeout", type=float, default=0.0,
                     help="Kill and restart the engine worker after this many seconds without any reply "
                          "or progress while a request is pending (default 0: off)")
+    ap.add_argument("--temperature", type=float, default=0.6, help="default temperature when a request omits it")
+    ap.add_argument("--top-p", type=float, default=0.95, help="default top_p when a request omits it")
+    ap.add_argument("--top-k", type=int, default=20, help="default top_k when a request omits it")
     ap.add_argument("--no-thinking", action="store_true",
                     help="Default thinking off when requests do not set enable_thinking or reasoning_effort")
     ap.add_argument("--no-preserve-thinking", action="store_true",
@@ -3126,6 +3131,7 @@ def main():
     args = ap.parse_args()
     if args.reasoning_budget < -1:
         ap.error("--reasoning-budget must be >= -1")
+    DEFAULT_SAMPLING.update(temperature=args.temperature, top_p=args.top_p, top_k=args.top_k)
     try:
         os.nice(10)
     except OSError:
