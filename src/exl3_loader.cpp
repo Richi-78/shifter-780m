@@ -1206,15 +1206,38 @@ void Checkpoint::load_mtp_into(const void *stStorePtr) {
   };
 
   // Drop any previously registered MTP weights/tensors so the override is clean.
+  std::set<const uint8_t *> dropped;
   for (auto it = weights_.begin(); it != weights_.end();) {
     if (it->first.rfind("mtp.", 0) == 0) it = weights_.erase(it); else ++it;
   }
   for (auto it = direct_.begin(); it != direct_.end();) {
-    if (it->first.rfind("mtp.", 0) == 0) it = direct_.erase(it); else ++it;
+    if (it->first.rfind("mtp.", 0) == 0) {
+      dropped.insert(it->second.data);
+      it = direct_.erase(it);
+    } else {
+      ++it;
+    }
   }
   for (auto it = scatter_.begin(); it != scatter_.end();) {
-    if (it->first.rfind("mtp.", 0) == 0) it = scatter_.erase(it); else ++it;
+    if (it->first.rfind("mtp.", 0) == 0) {
+      for (const auto &b : it->second) dropped.insert(b.data);
+      it = scatter_.erase(it);
+    } else {
+      ++it;
+    }
   }
+  // Free the host copies the old MTP head owned (decoded INT8/F32 buffers), unless still referenced.
+  for (const auto &kv : direct_) dropped.erase(kv.second.data);
+  for (const auto &kv : scatter_)
+    for (const auto &b : kv.second) dropped.erase(b.data);
+  size_t freedOld = 0;
+  for (auto &b : owned_)
+    if (!b.empty() && dropped.count(b.data())) {
+      freedOld += b.size();
+      std::vector<uint8_t>().swap(b);
+    }
+  if (freedOld)
+    std::fprintf(stderr, "exl3: freed %.0f MiB of the replaced MTP head\n", double(freedOld) / 1048576.0);
 
   // Top-level MTP head: norms, hc_head, input projection [H, 2H].
   reg_f32("mtp.embedding_norm", add_one(st.read_f32("mtp.pre_fc_norm_embedding.weight")), 1, H);
