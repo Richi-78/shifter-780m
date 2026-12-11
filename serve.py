@@ -678,7 +678,9 @@ class Stats:
         self.finishes = {}     # stop/length/tool_calls -> count
         self.busy = 0          # in-flight requests (dashboard "generating" state)
         self.live = {"active": False, "out_tokens": 0, "decode_start": 0.0,
-                     "prefill_s": 0.0, "t0": 0.0}
+                     "prefill_s": 0.0, "t0": 0.0, "phase": "", "prefill_done": 0,
+                     "prefill_total": 0, "prefill_tok_s": None,
+                     "prev_out": 0, "prev_t": 0.0}
 
     def begin(self):
         with self.lock:
@@ -690,8 +692,19 @@ class Stats:
 
     def live_start(self):
         with self.lock:
+            now = time.time()
             self.live.update(active=True, out_tokens=0, decode_start=0.0,
-                             prefill_s=0.0, t0=time.time())
+                             prefill_s=0.0, t0=now, phase="prefill",
+                             prefill_done=0, prefill_total=0, prefill_tok_s=None,
+                             prev_out=0, prev_t=now)
+
+    def live_prefill_progress(self, done, total, tok_s=None):
+        """Live prefill telemetry from the engine progress feed (per chunk)."""
+        with self.lock:
+            self.live["phase"] = "prefill"
+            self.live["prefill_done"] = done
+            self.live["prefill_total"] = total
+            self.live["prefill_tok_s"] = tok_s
 
     def live_prefill_done(self, prefill_s):
         with self.lock:
@@ -700,6 +713,9 @@ class Stats:
     def live_decode_start(self, when):
         with self.lock:
             self.live["decode_start"] = when
+            self.live["phase"] = "decode"
+            self.live["prev_out"] = 0
+            self.live["prev_t"] = when
 
     def live_token(self):
         with self.lock:
@@ -755,7 +771,20 @@ class Stats:
         if live["active"]:
             now = time.time()
             if live["decode_start"]:
-                live["tok_s"] = round(live["out_tokens"] / max(1e-6, now - live["decode_start"]), 1)
+                avg = live["out_tokens"] / max(1e-6, now - live["decode_start"])
+                live["avg_tok_s"] = round(avg, 1)
+                # Instantaneous rate: tokens emitted since the previous /stats
+                # poll (dashboard ticks ~1.5s), so the card shows a live value
+                # per tick instead of the average since decode start. Too early
+                # for a meaningful window -> None, UI falls back to the last
+                # completed request.
+                dt = now - live.get("prev_t", 0.0)
+                if dt >= 0.25:
+                    live["tok_s"] = round((live["out_tokens"] - live.get("prev_out", 0)) / dt, 1)
+                else:
+                    live["tok_s"] = None
+                self.live["prev_out"] = live["out_tokens"]
+                self.live["prev_t"] = now
             live["elapsed_s"] = round(now - live["t0"], 1)
         return {"model": self.name, "capacity": self.capacity,
                 "uptime_s": round(time.time() - self.started, 1),
@@ -909,6 +938,9 @@ function render(d){
   const busy=!!d.busy,live=d.live||{},liveActive=!!live.active;
   const liveTokS=liveActive&&live.tok_s!=null?live.tok_s:null;
   const liveOut=liveActive?(live.out_tokens||0):0;
+  const livePhase=liveActive?(live.phase||""):"";
+  const livePrefill=livePhase==="prefill"&&live.prefill_tok_s!=null?live.prefill_tok_s:null;
+  const liveDecode=livePhase==="decode"&&live.tok_s!=null?live.tok_s:null;
   $("status").className="pill"+(busy?" on":"");
   $("status-text").textContent=busy?"generating":"idle";
   const t=d.totals,h=d.cache_hits||{};
@@ -924,10 +956,14 @@ function render(d){
   $("ctx-cap").textContent="capacity "+fmt(d.capacity);
   if(d.gpu_busy_percent!=null){gpuHist.push(d.gpu_busy_percent);if(gpuHist.length>80)gpuHist.shift();}
   $("cards").innerHTML=[
-    card("chip","Prefill speed",last.prefill_tok_s||"\u2013","tok/s",
-      `session avg <b>${t.prefill_tok_s}</b> tok/s`),
-    card("gauge","Decode speed",liveTokS!=null?liveTokS:(last.tok_s||"\u2013"),"tok/s",
-      `session avg <b>${t.tok_s}</b> tok/s`),
+    card("chip","Prefill speed",livePrefill!=null?livePrefill:(last.prefill_tok_s||"\u2013"),"tok/s",
+      livePrefill!=null
+        ?`prefilling <b>${fmt(live.prefill_done||0)}</b>/${fmt(live.prefill_total||0)} tok \u00b7 session avg <b>${t.prefill_tok_s}</b> tok/s`
+        :`session avg <b>${t.prefill_tok_s}</b> tok/s`),
+    card("gauge","Decode speed",liveDecode!=null?liveDecode:(last.tok_s||"\u2013"),"tok/s",
+      liveDecode!=null
+        ?`now \u00b7 turn avg <b>${live.avg_tok_s!=null?live.avg_tok_s:"\u2013"}</b> tok/s \u00b7 session avg <b>${t.tok_s}</b> tok/s`
+        :`session avg <b>${t.tok_s}</b> tok/s`),
     card("gpu","GPU load",d.gpu_busy_percent==null?"\u2013":d.gpu_busy_percent,"%",
       "GPU busy",gpuHist,"#60a5fa"),
     card("inbox","Input tokens",fmt(fresh),"",
@@ -2030,16 +2066,25 @@ class Model:
             if self.live_stats:
                 self.live_stats.live_start()
             limit = min(max_tokens, e.capacity - len(prompt_ids) - 1)
+            def _progress(info):
+                # Mirror engine prefill progress into live dashboard telemetry.
+                if self.live_stats:
+                    self.live_stats.live_prefill_progress(
+                        info.get("done", 0), info.get("total", 0), info.get("tok_s"))
+                if on_progress:
+                    on_progress(info)
+
+            progress_cb = _progress if self.live_stats else on_progress
             if ephemeral:
                 fed = len(prompt_ids)
                 # Spec stays on even with stop sequences: the engine breaks
                 # drafting/verification on stop tokens inside the spec loop.
                 gen = e.run_ephemeral(prompt_ids, limit, self.sampling(body),
-                                      progress_cb=on_progress, images=images)
+                                      progress_cb=progress_cb, images=images)
                 t1 = None
             else:
                 fed = e.prepare(prompt_ids, split=split, sys_split=sys_split,
-                                query_split=query_split, progress_cb=on_progress, images=images)
+                                query_split=query_split, progress_cb=progress_cb, images=images)
                 t1 = time.time()
                 if self.live_stats:
                     self.live_stats.live_prefill_done(t1 - t0)
