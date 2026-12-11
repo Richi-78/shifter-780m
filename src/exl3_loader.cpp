@@ -576,6 +576,19 @@ void Checkpoint::decode_exl3_head_shortlist(const std::vector<uint32_t> &ids,
   for (auto &th : threads) th.join();
 }
 
+// Bits per weight of a natively executed EXL3 trellis [K/16, N/16, 16*bits]. The GEMV/GEMM shaders
+// exist for 3, 4 and 5 bits only; a fractional rate (e.g. 3.5 bits, width 56) or other widths would
+// be read with the wrong layout, so they are rejected instead of producing garbage.
+static uint32_t native_exl3_bits(const StTensor &tr, const std::string &name, uint64_t N, uint64_t K) {
+  if (tr.shape.size() != 3 || tr.shape[0] != K / 16u || tr.shape[1] != N / 16u)
+    throw Error("EXL3 tensor " + name + " has an unexpected trellis shape");
+  const uint64_t w = tr.shape[2];
+  if (w % 16u != 0 || w / 16u < 3u || w / 16u > 5u)
+    throw Error("EXL3 tensor " + name + ": " + std::to_string(double(w) / 16.0) +
+                " bits per weight; only 3, 4 and 5 bits are supported for experts and lm_head");
+  return uint32_t(w / 16u);
+}
+
 void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
   auto tStart = std::chrono::steady_clock::now();
   isExl3_ = true;
@@ -591,6 +604,18 @@ void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
   k.modelType = tc.value("model_type", "qwen4_moe_text");
   if (k.modelType != "qwen4_moe_text")
     throw Error("EXL3 loader currently supports qwen4_moe_text (got " + k.modelType + ")");
+  // The trellis decoders implement only the mul1 codebook: another codebook (e.g. mcg) loads fine
+  // and silently produces garbage, so refuse it here.
+  {
+    const json *qc = cfg.contains("quantization_config") ? &cfg["quantization_config"]
+                     : tc.contains("quantization_config") ? &tc["quantization_config"] : nullptr;
+    const std::string cb = qc && qc->contains("codebook") && (*qc)["codebook"].is_string()
+                               ? (*qc)["codebook"].get<std::string>() : "";
+    if (cb.empty())
+      std::fprintf(stderr, "exl3: warning: config.json names no codebook; assuming mul1\n");
+    else if (cb != "mul1")
+      throw Error("EXL3 codebook '" + cb + "' is not supported (only mul1): " + dir.string());
+  }
 
   k.hidden = tc["hidden_size"];
   k.layers = tc["num_hidden_layers"];
@@ -808,7 +833,7 @@ void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
     w.codec = Codec::EXL3;
     w.n = k.vocab;
     w.k = k.hidden;
-    w.exl3Bits = uint32_t(tr.shape[2] / 16u);
+    w.exl3Bits = native_exl3_bits(tr, "lm_head", k.vocab, k.hidden);
     w.core = "text.output_head.trellis";
     w.suh = "text.output_head.suh";
     w.svh = "text.output_head.svh";
@@ -838,7 +863,11 @@ void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
         const auto &tr = st.at(ep + ".trellis");
         const auto &su = st.at(ep + ".suh");
         const auto &sv = st.at(ep + ".svh");
-        if (e == 0) bits = uint32_t(tr.shape[2] / 16u);
+        const uint32_t b = native_exl3_bits(tr, ep, sp.N, sp.K);
+        if (e == 0) bits = b;
+        else if (b != bits)
+          throw Error("EXL3 experts of " + hfPrefix + sp.hfName + " mix " + std::to_string(bits) + " and " +
+                      std::to_string(b) + " bits; one rate per projection is supported");
         trVec.push_back({tr.data, tr.size});
         suhVec.push_back({su.data, su.size});
         svhVec.push_back({sv.data, sv.size});
