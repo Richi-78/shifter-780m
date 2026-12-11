@@ -58,6 +58,7 @@ public:
   const sq::Checkpoint &checkpoint() const { return ck_; }
   uint32_t position() const { return pos_; }
   uint32_t capacity() const { return opt_.capacity; }
+  uint64_t kv_row_size() const { return kv_row_bytes(); }  // bytes per KV row and head (512 FP16, 272 Q8)
   void reset();
   // Prefix reuse: save / restore the recurrent state and position (and the
   // logits of the last step) in a GPU-side slot. When saveKv is true, also
