@@ -1254,7 +1254,11 @@ void Checkpoint::load_mtp_into(const void *stStorePtr) {
         const auto &tr = st.at(ep + ".trellis");
         const auto &su = st.at(ep + ".suh");
         const auto &sv = st.at(ep + ".svh");
-        if (e == 0) bits = uint32_t(tr.shape[2] / 16u);
+        const uint32_t b = native_exl3_bits(tr, ep, sp.N, sp.K);
+        if (e == 0) bits = b;
+        else if (b != bits)
+          throw Error("EXL3 experts of " + hfP + sp.hfName + " mix " + std::to_string(bits) + " and " +
+                      std::to_string(b) + " bits; one rate per projection is supported");
         trVec.push_back({tr.data, tr.size});
         suhVec.push_back({su.data, su.size});
         svhVec.push_back({sv.data, sv.size});
