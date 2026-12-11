@@ -148,7 +148,7 @@ def _is_worker_input_error(message):
 class Engine:
     """The C++ worker process and the token sequence its state holds."""
 
-    def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", mmproj="", spec_k=3, mtp_vocab=65536, eos=QWEN_EOS,
+    def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", mmproj="", spec_k=3, mtp_vocab=65536, mtp_file="", eos=QWEN_EOS,
                  session_slots=0, session_max_tokens=32768, stall_timeout=0.0):
         cmd = [engine, "--model", model, "--serve", "--capacity", str(capacity)]
         if draft:
@@ -159,6 +159,8 @@ class Engine:
             cmd += ["--mmproj", mmproj]
         if spec_k > 0:
             cmd += ["--spec-k", str(spec_k), "--mtp-vocab", str(mtp_vocab)]
+            if mtp_file:
+                cmd += ["--mtp-file", mtp_file]
         self.cmd = cmd  # a replacement worker reuses the exact original argv
         self.p = None
         self.generation = 0  # advances on every worker retirement
@@ -1345,7 +1347,7 @@ class Model:
         self._compaction_lock = threading.Lock()
         self.engine = Engine(args.model, args.capacity, args.engine, cache_dir=args.cache_dir,
                              draft=args.draft, engram=args.engram, mmproj=mmproj,
-                             spec_k=spec_k, mtp_vocab=mtp_vocab, eos=self.eos,
+                             spec_k=spec_k, mtp_vocab=mtp_vocab, mtp_file=args.mtp_file, eos=self.eos,
                              session_slots=args.session_slots, session_max_tokens=args.session_max_tokens,
                              stall_timeout=args.worker_stall_timeout)
         self._bg_state_lock = threading.Lock()
@@ -2394,6 +2396,8 @@ def main():
                     help="Speculative draft tokens per step (0 to disable; defaults to 7 with --draft, else 3)")
     ap.add_argument("--mtp-vocab", type=int, default=None,
                     help="Draft shortlist vocabulary size (0 for full vocab; defaults to 0 with --draft, else 65536)")
+    ap.add_argument("--mtp-file", default="",
+                    help="Standalone MTP safetensors that replaces the checkpoint's MTP module (e.g. mtp4.safetensors)")
     ap.add_argument("--compaction", choices=("off", "mask", "bg_mask"), default="off",
                     help="Transparent server-side context compaction mode (default: off)")
     ap.add_argument("--compact-start-tokens", type=int, default=DEFAULT_START_TOKENS,
