@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 
 namespace eng {
@@ -344,7 +345,7 @@ void Model::upload_weights() {
       gpu_.upload(b, 0, map.data(), map.size() * 4);
       scaleMaps_[w.name] = b;
     }
-    const auto &prop = m.mtp_proposal();
+    const auto prop = mtp_proposal_order(m.mtp_proposal(), m.config().vocab);
     if (opt_.mtpVocab > 0 && opt_.mtpVocab < m.config().vocab && !prop.empty()) {
       uint32_t target = std::min<uint32_t>(opt_.mtpVocab, uint32_t(prop.size()));
       target = (target / 4u) * 4u;
@@ -431,6 +432,45 @@ uint64_t Model::addr(const std::string &tensor) {
   return arenas_[it->second.arena].address + it->second.off;
 }
 
+// MTP draft shortlist: the ids listed in ENGINE_MTP_VOCAB_FILE first, then the default order.
+std::vector<uint32_t> mtp_proposal_order(const std::vector<uint32_t> &prop, uint32_t vocab) {
+  const char *path = std::getenv("ENGINE_MTP_VOCAB_FILE");
+  if (!path || !*path || prop.empty())
+    return prop;
+  std::ifstream f(path);
+  if (!f)
+    throw std::runtime_error(std::string("ENGINE_MTP_VOCAB_FILE: cannot open ") + path);
+  std::vector<uint32_t> out;
+  std::vector<uint8_t> seen(vocab, 0);
+  std::string line;
+  size_t lineNo = 0, fromFile = 0;
+  while (std::getline(f, line)) {
+    ++lineNo;
+    const size_t hash = line.find('#');
+    if (hash != std::string::npos)
+      line.resize(hash);
+    const size_t b = line.find_first_not_of(" \t\r");
+    if (b == std::string::npos)
+      continue;
+    char *end = nullptr;
+    const unsigned long id = std::strtoul(line.c_str() + b, &end, 10);
+    if (end == line.c_str() + b || line.find_first_not_of(" \t\r", size_t(end - line.c_str())) != std::string::npos)
+      throw std::runtime_error(std::string("ENGINE_MTP_VOCAB_FILE: bad token id at line ") + std::to_string(lineNo));
+    if (id < vocab && !seen[id]) {
+      seen[id] = 1;
+      out.push_back(uint32_t(id));
+      ++fromFile;
+    }
+  }
+  for (uint32_t id : prop)
+    if (id < vocab && !seen[id]) {
+      seen[id] = 1;
+      out.push_back(id);
+    }
+  std::fprintf(stderr, "mtp: draft shortlist order from %s (%zu ids, then default order)\n", path, fromFile);
+  return out;
+}
+
 // Expert -> input-scale row for a stacked expert weight. Each expert's rows
 // must lie inside one segment; several experts may share a segment.
 std::vector<uint32_t> Model::expert_scale_rows(const sq::Weight &w) const {
@@ -463,7 +503,7 @@ void Model::ensure_kv(uint32_t needPositions) {
   if (isQwen4_) qwen4_ensure_qsa(needPositions);
   if (!kv_.sparse || needPositions <= kvCommitted_)
     return;
-  constexpr uint32_t SlabTokens = 1024;
+  const uint32_t SlabTokens = kvSlabTokens_;
   uint32_t target = ((needPositions + SlabTokens - 1) / SlabTokens) * SlabTokens;
   if (target > opt_.capacity)
     target = opt_.capacity;
@@ -659,7 +699,7 @@ void Model::record_layer(uint32_t i, bool normDone, uint64_t nextNormW) {
     uint32_t a = 0;
     for (uint32_t j = 0; j < i; ++j)
       a += c.fullAttention[j];
-    uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2;
+    uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * kv_row_bytes();
     uint64_t kc = kv_.address + uint64_t(a) * 2 * kvBytes, vc = kc + kvBytes;
     record_linear(p + "attention.query", R("xn"), R("big"), 0);
     gpu_.barrier();
@@ -826,7 +866,7 @@ void Model::record_mtp_kv_single(uint64_t embAddr, uint64_t hidAddr, uint32_t mt
   gpu_.barrier();
   record_linear("mtp.layers.0.attention.query", R("xn"), R("big"), 0);
   gpu_.barrier();
-  uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2;
+  uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * kv_row_bytes();
   uint64_t kc = kv_.address + uint64_t(mtpKvLayer_) * 2 * kvBytes, vc = kc + kvBytes;
   PrepPush pp{R("big"), addr(ck_.param_tensor("mtp/layers/0/attention/query_norm")),
               addr(ck_.param_tensor("mtp/layers/0/attention/key_norm")), R("q"), kc, vc, 0,
@@ -876,7 +916,7 @@ void Model::mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useChainHidd
   gpu_.barrier();
   stamp("mtp.in");
 
-  uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2;
+  uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * kv_row_bytes();
   uint64_t kc = kv_.address + uint64_t(mtpKvLayer_) * 2 * kvBytes, vc = kc + kvBytes;
   record_linear("mtp.layers.0.attention.query", R("xn"), R("big"), 0);
   gpu_.barrier();

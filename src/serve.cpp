@@ -77,7 +77,8 @@ int serve_stdio(Model &m) {
   std::unordered_set<uint32_t> stop, seen;
   std::optional<uint32_t> pendingTok;
   reply({{"ready", true}, {"vocab", m.config().vocab}, {"capacity", m.capacity()},
-         {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()}, {"vision", m.vision_enabled()}});
+         {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()}, {"vision", m.vision_enabled()},
+         {"kv_row_bytes", m.kv_row_size()}});
   while (std::getline(std::cin, line)) {
     if (line.empty())
       continue;

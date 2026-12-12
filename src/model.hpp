@@ -46,6 +46,10 @@ struct ImageSpan {
   std::vector<float> emb;   // [nx * ny * hidden] FP32 from VisionModel
 };
 
+// MTP draft shortlist order: when ENGINE_MTP_VOCAB_FILE names a file of token ids (one per line, '#' starts a
+// comment, best first), those ids come first and the checkpoint's default proposal order follows.
+std::vector<uint32_t> mtp_proposal_order(const std::vector<uint32_t> &prop, uint32_t vocab);
+
 class Model {
 public:
   Model(const std::filesystem::path &gguf, const std::filesystem::path &spvDir, Options o);
@@ -55,6 +59,7 @@ public:
   const sq::Checkpoint &checkpoint() const { return ck_; }
   uint32_t position() const { return pos_; }
   uint32_t capacity() const { return opt_.capacity; }
+  uint64_t kv_row_size() const { return kv_row_bytes(); }  // bytes per KV row and head (512 FP16, 272 Q8)
   void reset();
   // Prefix reuse: save / restore the recurrent state and position (and the
   // logits of the last step) in a GPU-side slot. When saveKv is true, also
@@ -282,6 +287,9 @@ private:
   std::vector<std::array<uint32_t, 4>> ropeCoords_;
   uint32_t qsaCommitted_ = 0;
   uint32_t kvElemBytes_ = 512;
+  bool kvQ8_ = false;              // ENGINE_KV_Q8=1: Qwen4 KV rows = 256 int8 + 8 fp16 block maxima (272 B)
+  uint32_t kvSlabTokens_ = 1024;   // sparse KV commit granularity (4096 for Q8 rows: 4096 * 272 = 17 * 64 KiB)
+  uint64_t kv_row_bytes() const { return kvQ8_ ? kvElemBytes_ : 512u; }
   bool mtpEnabled_ = false;
   uint32_t mtpKvLayer_ = 0;
   uint32_t gdnLayers_ = 0;
