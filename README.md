@@ -32,6 +32,7 @@ long contexts. Each change is a separate upstream pull request; the fork also in
 | MTP draft shortlist from a file + a ready Italian list (`vocab/qwen4_mtp_it.txt`) and the tool that builds lists for other languages | [#26](https://github.com/busterwood/shifter-780m/pull/26), [`docs/mtp-vocab.md`](docs/mtp-vocab.md) | `ENGINE_MTP_VOCAB_FILE=path` |
 | `serve.py --temperature / --top-p / --top-k`: server-side sampling defaults for clients that send none | fork only | flags |
 | `--mtp-file`: load a standalone MTP head (e.g. `mtp4.safetensors`) — by [Richi-78](https://github.com/Richi-78/shifter-780m), ported | fork only | flag |
+| Loader compatibility check: a checkpoint the shaders cannot run (codebook other than `mul1`, experts or `lm_head` outside 3–5 integer bits, e.g. turboderp 3.65bpw) is refused at load with a clear error instead of producing garbage | fork only | always on |
 
 ## Results on this machine
 
