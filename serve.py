@@ -160,7 +160,8 @@ class Engine:
     """The C++ worker process and the token sequence its state holds."""
 
     def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", mmproj="", spec_k=3, mtp_vocab=65536, mtp_file="", eos=QWEN_EOS,
-                 session_slots=0, session_max_tokens=32768, stall_timeout=0.0):
+                 session_slots=0, session_max_tokens=32768, stall_timeout=0.0, preempt=False):
+        self.preempt = bool(preempt)  # --preempt: a newer foreground request stops the one in flight
         cmd = [engine, "--model", model, "--serve", "--capacity", str(capacity)]
         if draft:
             cmd += ["--draft", draft]
@@ -283,6 +284,7 @@ class Engine:
         self.generation += 1
         self.tokens = []
         self.active = {}
+        self.prompt_snapshot = None
         self.pinned = {}  # GPU snapshot slots died with the worker process
         self.sessions = {}
         self.live_owner = "active"
@@ -330,6 +332,7 @@ class Engine:
             # next request resets and refeeds instead of reusing a stale prefix.
             self.tokens = []
             self.active = {}
+            self.prompt_snapshot = None
             self.live_owner = "active"
             self.fg_saved_tokens = None
             raise
@@ -860,16 +863,25 @@ class Engine:
                 fed += len(prompt) - done
             completed = True
         except Preempted:
-            # A newer request superseded this one. Keep whatever cache state is
-            # still consistent (the latest checkpoint, or older snapshots along
-            # the same prefix) and let the newer request start immediately.
+            # A newer request superseded this one. The KV over prompt[:done] is
+            # consistent, so any snapshot taken along that prefix (a checkpoint of
+            # this prepare, an older `active` one, or the previous end-of-prompt
+            # rewind point) is still valid: rewind to the longest one, so the next
+            # request (often this conversation, edited) does not prefill it all again.
+            cands = [(s, t) for s, t in self.active.items()]
             if last_ck is not None:
-                slot, toks = last_ck
-                if self.call(op="restore", slot=slot).get("ok"):
-                    self.tokens = list(toks)
-                    self.active = {s: t for s, t in self.active.items() if len(t) <= len(toks)}
-                    self.prompt_snapshot = None
-                    raise
+                cands.append(last_ck)
+            if self.prompt_snapshot is not None:
+                cands.append((PROMPT_SAVE_SLOT, self.prompt_snapshot))
+            for slot, toks in sorted(cands, key=lambda c: len(c[1]), reverse=True):
+                if 0 < len(toks) <= done and prompt[:len(toks)] == toks:
+                    if self.call(op="restore", slot=slot).get("ok"):
+                        self.tokens = list(toks)
+                        self.active = {s: t for s, t in self.active.items()
+                                       if len(t) <= len(toks) and prompt[:len(t)] == t}
+                        self.prompt_snapshot = None
+                        sys.stderr.write(f"chat: preempted during prefill, rewound to {len(toks)} tokens\n")
+                        raise
             self.call(op="reset")
             self.tokens = []
             self.active = {}
@@ -1440,7 +1452,8 @@ class Model:
                              draft=args.draft, engram=args.engram, mmproj=mmproj,
                              spec_k=spec_k, mtp_vocab=mtp_vocab, mtp_file=args.mtp_file, eos=self.eos,
                              session_slots=args.session_slots, session_max_tokens=args.session_max_tokens,
-                             stall_timeout=args.worker_stall_timeout)
+                             stall_timeout=args.worker_stall_timeout,
+                             preempt=getattr(args, "preempt", False))
         self._bg_state_lock = threading.Lock()
         self._bg_event = threading.Event()
         self._bg_stop = False
@@ -2231,7 +2244,13 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.send_json(404, {"error": {"message": "not found"}})
         except Preempted:
+            # Answer the superseded request (an SSE error event if its stream is
+            # open) so its client does not wait on a keep-alive connection.
             sys.stderr.write("chat: preempted by a newer request\n")
+            try:
+                self._send_api_error(409, "request superseded by a newer request", "request_superseded")
+            except OSError:
+                pass
         except ClientGone:
             # Client switched sessions/reloaded mid-stream; generation stops and the
             # engine is rolled back to the prompt state, so nothing to report.
@@ -2277,9 +2296,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(code, obj)
             return
         # A second status line would corrupt the chunked body already sent.
-        self.sse(obj)
-        self.wfile.write(b"0\r\n\r\n")  # terminating chunk, no [DONE] sentinel
-        self.wfile.flush()
+        try:
+            self.sse(obj)
+            self.wfile.write(b"0\r\n\r\n")  # terminating chunk, no [DONE] sentinel
+            self.wfile.flush()
+        except (ClientGone, OSError):
+            pass  # the client is gone; nobody is left to tell
         self._stream_done = True
 
     def _build_usage(self, m, reasoning_text):
@@ -2306,7 +2328,9 @@ class Handler(BaseHTTPRequestHandler):
         ephemeral = is_ephemeral_request(body)
         serial = m.engine.begin_fg_wait() if not ephemeral else None
         try:
-            self._chat_locked(body, ephemeral, serial)
+            # Only with --preempt does a newer request stop this one; otherwise
+            # requests queue as before (several clients share the server).
+            self._chat_locked(body, ephemeral, serial if m.engine.preempt else None)
         finally:
             if not ephemeral:
                 m.engine.end_fg_wait()
@@ -2352,8 +2376,7 @@ class Handler(BaseHTTPRequestHandler):
                             field = "reasoning_content" if kind == "reasoning" else "content"
                             self.sse(dict(base, choices=[{"index": 0, "delta": {field: piece}, "finish_reason": None}]))
             if finish is None:
-                sys.stderr.write("chat: preempted by a newer request\n")
-                return
+                raise Preempted
             for kind, piece in ip.finalize():
                 if stream and piece:
                     field = "reasoning_content" if kind == "reasoning" else "content"
@@ -2424,13 +2447,7 @@ class Handler(BaseHTTPRequestHandler):
                     sent_content += safe
                     held = held[len(safe):]
         if finish is None:
-            sys.stderr.write("chat: preempted by a newer request\n")
-            if stream:
-                try:
-                    self.end_stream()
-                except (ClientGone, OSError):
-                    pass
-            return
+            raise Preempted
         reasoning, content = "", text
         if thinking:
             if "</think>" in text:
@@ -2528,6 +2545,10 @@ def main():
                          "so clients alternating between chats do not prefill them again (default 0: off)")
     ap.add_argument("--session-max-tokens", type=int, default=32768,
                     help="Do not park conversations longer than this (each parked one holds a KV copy)")
+    ap.add_argument("--preempt", action="store_true",
+                    help="A newer chat request stops the one in flight (prefill or decode) instead of "
+                         "queueing behind it; the stopped request gets a request_superseded error. "
+                         "Meant for one interactive user whose client does not close abandoned streams")
     ap.add_argument("--worker-stall-timeout", type=float, default=0.0,
                     help="Kill and restart the engine worker after this many seconds without any reply "
                          "or progress while a request is pending (default 0: off)")

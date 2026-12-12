@@ -187,6 +187,76 @@ class TestAbortRecovery(unittest.TestCase):
         self.assertEqual(recorded[0], (0, serve.FEED_CHUNK + 204))
         self.assertEqual(recorded[1][0], serve.FEED_CHUNK + 204)
 
+    def test_prefill_preemption_rewinds_to_older_snapshot(self):
+        # No checkpoint is taken in the preempted prepare, but the previous
+        # prompt's rewind point lies along the new prompt: keep it, do not reset.
+        p1 = list(range(100, 400))
+        self.e.prepare(p1)
+        answer = [7, 8, 9]
+        self.e.call(op="feed", ids=answer)
+        self.e.tokens = p1 + answer
+        self.e.active = {}  # only the end-of-prompt rewind point is left
+        p2 = p1 + answer + list(range(1000, 1000 + 2 * serve.FEED_CHUNK))
+        n = {"calls": 0}
+
+        def preempted():
+            n["calls"] += 1
+            return n["calls"] >= 1
+
+        with self.assertRaises(serve.Preempted):
+            self.e.prepare(p2, preempted=preempted)
+        self.assertEqual(self.e.tokens, p1)
+        self.assertEqual(self.e.call(op="info")["pos"], len(p1))
+        self.assertIsNone(self.e.prompt_snapshot)
+        # the next request continues from the rewind point, not from scratch
+        self.assertEqual(self.e.prepare(p2), len(p2) - len(p1))
+        self.assertEqual(self.e.last_cache, "live@%d" % len(p1))
+
+
+class TestPreemptedHTTP(unittest.TestCase):
+    """A superseded request gets an answer instead of a silent keep-alive hang."""
+
+    def _handler(self, stream, preempt=True, seen=None):
+        import io, types
+        try:
+            from test_serve_recovery import stream_model, make_handler
+        except ImportError:
+            from tests.test_serve_recovery import stream_model, make_handler
+
+        def run(*a, serial=None, **k):
+            if seen is not None:
+                seen.append(serial)
+            yield "partial", None
+            yield "", None if serial is not None else "stop"  # finish None = superseded
+
+        model = stream_model(run)
+        model.engine.preempt = preempt
+        body = {"messages": [{"role": "user", "content": "hi"}], "stream": stream}
+        return make_handler(body, model)
+
+    def test_stream_gets_sse_error_and_terminating_chunk(self):
+        h = self._handler(stream=True)
+        h.do_POST()
+        out = h.wfile.getvalue()
+        self.assertTrue(out.startswith(b"HTTP/1.1 200"))
+        self.assertIn(b'"type": "request_superseded"', out)
+        self.assertNotIn(b"[DONE]", out)
+        self.assertTrue(out.endswith(b"0\r\n\r\n"))
+
+    def test_non_stream_gets_409(self):
+        h = self._handler(stream=False)
+        h.do_POST()
+        out = h.wfile.getvalue()
+        self.assertTrue(out.startswith(b"HTTP/1.1 409"))
+        self.assertIn(b"request_superseded", out)
+
+    def test_without_preempt_flag_requests_are_not_preemptible(self):
+        seen = []
+        h = self._handler(stream=False, preempt=False, seen=seen)
+        h.do_POST()
+        self.assertEqual(seen, [None])
+        self.assertTrue(h.wfile.getvalue().startswith(b"HTTP/1.1 200"))
+
 
 if __name__ == "__main__":
     unittest.main()

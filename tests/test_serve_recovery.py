@@ -259,6 +259,7 @@ class TestWorkerRecovery(unittest.TestCase):
             {"pos": 0},                              # next request: reset
             {"pos": 4, "seconds": 0.02},             # next request: feed 0..4
             {"ok": True, "pos": 4, "kv": False},     # active_split snapshot
+            {"ok": True, "pos": 4, "kv": False},     # end-of-prompt rewind point
         ])
         engine, factory = make_engine(self, [proc])
         engine.tokens = [7, 7, 7]
@@ -274,7 +275,7 @@ class TestWorkerRecovery(unittest.TestCase):
         start = len(proc.requests)
         self.assertEqual(engine.prepare([5, 6, 7, 8]), 4)
         retry = [r["op"] for r in proc.requests[start:]]
-        self.assertEqual(retry, ["reset", "feed", "snapshot"])
+        self.assertEqual(retry, ["reset", "feed", "snapshot", "snapshot"])
         self.assertEqual(proc.requests[start + 1]["ids"], [5, 6, 7, 8])
         self.assertEqual(engine.tokens, [5, 6, 7, 8])
 
@@ -509,10 +510,10 @@ def stream_model(run, prepare_chat=None):
     return types.SimpleNamespace(
         name="stub",
         is_inkling=False,
-        engine=types.SimpleNamespace(begin_fg_wait=lambda: None, end_fg_wait=lambda: None,
-                                     capacity=4096),
+        engine=types.SimpleNamespace(begin_fg_wait=lambda: 1, end_fg_wait=lambda: None,
+                                     capacity=4096, preempt=False),
         prepare_chat=prepare_chat or (lambda body, ephemeral=False: ("hi", [1, 2], [], ({}, {}, None, 0))),
-        compute_splits=lambda body, ids, prep_ctx=None: (None, None, None),
+        compute_splits=lambda body, ids, prep_ctx=None: (None, None, None, None),
         run=run,
         stats={"prompt_tokens": 2, "original_prompt_tokens": 2, "effective_prompt_tokens": 2,
                "prefilled": 2, "prefill_s": 0.01, "cache": "miss", "decode_s": 0.02,
