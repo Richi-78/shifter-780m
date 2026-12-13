@@ -1138,33 +1138,30 @@ class Stats:
             hits = dict(self.cache_hits)
             fin = dict(self.finishes)
             busy = bool(self.busy)
+            requests = self.n
+            live = dict(self.live)
+            if live["active"]:
+                now = time.time()
+                if live["decode_start"]:
+                    avg = live["out_tokens"] / max(1e-6, now - live["decode_start"])
+                    live["avg_tok_s"] = round(avg, 1)
+                    # Rate since the previous /stats poll (dashboard ticks ~1.5s).
+                    dt = now - live.get("prev_t", 0.0)
+                    if dt >= 0.25:
+                        live["tok_s"] = round((live["out_tokens"] - live.get("prev_out", 0)) / dt, 1)
+                    else:
+                        live["tok_s"] = None
+                    self.live["prev_out"] = live["out_tokens"]
+                    self.live["prev_t"] = now
+                live["elapsed_s"] = round(now - live["t0"], 1)
         tot["prefill_tok_s"] = round(tot["prefilled"] / tot["prefill_s"], 1) if tot["prefill_s"] > 0 else 0.0
         tot["tok_s"] = round(tot["completion_tokens"] / tot["decode_s"], 1) if tot["decode_s"] > 0 else 0.0
         tot["spec_accept"] = round(tot["spec_accepted"] / tot["spec_drafted"], 3) if tot["spec_drafted"] else 0.0
-        live = dict(self.live)
-        if live["active"]:
-            now = time.time()
-            if live["decode_start"]:
-                avg = live["out_tokens"] / max(1e-6, now - live["decode_start"])
-                live["avg_tok_s"] = round(avg, 1)
-                # Instantaneous rate: tokens emitted since the previous /stats
-                # poll (dashboard ticks ~1.5s), so the card shows a live value
-                # per tick instead of the average since decode start. Too early
-                # for a meaningful window -> None, UI falls back to the last
-                # completed request.
-                dt = now - live.get("prev_t", 0.0)
-                if dt >= 0.25:
-                    live["tok_s"] = round((live["out_tokens"] - live.get("prev_out", 0)) / dt, 1)
-                else:
-                    live["tok_s"] = None
-                self.live["prev_out"] = live["out_tokens"]
-                self.live["prev_t"] = now
-            live["elapsed_s"] = round(now - live["t0"], 1)
         return {"model": self.name, "capacity": self.capacity,
                 "uptime_s": round(time.time() - self.started, 1),
                 "busy": busy, "live": live,
                 "gpu_busy_percent": gpu_busy_percent(),
-                "requests": self.n, "totals": tot, "cache_hits": hits, "finishes": fin,
+                "requests": requests, "totals": tot, "cache_hits": hits, "finishes": fin,
                 "recent": recent}
 
 
@@ -2746,6 +2743,7 @@ class Model:
                 t1 = time.time()
                 if self.live_stats:
                     self.live_stats.live_prefill_done(t1 - t0)
+                    self.live_stats.live_decode_start(t1)
                 gen = e.generate(limit, self.sampling(body))
             out, text, finish = [], "", "length"
             # Incremental detokenization over a short window (prefix/read offsets).
