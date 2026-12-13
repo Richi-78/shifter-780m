@@ -1,3 +1,8 @@
+# This branch includes MikManenti/shifter-780m/tree/alfred-combined 
+tweaks as explained below, and adds my Dashboard and (lame) chat interface
+Q8 cache and ENGINE_DENSE_SQ=4 allows for less than 25GB used RAM with qwen4-exl3-4.17bpw to greatly improve system free ram on 32GB system
+Tho I haven't seen MikManenti's decode speed improve (maybe due to memory bandwith constraints (his system has 6400 MT lpddr5x memory)
+
 # shifter-780m — MikManenti fork (24 GB Radeon 780M)
 
 > [!IMPORTANT]
