@@ -162,7 +162,7 @@ class Engine:
 
     def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", mmproj="", spec_k=3, mtp_vocab=65536, eos=QWEN_EOS, mtp_file="",
                  session_slots=0, session_max_tokens=32768, stall_timeout=0.0,
-                 preempt=False, preempt_chunk=FEED_CHUNK):
+                 preempt=False, preempt_chunk=FEED_CHUNK, moe_k=0, moe_calibration="none"):
         self.preempt = bool(preempt)  # --preempt: a newer foreground request stops the one in flight
         self.preempt_chunk = max(1, int(preempt_chunk))  # --preempt-chunk: tokens per feed call while preempting
         cmd = [engine, "--model", model, "--serve", "--capacity", str(capacity)]
@@ -174,6 +174,10 @@ class Engine:
             cmd += ["--mmproj", mmproj]
         if mtp_file:
             cmd += ["--mtp-file", mtp_file]
+        if moe_k:
+            cmd += ["--moe-k", str(moe_k)]
+        if moe_calibration != "none":
+            cmd += ["--moe-topk-norm-calibration", moe_calibration]
         if spec_k > 0:
             cmd += ["--spec-k", str(spec_k), "--mtp-vocab", str(mtp_vocab)]
         self.cmd = cmd  # a replacement worker reuses the exact original argv
@@ -186,6 +190,7 @@ class Engine:
         self.vision = False
         self.eos = tuple(eos)
         self.model_fp = model_fingerprint(model)
+        self.model_fp = hashlib.sha256(f"{self.model_fp}:moe{moe_k}:{moe_calibration}".encode()).hexdigest()[:32]
         if draft:
             self.model_fp = hashlib.sha256((self.model_fp + ":" + model_fingerprint(draft)).encode()).hexdigest()[:32]
         if engram:
@@ -1872,7 +1877,8 @@ class Model:
                              session_slots=args.session_slots, session_max_tokens=args.session_max_tokens,
                              stall_timeout=args.worker_stall_timeout,
                              preempt=getattr(args, "preempt", False),
-                             preempt_chunk=getattr(args, "preempt_chunk", FEED_CHUNK))
+                             preempt_chunk=getattr(args, "preempt_chunk", FEED_CHUNK),
+                             moe_k=args.moe_k, moe_calibration=args.moe_topk_norm_calibration)
         self._bg_state_lock = threading.Lock()
         self._bg_event = threading.Event()
         self._bg_stop = False
@@ -3102,6 +3108,10 @@ def main():
                          "at ~650 tok/s), while each extra feed call costs ~5-10%% prefill throughput "
                          "on iGPUs; prefer a larger N (e.g. 8192) when long prefills are much more "
                          "common than cancels")
+    ap.add_argument("--moe-k", type=int, default=0,
+                    help="Routed experts per token (1..16; default uses checkpoint topK)")
+    ap.add_argument("--moe-topk-norm-calibration", choices=("none", "token_alpha"), default="none",
+                    help="Calibrate routed weights against checkpoint topK probability mass (reductions and increases)")
     ap.add_argument("--spec-k", type=int, default=None,
                     help="Speculative draft tokens per step (0 to disable; defaults to 7 with --draft, else 3)")
     ap.add_argument("--mtp-vocab", type=int, default=None,
