@@ -15,6 +15,7 @@ long contexts. Each change is a separate upstream pull request; the fork also in
 | `master` | upstream `master` + this README section |
 | `alfred-combined` | **everything below merged together**: the branch that is built, tested and run here |
 | `fix-sparse-gtt-fallback`, `perf-gemv-i8-ilp`, `perf-dense-sq-decode`, `perf-kv-q8`, `fix-tool-string-args`, `perf-mtp-verify`, `serve-sessions`, `mtp-vocab-file` | one branch per upstream PR (each builds on upstream `master`; `serve-sessions` builds on #17) |
+| `TopK_cal` | opt-in routed-expert top-k reduction with token-alpha norm calibration |
 
 ## What is in `alfred-combined`
 
@@ -34,6 +35,34 @@ long contexts. Each change is a separate upstream pull request; the fork also in
 | `serve.py --temperature / --top-p / --top-k`: server-side sampling defaults for clients that send none | fork only | flags |
 | `--mtp-file`: load a standalone MTP head (e.g. `mtp4.safetensors`) — by [Richi-78](https://github.com/Richi-78/shifter-780m), ported | fork only | flag |
 | Loader compatibility check: a checkpoint the shaders cannot run (codebook other than `mul1`, experts or `lm_head` outside 3–5 integer bits, e.g. turboderp 3.65bpw) is refused at load with a clear error instead of producing garbage | fork only | always on |
+| Runtime MoE top-k reduction; optional token-alpha calibration preserves the checkpoint's trained routed probability mass across decode, prefill, speculative verify and MTP | `TopK_cal` | `--moe-k R`; optional `--moe-topk-norm-calibration token_alpha` |
+
+## Runtime MoE top-k reduction (`TopK_cal`)
+
+Qwen MoE checkpoints can be served with a configurable number of routed experts per token, from 1 to 16. For example,
+`--moe-k 4` selects four experts, while `--moe-k 16` selects sixteen even if the checkpoint was trained with a smaller
+top-k. By default, the selected weights are renormalized to sum to one. Add
+`--moe-topk-norm-calibration token_alpha` to scale the renormalized weights by the ratio of selected top-k probability
+mass to the checkpoint's trained top-k probability mass. This works for reductions and increases, and reduces the MoE
+residual-norm shift described in
+[SGLang issue #57122](https://github.com/sgl-project/sglang/issues/57122). The correction is computed in the GPU router
+kernel and leaves the shared-expert contribution unchanged.
+
+```sh
+# CLI
+build/engine --model models/qwen4/Qwen4-35B-A3B-SHI4.gguf --moe-k 4 \
+  --moe-topk-norm-calibration token_alpha --ids 1 --gen 32
+
+# OpenAI-compatible server
+.venv/bin/python serve.py --model models/qwen4/Qwen4-35B-A3B-SHI4.gguf \
+  --moe-k 4 --moe-topk-norm-calibration token_alpha
+```
+
+Increasing top-k and reductions are supported up to 16 routed experts on Qwen MoE models. `token_alpha` applies in
+both directions; with an increase, the routed weight sum can exceed one because it is calibrated to the original
+checkpoint top-k mass. Inkling's sigmoid/bias router is not supported. The default (`--moe-k 0`, calibration `none`) keeps
+checkpoint routing unchanged. Server cache fingerprints include the routing/calibration settings so snapshots from
+another configuration are not reused.
 
 ## Results on this machine
 

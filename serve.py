@@ -161,7 +161,7 @@ class Engine:
     """The C++ worker process and the token sequence its state holds."""
 
     def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", mmproj="", spec_k=3, mtp_vocab=65536, mtp_file="", eos=QWEN_EOS,
-                 session_slots=0, session_max_tokens=32768, stall_timeout=0.0, preempt=False):
+                 session_slots=0, session_max_tokens=32768, stall_timeout=0.0, preempt=False, moe_k=0, moe_calibration="none"):
         self.preempt = bool(preempt)  # --preempt: a newer foreground request stops the one in flight
         cmd = [engine, "--model", model, "--serve", "--capacity", str(capacity)]
         if draft:
@@ -172,6 +172,10 @@ class Engine:
             cmd += ["--mmproj", mmproj]
         if mtp_file:
             cmd += ["--mtp-file", mtp_file]
+        if moe_k:
+            cmd += ["--moe-k", str(moe_k)]
+        if moe_calibration != "none":
+            cmd += ["--moe-topk-norm-calibration", moe_calibration]
         if spec_k > 0:
             cmd += ["--spec-k", str(spec_k), "--mtp-vocab", str(mtp_vocab)]
             if mtp_file:
@@ -185,6 +189,7 @@ class Engine:
         self.vision = False
         self.eos = tuple(eos)
         self.model_fp = model_fingerprint(model)
+        self.model_fp = hashlib.sha256(f"{self.model_fp}:moe{moe_k}:{moe_calibration}".encode()).hexdigest()[:32]
         if draft:
             self.model_fp = hashlib.sha256((self.model_fp + ":" + model_fingerprint(draft)).encode()).hexdigest()[:32]
         if engram:
@@ -2059,7 +2064,8 @@ class Model:
                              spec_k=spec_k, mtp_vocab=mtp_vocab, mtp_file=mtp_file, eos=self.eos,
                              session_slots=args.session_slots, session_max_tokens=args.session_max_tokens,
                              stall_timeout=args.worker_stall_timeout,
-                             preempt=getattr(args, "preempt", False))
+                             preempt=getattr(args, "preempt", False), moe_k=args.moe_k,
+                             moe_calibration=args.moe_topk_norm_calibration)
         self._bg_state_lock = threading.Lock()
         self._bg_event = threading.Event()
         self._bg_stop = False
@@ -3222,6 +3228,10 @@ def main():
                     help="Default thinking off when requests do not set enable_thinking or reasoning_effort")
     ap.add_argument("--no-preserve-thinking", action="store_true",
                     help="Strip <think> blocks from earlier turns (default keeps them for KV cache reuse)")
+    ap.add_argument("--moe-k", type=int, default=0,
+                    help="Routed experts per token (1..16; default uses checkpoint topK)")
+    ap.add_argument("--moe-topk-norm-calibration", choices=("none", "token_alpha"), default="none",
+                    help="Calibrate routed weights against checkpoint topK probability mass (reductions and increases)")
     ap.add_argument("--spec-k", type=int, default=None,
                     help="Speculative draft tokens per step (0 to disable; defaults to 7 with --draft, else 3)")
     ap.add_argument("--mtp-vocab", type=int, default=None,
