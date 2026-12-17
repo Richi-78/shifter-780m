@@ -1109,7 +1109,7 @@ class Stats:
         self.finishes = {}     # stop/length/tool_calls -> count
         self.busy = 0          # in-flight requests (dashboard "generating" state)
         self.live = {"active": False, "out_tokens": 0, "decode_start": 0.0,
-                     "prefill_s": 0.0, "t0": 0.0}
+                     "prefill_s": 0.0, "prefill_tokens": 0, "t0": 0.0}
 
     def begin(self):
         with self.lock:
@@ -1122,11 +1122,12 @@ class Stats:
     def live_start(self):
         with self.lock:
             self.live.update(active=True, out_tokens=0, decode_start=0.0,
-                             prefill_s=0.0, t0=time.time())
+                             prefill_s=0.0, prefill_tokens=0, t0=time.time())
 
-    def live_prefill_done(self, prefill_s):
+    def live_prefill_done(self, prefill_s, tokens=0):
         with self.lock:
             self.live["prefill_s"] = prefill_s
+            self.live["prefill_tokens"] = tokens
 
     def live_decode_start(self, when):
         with self.lock:
@@ -1187,6 +1188,8 @@ class Stats:
             now = time.time()
             if live["decode_start"]:
                 live["tok_s"] = round(live["out_tokens"] / max(1e-6, now - live["decode_start"]), 1)
+            if live["prefill_s"] > 0 and live["prefill_tokens"]:
+                live["prefill_tok_s"] = round(live["prefill_tokens"] / live["prefill_s"], 1)
             live["elapsed_s"] = round(now - live["t0"], 1)
         return {"model": self.name, "capacity": self.capacity,
                 "uptime_s": round(time.time() - self.started, 1),
@@ -1340,6 +1343,7 @@ function render(d){
   $("gpu").textContent=d.gpu_busy_percent==null?"\u2013":d.gpu_busy_percent+"%";
   const busy=!!d.busy,live=d.live||{},liveActive=!!live.active;
   const liveTokS=liveActive&&live.tok_s!=null?live.tok_s:null;
+  const livePreTokS=liveActive&&live.prefill_tok_s!=null?live.prefill_tok_s:null;
   const liveOut=liveActive?(live.out_tokens||0):0;
   $("status").className="pill"+(busy?" on":"");
   $("status-text").textContent=busy?"generating":"idle";
@@ -1356,7 +1360,7 @@ function render(d){
   $("ctx-cap").textContent="capacity "+fmt(d.capacity);
   if(d.gpu_busy_percent!=null){gpuHist.push(d.gpu_busy_percent);if(gpuHist.length>80)gpuHist.shift();}
   $("cards").innerHTML=[
-    card("chip","Prefill speed",last.prefill_tok_s||"\u2013","tok/s",
+    card("chip","Prefill speed",livePreTokS!=null?livePreTokS:(last.prefill_tok_s||"\u2013"),"tok/s",
       `session avg <b>${t.prefill_tok_s}</b> tok/s`),
     card("gauge","Decode speed",liveTokS!=null?liveTokS:(last.tok_s||"\u2013"),"tok/s",
       `session avg <b>${t.tok_s}</b> tok/s`),
@@ -2819,12 +2823,13 @@ class Model:
                                 preempted=(lambda: e.fg_serial != serial) if serial is not None else None)
                 t1 = time.time()
                 if self.live_stats:
-                    self.live_stats.live_prefill_done(t1 - t0)
+                    self.live_stats.live_prefill_done(t1 - t0, fed)
                 gen = e.generate(limit, self.sampling(body),
                                  reasoning_budget=force_token if budget is not None else None,
                                  budget_active=(lambda: budget["active"]) if budget is not None else None,
                                  budget_left=(lambda: budget["left"]) if budget is not None else None)
             out, text, finish = [], "", "length"
+            decode_t0 = None  # first decode token timestamp, for live tok/s
             # Incremental detokenization over a short window (prefix/read offsets).
             pre, rd = 0, 0
             clean = False  # False => the consumer vanished mid-decode (client gone)
@@ -2834,10 +2839,10 @@ class Model:
                         finish = None  # superseded by a newer request; handler stops quietly
                         break
                     tok, consumed = item if budget is not None else (item, True)
-                    if t1 is None:
-                        t1 = time.time()
+                    if decode_t0 is None:
+                        decode_t0 = time.time()
                         if self.live_stats:
-                            self.live_stats.live_decode_start(t1)
+                            self.live_stats.live_decode_start(decode_t0)
                     if tok in self.eos:
                         finish = "stop"
                         clean = True
