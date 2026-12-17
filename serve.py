@@ -2065,6 +2065,7 @@ class Model:
             raise ValueError("--reasoning-budget requires a Qwen4 model")
         # NOTE: `self.stats` is the per-request stats dict (set in run()); the
         # session-wide Stats collector lives in Handler.stats_rec.
+        self.default_max_tokens = args.max_tokens
         self.default_thinking = False if args.no_thinking else None
         self.preserve_thinking = not args.no_preserve_thinking
         spec_k = (7 if args.draft else 3) if args.spec_k is None else args.spec_k
@@ -2791,7 +2792,7 @@ class Model:
         active, consumed samples are charged and the close token is forced at zero."""
         if skip_special_tokens is None:
             skip_special_tokens = not (self.is_inkling or self.is_qwen4)
-        max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or 4096)
+        max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or self.default_max_tokens)
         stops = body.get("stop") or []
         if isinstance(stops, str):
             stops = [stops]
@@ -3331,6 +3332,8 @@ def main():
     ap.add_argument("--worker-stall-timeout", type=float, default=0.0,
                     help="Kill and restart the engine worker after this many seconds without any reply "
                          "or progress while a request is pending (default 0: off)")
+    ap.add_argument("--max-tokens", type=int, default=4096,
+                    help="default max output tokens when a request omits max_tokens/max_completion_tokens")
     ap.add_argument("--temperature", type=float, default=0.6, help="default temperature when a request omits it")
     ap.add_argument("--top-p", type=float, default=0.95, help="default top_p when a request omits it")
     ap.add_argument("--top-k", type=int, default=20, help="default top_k when a request omits it")
