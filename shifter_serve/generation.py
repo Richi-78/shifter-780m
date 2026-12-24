@@ -1039,6 +1039,7 @@ class Model:
                      "cache": e.last_cache,
                      "completion_tokens": len(out), "prefill_s": t1 - t0,
                      "decode_s": decode_s,
+                     "ttft_s": round(decode_t0 - t0, 4) if out else None,
                      "tok_s": len(out) / decode_s if len(out) else 0.0,
                      "spec_str": spec_str,
                      "spec_rounds": rounds, "spec_accepted": acc, "spec_drafted": dr,
