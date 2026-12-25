@@ -1,0 +1,25 @@
+#version 460
+// Three residual streams, stored [stream][hidden]. Read is followed by
+// RMSNorm. Write uses the old three values for every row of the mix.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t streams, weights, mixW, x, extra;
+  uint H;
+} p;
+void main() {
+  uint d = gl_GlobalInvocationID.x;
+  if (d >= p.H) return;
+  uint base = gl_WorkGroupID.y * p.H;
+  F32 s = F32(p.streams + base * 12), w = F32(p.weights);
+  vec3 old = vec3(s.v[d], s.v[p.H+d], s.v[2*p.H+d]);
+  if (p.mixW == 0) {
+    F32(p.x).v[base+d] = dot(old, vec3(w.v[0], w.v[1], w.v[2]));
+  } else {
+    float u = F32(p.x).v[base+d];
+    if (p.extra != 0) u += F32(p.extra).v[base+d];
+    F32 m = F32(p.mixW);
+    for (uint i = 0; i < 3; ++i)
+      s.v[i*p.H+d] = dot(old, vec3(m.v[3*i], m.v[3*i+1], m.v[3*i+2])) + w.v[i] * u;
+  }
+}

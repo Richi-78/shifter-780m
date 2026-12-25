@@ -71,6 +71,8 @@ public:
   bool can_export() const { return canExport_; }
   // Host-visible, host-coherent, persistently mapped (staging and readback).
   Buffer alloc_host(std::size_t bytes, const char *what);
+  // CPU-write / GPU-read slabs may span both coherent heaps on a UMA device.
+  Buffer alloc_shared(std::size_t bytes, const char *what);
   // Sparse virtual device-local buffer (commits physical pages on demand).
   Buffer alloc_sparse(std::size_t virtualBytes, const char *what);
   void bind_sparse_slices(Buffer &b, uint32_t nSlices, uint64_t sliceStride,

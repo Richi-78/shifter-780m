@@ -539,9 +539,19 @@ void Model::prefill(const std::vector<uint32_t> &ids) {
   if (pos_ + ids.size() > opt_.capacity)
     throw sq::Error("context capacity exhausted");
   ensure_kv(pos_ + uint32_t(ids.size()));
-  if (ids.size() == 1 || !gpu_.info().cooperativeMatrix || std::getenv("ENGINE_SERIAL_PREFILL")) {
+  if (expertCache_ && !lpTargets_) {
+    for (size_t i = 0; i < ids.size();) {
+      size_t count = std::min<size_t>(nemoBatch_, ids.size() - i);
+      nemo_forward({ids.data() + i, count}, -1, i + count == ids.size());
+      i += count;
+      if (progressCb_) progressCb_(uint32_t(i), uint32_t(ids.size()));
+    }
+    return;
+  }
+  if (expertCache_ || ids.size() == 1 || !gpu_.info().cooperativeMatrix || std::getenv("ENGINE_SERIAL_PREFILL")) {
     for (std::size_t i = 0; i < ids.size(); ++i) {
       auto logits = step(ids[i]);
+      if (expertCache_ && progressCb_) progressCb_(uint32_t(i + 1), uint32_t(ids.size()));
       if (lpTargets_) {
         double m = *std::max_element(logits.begin(), logits.end()), z = 0;
         for (float v : logits) z += std::exp(double(v) - m);

@@ -12,6 +12,8 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 512) in;
+// NemoChonk's DSA selects tokens (not 4-token pools), with signed scores.
+layout(constant_id = 0) const uint DSA = 0;
 layout(push_constant, scalar) uniform P {
   uint64_t scores, selPools;
   uint pos0, scoreStride, topK;
@@ -26,6 +28,10 @@ shared uint sWcnt[16];
 
 uint score_key(F32 sc, uint idx) {
   float v = sc.v[idx];
+  if (DSA != 0u) {
+    uint bits = floatBitsToUint(v == 0.0 ? 0.0 : v);
+    return (bits >> 31u) != 0u ? ~bits : (bits ^ 0x80000000u);
+  }
   return (v > 0.0) ? floatBitsToUint(v) : 0u;
 }
 
@@ -106,12 +112,12 @@ void main() {
   uint t = gl_WorkGroupID.x;
   uint tid = gl_LocalInvocationID.x;
   uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
-  uint realPools = (p.pos0 + t + 1u) >> 2;
-  uint K = p.topK; // 512
+  uint realPools = (p.pos0 + t + 1u) >> (DSA != 0u ? 0u : 2u);
+  uint K = p.topK;
   U32 OUT = U32(p.selPools + uint64_t(t) * K * 4u);
 
   if (realPools <= K) {
-    if (tid < realPools) OUT.v[tid] = tid;
+    for (uint i = tid; i < realPools; i += 512u) OUT.v[i] = i;
     return;
   }
 

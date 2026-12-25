@@ -1,5 +1,7 @@
 # shifter-780m — MikManenti fork (24 GB Radeon 780M)
 
+**Experimental:** [Mistral 5 Nano / NemoChonk, text-only GGUF with SSD expert streaming](docs/nemochonk.md).
+
 > [!IMPORTANT]
 > This is a fork of [`busterwood/shifter-780m`](https://github.com/busterwood/shifter-780m). Everything below the line
 > **"Original README"** is the upstream README, unchanged. This section describes what the fork adds.

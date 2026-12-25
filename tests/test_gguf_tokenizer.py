@@ -55,6 +55,12 @@ class TestGgufTokenizerFallback(unittest.TestCase):
         self.assertEqual(tk.encode(",3758,3671", add_special_tokens=False).tokens,
                          [",", "375", "8", ",", "367", "1"])
 
+    def test_tekken_num3_splits_from_the_right(self):
+        for g in (_fake_gguf(pre="tekken-num3"), _fake_gguf(arch="nemochonk")):
+            tk = self._load(g)
+            self.assertEqual(tk.encode(",3375,3367,3758", add_special_tokens=False).tokens,
+                             [",", "3", "375", ",", "3", "367", ",", "3", "7", "58"])
+
     def test_qwen_splits_digits_individually(self):
         for pre in ("qwen2", "qwen4"):
             tk = self._load(_fake_gguf(pre=pre))

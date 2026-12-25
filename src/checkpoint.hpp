@@ -44,6 +44,7 @@ struct Weight {
   uint32_t exl3Bits = 0;                            // EXL3 bits per weight (3, 4, 5, ...)
   uint32_t ggmlType = 0;                            // Codec::GGML: ggml_type (18 IQ3_XXS, 21 IQ3_S, 22 IQ2_S)
   uint32_t ggmlRowBytes = 0;                        // Codec::GGML: bytes per row
+  uint32_t expertCount = 0;                         // streamed GGUF stack: n / expertCount rows per expert
   std::vector<Segment> segments;
   bool rotated = false; // signs -> normalized Hadamard -> input scale
   uint32_t hadamardBlock = 0;
@@ -69,7 +70,11 @@ struct Config {
   float situBeta = 0, situLinearBeta = 0, routeScale = 1.0f, logitSoftcap = 0;
   std::vector<bool> fullAttention; // per layer
   std::vector<bool> isSwa;         // per layer (Inkling 2)
-  // Qwen4 fields
+  // NemoChonk: zero widths mean no FFN of that kind in this block.
+  uint32_t moeLatent = 0, contextLength = 0;
+  float indexerEps = 0, decayMin = 0;
+  std::vector<uint32_t> denseWidths, expertWidths;
+  // Hyper-connections and sparse attention
   uint32_t hcCount = 0, hcLowrank = 0;
   uint32_t indexerHeads = 0, indexerHeadDim = 0, indexerBudget = 0, indexerPool = 0;
   std::vector<uint32_t> pleLayers;
@@ -99,7 +104,7 @@ public:
   // Replace the routed experts of the trunk layers with the ones of a llama.cpp GGUF (first shard path;
   // -0000N-of-0000M siblings are opened too). EXL3 checkpoints only; must run before Model init.
   void load_gguf_experts(const std::filesystem::path &path);
-  // Whole model from a llama.cpp GGUF (qwen4exp), no EXL3 directory.
+  // Whole model from a llama.cpp GGUF (qwen4exp or nemochonk), no EXL3 directory.
   void load_llama_gguf(const std::filesystem::path &first);
   bool gguf_only() const { return ggufOnly_; }
   const std::vector<uint32_t> &mtp_proposal() const { return mtpProposal_; }
@@ -123,6 +128,7 @@ public:
   void decode_exl3_head_shortlist(const std::vector<uint32_t> &ids, std::vector<uint8_t> &outSq4,
                                   std::vector<uint16_t> &outScaleBf16) const;
   const Weight &weight(const std::string &name) const;
+  const std::map<std::string, Weight> &weights() const { return weights_; }
   // Logical parameter ("text/layers/0/gdn/query") -> slices.
   std::vector<Slice> slices(const std::string &param) const;
   // Name of the tensor behind a whole-tensor parameter (norms, vectors).
@@ -133,6 +139,7 @@ public:
   std::size_t file_size() const { return size_; }
 
 private:
+  Checkpoint() = default; // delegated construction cleans up mappings on parse errors
   void parse_header();
   void parse_map(const std::string &json);
   void load_exl3_dir(const std::filesystem::path &dir);
@@ -156,6 +163,13 @@ private:
   uint32_t exl3EmbedK_ = 0;
   std::vector<float> exl3EmbedSigns_;
   // GGUF token embedding (ENGINE_GGUF_ALL): rows dequantized on the fly from the mapped file.
+  struct GgufTensor {
+    uint32_t type = 0;
+    std::vector<uint64_t> dims;
+    const uint8_t *data = nullptr;
+    uint64_t bytes = 0;
+  };
+  void load_nemochonk(const std::map<std::string, GgufTensor> &tensors);
   void gguf_config(uint32_t vocab);
   bool ggufOnly_ = false;
   std::map<std::string, std::vector<double>> ggufKv_;

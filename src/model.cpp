@@ -1,4 +1,5 @@
 #include "model.hpp"
+#include "expert_cache.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -55,6 +56,16 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
     : ck_(gguf), modelPath_(gguf), opt_(o), gpu_(o.verbose) {
   if (opt_.chunk > opt_.capacity)
     opt_.chunk = opt_.capacity;
+  if (ck_.config().modelType == "nemochonk") {
+    if (!ck_.gguf_only()) throw sq::Error("NemoChonk requires a standard GGUF checkpoint");
+    if (o.mtp || o.specK || !o.mtpFile.empty() || !o.draft.empty() || !o.mmproj.empty() || !o.engram.empty() || o.a4)
+      throw sq::Error("NemoChonk supports text only; disable MTP, vision, Engram and A4");
+    if (o.moeDynamic || o.moeK || o.moeTokenAlpha)
+      throw sq::Error("NemoChonk uses the original top-10 router; MoE overrides are not supported");
+    nemo_init(spv);
+    return;
+  }
+  if (o.expertCacheGiB || !o.ioBackend.empty()) throw sq::Error("expert streaming options require NemoChonk");
   // Standalone MTP override file (e.g. mtp4.safetensors): load/replace the MTP
   // weights before anything reads ck_.has_mtp() / uploads weights.
   if (!opt_.mtpFile.empty())
@@ -584,6 +595,7 @@ void Model::reset() {
   pos_ = 0;
   lastLogits_.clear();
   gpu_.fill_zero(state_);
+  if (expertCache_) return; // NemoChonk overwrites each KV row before reading it
   if (kv_.sparse) {
     if (kvCommitted_ > 0)
       gpu_.fill_zero_slices(kv_, kv_slice_count(), uint64_t(opt_.capacity) * kvElemBytes_,
@@ -831,6 +843,7 @@ void Model::record_layer(uint32_t i, bool normDone, uint64_t nextNormW) {
 
 std::vector<float> Model::probe(const std::string &name, uint32_t expert,
                                 const std::vector<float> &input) {
+  if (expertCache_) throw sq::Error("--probe is not supported on NemoChonk");
   const sq::Weight &w = ck_.weight(name);
   const uint64_t S = scratch_.address;
   bool stacked = w.name.find(".moe.experts.") != std::string::npos;
@@ -868,6 +881,7 @@ std::vector<float> Model::probe(const std::string &name, uint32_t expert,
 
 std::vector<float> Model::layer_once(uint32_t layer, const std::vector<float> &x,
                                      std::vector<uint32_t> *experts) {
+  if (expertCache_) throw sq::Error("--layers is not supported on NemoChonk");
   const uint32_t H = ck_.config().hidden;
   std::memcpy(io_.map, x.data(), H * 4);
   gpu_.begin();
@@ -897,6 +911,7 @@ uint32_t Model::kv_slice_count() const {
   uint32_t attnLayers = 0;
   for (bool full : c.fullAttention)
     attnLayers += full;
+  if (expertCache_) return attnLayers; // one packed K/V/index row per MQA block
   return (attnLayers + (mtpEnabled_ ? 1u : 0u)) * 2 * c.kvHeads;
 }
 
@@ -1482,6 +1497,7 @@ void Model::U32Set(uint32_t expert) {
 }
 
 std::vector<float> Model::step(uint32_t token, int stopAfter) {
+  if (expertCache_) return nemo_forward({&token, 1}, stopAfter, true);
   if (isInkling_)
     return inkling_step(token, stopAfter);
   if (isQwen4_)

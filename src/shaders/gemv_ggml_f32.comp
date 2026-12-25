@@ -1,0 +1,56 @@
+#version 460
+// GGUF weights x FP32 activations. Unlike Q8B, no limit from the activation
+// scale header (the dense down projection is 12288 wide). For streamed MoE
+// the weight pointer is a table of independent buffer device addresses.
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint TYPE = 18;
+layout(constant_id = 1) const uint TILE = 1;
+#include "ggml_dec.glsl"
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Addresses { uint64_t v[]; };
+layout(push_constant, scalar) uniform P {
+  uint64_t w, x, y, order;
+  uint K, rows, rowBytes, indirect, xStride, yStride, count;
+} p;
+
+void main() {
+  // Resident matrices reuse each decoded weight across TILE prompt tokens.
+  // For grouped experts, the CPU guarantees full same-weight tiles. Gather
+  // the input and scatter the result by original token/rank, not tile order.
+  uint e = gl_WorkGroupID.y * TILE;
+  uint slot[TILE], inputBase[TILE];
+  [[unroll]] for (uint t = 0; t < TILE; ++t) {
+    // Only the dense tail can be partial. Repeat a valid input there and
+    // mask just the store, not every dot product in the inner loop.
+    slot[t] = p.order == 0 ? min(e + t, p.count - 1) : U32(p.order).v[e+t];
+    uint inputRow = p.indirect > 1 ? slot[t] / p.indirect : slot[t];
+    inputBase[t] = inputRow * (p.xStride / 4);
+  }
+  uint64_t w = p.indirect != 0 ? Addresses(p.w).v[slot[0]] : p.w;
+  F4 x = F4(p.x);
+  grid_load(gl_LocalInvocationIndex, 128u);
+  barrier();
+  // Two rows per wave also keep the 262144-row head below the X grid limit.
+  for (uint r = gl_WorkGroupID.x * 8 + gl_SubgroupID; r < min(p.rows, gl_WorkGroupID.x * 8 + 8); r += 4) {
+    uint64_t row = w + uint64_t(r) * p.rowBytes;
+    float acc[TILE];
+    [[unroll]] for (uint t = 0; t < TILE; ++t) acc[t] = 0.0;
+    for (uint b = gl_SubgroupInvocationID; b < p.K / 32; b += 32) {
+      uint q[8];
+      float a0, a1, m0, m1;
+      dec32(row + uint64_t(b / SPB) * BLK, b % SPB, q, a0, a1, m0, m1);
+      [[unroll]] for (uint j = 0; j < 8; ++j) {
+        ivec4 codes = (ivec4(q[j]) << uvec4(24,16,8,0)) >> 24;
+        vec4 v = vec4(codes) * (j < 4 ? a0 : a1);
+        if (HAS_OFF) v -= vec4(j < 4 ? m0 : m1);
+        [[unroll]] for (uint t = 0; t < TILE; ++t)
+          acc[t] += dot(v, x.v[inputBase[t] + b * 8 + j]);
+      }
+    }
+    [[unroll]] for (uint t = 0; t < TILE; ++t) {
+      float sum = subgroupAdd(acc[t]);
+      if (subgroupElect() && e+t < p.count) F32(p.y).v[slot[t] * p.yStride + r] = sum;
+    }
+  }
+}

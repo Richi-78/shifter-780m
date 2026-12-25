@@ -1,0 +1,28 @@
+#version 460
+// The DSA indexer uses LayerNorm (including bias), not trunk RMSNorm.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P { uint64_t x, w, bias, y; uint n; float eps; } p;
+shared float sums[8];
+float reduce(float s) {
+  s = subgroupAdd(s);
+  if (subgroupElect()) sums[gl_SubgroupID] = s;
+  barrier();
+  float v = subgroupAdd(gl_SubgroupInvocationID < 8 ? sums[gl_SubgroupInvocationID] : 0.0);
+  barrier();
+  return v;
+}
+void main() {
+  uint t = gl_LocalInvocationID.x;
+  float s = 0;
+  for (uint i = t; i < p.n; i += 256) s += F32(p.x).v[i];
+  float mean = reduce(s) / float(p.n);
+  s = 0;
+  for (uint i = t; i < p.n; i += 256) {
+    float x = F32(p.x).v[i] - mean;
+    s += x*x;
+  }
+  float inv = inversesqrt(reduce(s) / float(p.n) + p.eps);
+  for (uint i = t; i < p.n; i += 256)
+    F32(p.y).v[i] = (F32(p.x).v[i] - mean) * inv * F32(p.w).v[i] + F32(p.bias).v[i];
+}

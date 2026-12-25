@@ -67,6 +67,7 @@ DEFAULT_MAX_TOKENS = 0
 
 
 class Model:
+    is_nemochonk = False
     tool_grammar_base = None  # the tool-call grammar's token ids (_init_tool_grammar), if supported
     live_stats = None         # set to the Stats collector by main() for live dashboard telemetry
 
@@ -97,13 +98,18 @@ class Model:
             arch = g.meta.get("general.architecture", "")
             self.is_inkling = (arch == "inkling2_loop")
             self.is_qwen4 = (arch == "qwen4exp")
+            self.is_nemochonk = (arch == "nemochonk")
             self.eos = INKLING_EOS if self.is_inkling else QWEN_EOS
+            if self.is_nemochonk:
+                self.eos = (g.meta["tokenizer.ggml.eos_token_id"],)
             self.tok = _load_tokenizer(g, args.model)
             if "resources.text.chat_template.jinja" in g.table:
                 tmpl_src = bytes(g.raw("resources.text.chat_template.jinja")).decode()
             else:
                 tmpl_src = g.meta["tokenizer.chat_template"]
             default_name = "inkling-2-mini" if self.is_inkling else ("qwen4-35b-a3b-shi4" if self.is_qwen4 else "qwen3.6-35b-a3b-sq4")
+            if self.is_nemochonk:
+                default_name = "nemochonk-nano-95b-a7b"
         custom_tmpl = (getattr(args, "chat_template", "") or "").strip()
         if custom_tmpl:
             if not os.path.isfile(custom_tmpl):
@@ -121,6 +127,9 @@ class Model:
 
         env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
         env.globals["raise_exception"] = raise_exception
+        if self.is_nemochonk:
+            tokens = g.meta["tokenizer.ggml.tokens"]
+            env.globals.update(bos_token=tokens[g.meta["tokenizer.ggml.bos_token_id"]], eos_token=tokens[self.eos[0]])
         env.filters["tojson"] = _tojson
         tmpl_src = re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", tmpl_src)
         self.template = env.from_string(tmpl_src)
@@ -131,6 +140,10 @@ class Model:
         self.default_thinking = False if args.no_thinking else None
         self.preserve_thinking = not args.no_preserve_thinking
         spec_k = (7 if args.draft else 3) if args.spec_k is None else args.spec_k
+        if self.is_nemochonk:
+            if args.spec_k or args.draft or args.mtp_file:
+                raise ValueError("NemoChonk currently supports text without MTP or speculative decoding")
+            spec_k = 0
         mtp_vocab = (0 if args.draft else 65536) if args.mtp_vocab is None else args.mtp_vocab
         mmproj = (args.mmproj or "").strip()
         if mmproj.lower() in ("none", "off", "false"):
@@ -167,7 +180,8 @@ class Model:
                              preempt=getattr(args, "preempt", False),
                              preempt_chunk=getattr(args, "preempt_chunk", FEED_CHUNK),
                              moe_k=args.moe_k, moe_calibration=args.moe_topk_norm_calibration,
-                             moe_dynamic=args.moe_dynamic)
+                             moe_dynamic=args.moe_dynamic, expert_cache_gib=getattr(args, "expert_cache_gib", None),
+                             io_backend=getattr(args, "io_backend", None))
         self.tool_grammar_base = self._init_tool_grammar(tmpl_src, getattr(args, "tool_grammar", True))
         self._bg_state_lock = threading.Lock()
         self._bg_event = threading.Event()
@@ -235,6 +249,14 @@ class Model:
             effort = body.get("reasoning_effort")
         if effort is None and isinstance(body.get("reasoning"), dict):
             effort = body["reasoning"].get("effort")
+
+        if self.is_nemochonk:
+            if effort is None:
+                effort = "low" if ephemeral or self.default_thinking is False else "high"
+            if effort not in ("low", "high", "max"):
+                raise ValueError("NemoChonk reasoning_effort must be low, high or max")
+            kwargs["reasoning_effort"] = effort
+            return kwargs
 
         if self.is_inkling:
             preserve = kwargs.get("preserve_thinking")
@@ -826,7 +848,7 @@ class Model:
             b, _ = self._encode_with_sentinels(base, sentinels)
             if len(b) < len(ids) and ids[:len(b)] == b:
                 split = len(b)
-            elif self.is_inkling and len(b) == len(ids):
+            elif (self.is_inkling and len(b) == len(ids)) or (self.is_nemochonk and b == ids):
                 split = len(b)
         except Exception:
             pass
@@ -843,6 +865,8 @@ class Model:
                     tools=tools, add_generation_prompt=False, **kwargs,
                 )
                 marker = ("<|message_user|><|content_text|>" if self.is_inkling else "<|im_start|>user\n") + sentinel
+                if self.is_nemochonk:
+                    marker = "[INST]" + sentinel
                 idx = probe.rfind(marker)
                 if idx > 0:
                     s, _ = self._encode_with_sentinels(probe[:idx], sentinels)
@@ -892,7 +916,7 @@ class Model:
         active, consumed samples are charged and the close token is forced at zero.
         stats_out, when given, receives the completed run's counters once under the lock."""
         if skip_special_tokens is None:
-            skip_special_tokens = not (self.is_inkling or self.is_qwen4)
+            skip_special_tokens = not (self.is_inkling or self.is_qwen4 or self.is_nemochonk)
         # Without a limit in the request the reply may run to the end of the context, as with the OpenAI API
         # and llama-server: a fixed default cut long reasoning short, and agents then got no answer at all.
         max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or DEFAULT_MAX_TOKENS or self.engine.capacity)

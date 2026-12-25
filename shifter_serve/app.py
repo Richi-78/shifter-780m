@@ -86,6 +86,10 @@ def main():
                          "at ~650 tok/s), while each extra feed call costs ~5-10%% prefill throughput "
                          "on iGPUs; prefer a larger N (e.g. 8192) when long prefills are much more "
                          "common than cancels")
+    ap.add_argument("--expert-cache-gib", type=int, default=None,
+                    help="NemoChonk: RAM budget for streamed expert pairs in GiB (default 8, allocated on demand)")
+    ap.add_argument("--io-backend", choices=("auto", "io_uring", "pread"), default=None,
+                    help="NemoChonk: expert read backend (default auto: io_uring + O_DIRECT, fallback pread)")
     ap.add_argument("--moe-dynamic", action="store_true",
                     help="Qwen4 EXL3/GGUF: choose 8/12/16 experts per token and layer; implies token_alpha")
     ap.add_argument("--moe-k", type=int, default=0,
@@ -125,6 +129,8 @@ def main():
     ap.add_argument("--chat-template", default="",
                     help="Path to a chat_template.jinja overriding the model's built-in chat template")
     args = ap.parse_args()
+    if args.expert_cache_gib is not None and args.expert_cache_gib < 1:
+        ap.error("--expert-cache-gib must be positive")
     if args.reasoning_budget < -1:
         ap.error("--reasoning-budget must be >= -1")
     generation.DEFAULT_SAMPLING.update(temperature=args.temperature, top_p=args.top_p, top_k=args.top_k)

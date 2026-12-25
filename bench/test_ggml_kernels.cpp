@@ -1,5 +1,5 @@
 // Correctness of the GGUF expert kernels for every ggml type ggml_dec.glsl decodes, on random blocks:
-// gemv_iq (decode), gemm_iq (MTP verify, actExp list) and gemm_iqh (prefill FP16 WMMA, tiles) against the
+// gemv_ggml_f32 (streamed), gemv_iq (decode), gemm_iq (MTP verify) and gemm_iqh (prefill FP16) against the
 // CPU reference of src/ggml_ref.hpp.
 //   build/test_ggml_kernels              GPU tests
 //   build/test_ggml_kernels --dump DIR   write DIR/<type>.blocks and DIR/<type>.f32 (CPU reference) for a
@@ -128,6 +128,63 @@ int main(int argc, char **argv) {
       gpu.upload(A, 0, rec.data(), rec.size());
       gpu.upload(X, 0, xh.data(), xh.size() * 2);
 
+      { // FP32 activations: a direct projection, then a reversed table of expert addresses.
+        struct Push { uint64_t w, x, y, order; uint32_t k, rows, rowBytes, indirect, xStride, yStride, count; };
+        auto pipe = gpu.pipeline("build/spv/gemv_ggml_f32.spv", sizeof(Push), {t});
+        uint64_t table[E];
+        for (uint32_t e = 0; e < E; ++e) table[e] = W.address + (E - 1 - e) * N * rb;
+        auto tiled = gpu.pipeline("build/spv/gemv_ggml_f32.spv", sizeof(Push), {t, 4});
+        auto S = gpu.alloc(sizeof table, "table"), O = gpu.alloc(7 * (N + 16) * 4, "out"), I = gpu.alloc(7 * K * 4, "fp32");
+        gpu.upload(S, 0, table, sizeof table);
+        gpu.upload(I, 0, xf.data(), 7 * K * 4);
+        // Seven rows also exercise a partial tile and a non-packed QKV destination.
+        for (uint32_t count : {1u, E, 7u}) {
+          const bool tile = count == 7, indirect = count == E;
+          const uint32_t stride = tile ? N + 16 : N;
+          Push p{indirect ? S.address : W.address, I.address, O.address, 0, K, N, uint32_t(rb), indirect, K, stride, count};
+          gpu.begin();
+          gpu.dispatch(tile ? tiled : pipe, p, (N + 7) / 8, tile ? 2 : count);
+          gpu.submit_wait();
+          std::vector<float> got(count * stride);
+          gpu.download(O, 0, got.data(), got.size() * 4);
+          double mx = 0, r2 = 0;
+          for (uint32_t e = 0; e < count; ++e)
+            for (uint32_t r = 0; r < N; ++r) {
+              const double ref = refdot(indirect ? count - 1 - e : 0, r, e, false);
+              const double diff = std::fabs(ref - got[e * stride + r]);
+              mx = std::isfinite(diff) ? std::max(mx, diff) : INFINITY;
+              r2 += ref * ref;
+            }
+          report(tile ? "tile_f32" : indirect ? "stream_f32" : "gemv_f32", mx, r2, count * N, 1e-4);
+        }
+        // Two shared experts in alternating rank slots. Each pair gathers
+        // different token inputs and scatters back to non-contiguous rows.
+        uint32_t order[E] = {3, 1, 0, 2};
+        table[2] = table[0];
+        table[3] = table[1];
+        auto perm = gpu.alloc(sizeof order, "expert permutation");
+        gpu.upload(perm, 0, order, sizeof order);
+        gpu.upload(S, 0, table, sizeof table);
+        auto paired = gpu.pipeline("build/spv/gemv_ggml_f32.spv", sizeof(Push), {t, 2});
+        for (uint32_t share : {1u, 2u}) {
+          Push p{S.address, I.address, O.address, perm.address, K, N, uint32_t(rb), share, K, N, E};
+          gpu.begin();
+          gpu.dispatch(paired, p, (N + 7) / 8, E / 2);
+          gpu.submit_wait();
+          std::vector<float> got(E * N);
+          gpu.download(O, 0, got.data(), got.size() * 4);
+          double mx = 0, r2 = 0;
+          for (uint32_t e = 0; e < E; ++e)
+            for (uint32_t r = 0; r < N; ++r) {
+              const double ref = refdot(E - 1 - e % 2, r, e / share, false);
+              const double diff = std::fabs(ref - got[e * N + r]);
+              mx = std::isfinite(diff) ? std::max(mx, diff) : INFINITY;
+              r2 += ref * ref;
+            }
+          report(share == 1 ? "group_dn" : "group_up", mx, r2, got.size(), 1e-4);
+        }
+        gpu.free(perm); gpu.free(S); gpu.free(O); gpu.free(I);
+      }
       { // gemv_iq: slot s uses expert s and record s
         vk::Pipeline pp = gpu.pipeline("build/spv/gemv_iq.spv", sizeof(GemvIqPush), {lanes, t, 4u});
         uint32_t sel[E] = {0, 1, 2, 3};

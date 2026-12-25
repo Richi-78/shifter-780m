@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler
 
 from shifter_serve.engine import ClientGone, Preempted
 from shifter_serve.generation import Model, THINK_CLOSE_TAG
-from shifter_serve.output import InklingParser, parse_tool_calls
+from shifter_serve.output import InklingParser, NemoParser, parse_tool_calls
 from shifter_serve import responses as responses_api
 from shifter_serve.chat import chat_html
 from shifter_serve.dashboard import dashboard_html
@@ -349,9 +349,9 @@ class Handler(BaseHTTPRequestHandler):
         query_split, preuser_split = ctx["query_split"], ctx["preuser_split"]
         stats = {}
         finish = None
-        if m.is_inkling:
+        if m.is_inkling or getattr(m, "is_nemochonk", False):
             init_mode = "text" if prompt.endswith("<|message_model|><|content_text|>") else "idle"
-            ip = InklingParser(initial_mode=init_mode)
+            ip = InklingParser(initial_mode=init_mode) if m.is_inkling else NemoParser()
             for delta, fin in m.run(ids, body, split=split, sys_split=sys_split,
                                     query_split=query_split, preuser_split=preuser_split,
                                     serial=serial, ephemeral=ephemeral,

@@ -13,6 +13,7 @@
 #include <array>
 #include <functional>
 #include <map>
+#include <span>
 #include <future>
 #include <memory>
 #include <set>
@@ -20,6 +21,8 @@
 #include <vector>
 
 namespace eng {
+
+class ExpertCache;
 
 struct Options {
   uint32_t capacity = 204800; // KV positions (200K sparse paged by default)
@@ -34,6 +37,8 @@ struct Options {
   bool mtp = false;             // load MTP/DSpark weights and maintain draft KV cache
   uint32_t specK = 0;           // speculative draft tokens per step (0 = off; >0 enables mtp)
   uint32_t moeK = 0;            // routed experts per token; 0 uses checkpoint topK (up to 16)
+  uint32_t expertCacheGiB = 0;    // NemoChonk only: 0 selects the conservative default
+  std::string ioBackend;          // NemoChonk: auto, pread or io_uring
   bool moeDynamic = false;      // Qwen4 EXL3/GGUF: choose 8/12/16 per token and layer
   bool moeTokenAlpha = false;   // calibrate routed weights against checkpoint topK
   uint32_t mtpVocab = 32768;    // MTP draft shortlist size (0 = full vocab)
@@ -79,7 +84,7 @@ public:
   void prefill_multimodal(const std::vector<uint32_t> &ids, const std::vector<ImageSpan> &images);
   VisionModel *vision() { return vision_.get(); }
   bool vision_enabled() const { return vision_ != nullptr; }
-  uint64_t kv_row_bytes() const { return kvQ8_ ? kvElemBytes_ : 512u; }
+  uint64_t kv_row_bytes() const { return kvElemBytes_; }
   using ProgressFn = std::function<void(uint32_t doneTokens, uint32_t totalTokens)>;
   void set_progress_cb(ProgressFn cb) { progressCb_ = std::move(cb); }
   // Prefill `ids`, returning log p(targets[i] | ids[0..i]) for every position.
@@ -203,6 +208,14 @@ private:
                      uint32_t ldy, uint32_t split = 0, uint64_t y2 = 0, uint32_t ldy2 = 0,
                      bool swiglu = false, uint32_t xStride = 0);
   void verify_layer(uint32_t layer, uint32_t tokens, uint32_t pos0, uint32_t gdnIdx, uint32_t attnIdx);
+  // NemoChonk: one layer-major path for decode and bounded prefill.
+  uint32_t nemoBatch_ = 1;
+  bool nemoGroup_ = false;
+  void nemo_init(const std::filesystem::path &spv);
+  void nemo_mat(const std::string &name, uint64_t x, uint64_t y, uint32_t tokens = 1,
+                uint32_t yStride = 0);
+  void nemo_mixer(const std::string &p, bool attention, uint32_t index, uint32_t tokens);
+  std::vector<float> nemo_forward(std::span<const uint32_t> tokens, int stopAfter, bool logits);
   void inkling_init(const std::filesystem::path &spv);
   void inkling_upload_weights();
   void inkling_alloc_batch();
@@ -296,6 +309,7 @@ private:
   uint32_t gdnSpl_ = 4; // verify GDN recurrence: workgroups per head (ENGINE_GDN_SPL)
   uint32_t iqRep_ = 1; // gemm_iq row groups per workgroup (ENGINE_IQ_REP)
   std::unique_ptr<VisionModel> vision_;
+  std::unique_ptr<ExpertCache> expertCache_;
   bool isInkling_ = false;
   bool isQwen4_ = false;
   uint32_t inkSlots_ = 0;

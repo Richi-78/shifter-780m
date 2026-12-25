@@ -1,5 +1,8 @@
 # llama.cpp GGUF quants (Qwen4-35B-A3B)
 
+For **Mistral 5 Nano** (`nemochonk`), see [NemoChonk text inference and SSD streaming](nemochonk.md).
+The Qwen4 settings and weight conversions below do not apply to that architecture.
+
 `build/engine` and `serve.py` also load **standard llama.cpp GGUF quants** of Qwen4-35B-A3B, such as Unsloth's
 [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), without converting the weights.
 Pass the first shard as `--model`. A GGUF is recognised by its `general.architecture` (`qwen4exp`) and its tensor
@@ -36,7 +39,7 @@ make build/test_ggml_kernels build/test_gemv_iq
 ## Known gaps
 
 - **RDNA2 (680M) is untested** with GGUF weights; the kernels use the same Wave32 paths, but nobody has run them there.
-- **Only Qwen4-35B-A3B** GGUFs are wired up (the `qwen4exp` loader).
+- The `qwen4exp` path below does not stream routed experts; streaming is currently specific to `nemochonk`.
 
 ## Running it
 

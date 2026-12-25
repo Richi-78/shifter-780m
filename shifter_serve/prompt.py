@@ -128,6 +128,14 @@ _GGUF_PRE_TOKENIZERS = {
         True,
         True,
     ),
+    # Mistral Tekken: unlike Inkling, group digits in threes from the right.
+    "tekken-num3": (
+        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+        r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+        r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+        False,
+        True,
+    ),
     "qwen2": (
         r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}"
         r"| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
@@ -171,6 +179,8 @@ def _load_tokenizer(g, model_path):
             arch = arch.decode("utf-8", errors="ignore")
         if arch == "inkling2_loop":
             pre = "inkling2"
+        elif arch == "nemochonk":
+            pre = "tekken-num3"
         elif arch in ("qwen2", "qwen35", "qwen4"):
             pre = "qwen2"
     spec = _GGUF_PRE_TOKENIZERS.get(pre)

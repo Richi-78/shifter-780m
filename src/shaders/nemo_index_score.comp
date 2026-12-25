@@ -1,0 +1,17 @@
+#version 460
+// One wave per cached token. KV row: K[256], V[256], index key[128].
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform P { uint64_t q, kv, weights, scores; uint n; } p;
+void main() {
+  uint lane = gl_SubgroupInvocationID;
+  for (uint t = gl_WorkGroupID.x * 4 + gl_SubgroupID; t < p.n; t += 4 * gl_NumWorkGroups.x) {
+    vec4 k = F4(p.kv).v[t*160 + 128 + lane];
+    float score = 0;
+    for (uint h = 0; h < 4; ++h) {
+      float s = subgroupAdd(dot(k, F4(p.q).v[h*32 + lane]));
+      score += max(0.0, s) * F32(p.weights).v[h];
+    }
+    if (subgroupElect()) F32(p.scores).v[t] = score * inversesqrt(512.0);
+  }
+}

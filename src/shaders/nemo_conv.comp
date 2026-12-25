@@ -1,0 +1,22 @@
+#version 460
+// Causal convolution over [Q, K0..2, V0..2]. GGUF has four contiguous
+// FP32 filter coefficients per channel, not the Qwen BF16 planes.
+#include "common.glsl"
+layout(local_size_x = 32) in;
+layout(push_constant, scalar) uniform P { uint64_t x, w, ring; } p;
+void main() {
+  const uint C = 16896;
+  uint i = gl_GlobalInvocationID.x * 4;
+  F32 ring = F32(p.ring);
+  vec4 y;
+  for (uint u = 0; u < 4; ++u) {
+    uint j = i + u;
+    vec4 hist = vec4(ring.v[j], ring.v[C+j], ring.v[2*C+j], F32(p.x).v[j]);
+    y[u] = silu(dot(hist, F4(p.w).v[j]));
+    ring.v[j] = hist.y;
+    ring.v[C+j] = hist.z;
+    ring.v[2*C+j] = hist.w;
+  }
+  if (i < 4 * 3072) y *= inversesqrt(subgroupAdd(dot(y,y)) + 1e-6);
+  F4(p.x).v[i/4] = y;
+}

@@ -81,6 +81,14 @@ int main(int argc, char **argv) try {
       probeVisOut = next();
     }
     else if (a == "--spec-k") { o.specK = uint32_t(std::stoul(next())); if (o.specK) o.mtp = true; }
+    else if (a == "--expert-cache-gib") {
+      const std::string text = next();
+      size_t used;
+      auto n = std::stoul(text, &used);
+      if (used != text.size() || !n || n > UINT32_MAX) throw std::runtime_error("--expert-cache-gib needs a positive integer");
+      o.expertCacheGiB = uint32_t(n);
+    }
+    else if (a == "--io-backend") o.ioBackend = next();
     else if (a == "--moe-dynamic") o.moeDynamic = true;
     else if (a == "--moe-k") o.moeK = uint32_t(std::stoul(next()));
     else if (a == "--moe-topk-norm-calibration") {
@@ -249,6 +257,7 @@ int main(int argc, char **argv) try {
     }
   };
   if (checkDecode) {
+    if (ids.size() < 2) throw std::runtime_error("--check-decode requires at least two IDs");
     // Decode-vs-prefill consistency at the end of a long prompt: the last
     // token through the decode path (attn_dec) and through the batched path
     // (flash attention), from the same prefix state.

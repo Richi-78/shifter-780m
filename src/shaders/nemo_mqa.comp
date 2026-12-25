@@ -1,0 +1,43 @@
+#version 460
+// Causal, no RoPE. After the DSA budget is reached, read only selected
+// positions. Emit the same split-softmax partials as attn_dec.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P { uint64_t q, kv, indices, part; uint n, chunks; } p;
+shared float scores[128];
+shared uint idx[128];
+shared float red[8];
+void main() {
+  uint h = gl_WorkGroupID.x, chunk = gl_WorkGroupID.y;
+  uint t = gl_LocalInvocationID.x, lane = gl_SubgroupInvocationID;
+  uint count = min(p.n - chunk*128, 128u);
+  vec4 q0 = F4(p.q).v[h*64 + lane], q1 = F4(p.q).v[h*64 + lane + 32];
+  for (uint i = gl_SubgroupID; i < count; i += 8) {
+    uint pos = chunk*128 + i;
+    if (p.indices != 0) pos = U32(p.indices).v[pos];
+    uint k = pos*160 + lane;
+    float s = subgroupAdd(dot(q0, F4(p.kv).v[k]) + dot(q1, F4(p.kv).v[k+32]));
+    if (subgroupElect()) {
+      scores[i] = s / 16.0;
+      idx[i] = pos;
+    }
+  }
+  barrier();
+  float s = t < count ? scores[t] : -1e30;
+  float m = subgroupMax(s);
+  if (subgroupElect()) red[gl_SubgroupID] = m;
+  barrier();
+  m = subgroupMax(lane < 8 ? red[lane] : -1e30);
+  barrier();
+  float a = t < count ? exp(s-m) : 0.0;
+  if (t < count) scores[t] = a;
+  float z = subgroupAdd(a);
+  if (subgroupElect()) red[gl_SubgroupID] = z;
+  barrier();
+  z = subgroupAdd(lane < 8 ? red[lane] : 0.0);
+  float y = 0;
+  for (uint i = 0; i < count; ++i) y = fma(scores[i], F32(p.kv).v[idx[i]*640 + 256 + t], y);
+  F32 outP = F32(p.part + uint64_t(h * p.chunks + chunk) * 258 * 4);
+  if (t == 0) { outP.v[0] = m; outP.v[1] = z; }
+  outP.v[2+t] = y;
+}

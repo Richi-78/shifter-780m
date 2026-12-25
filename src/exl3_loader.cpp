@@ -1448,14 +1448,6 @@ void Checkpoint::load_mtp_into(const void *stStorePtr) {
 
 
 // ---- llama.cpp GGUF routed experts -------------------------------------------------------------
-namespace {
-struct GgufTensor {
-  uint32_t type = 0;
-  std::vector<uint64_t> dims;
-  const uint8_t *data = nullptr;
-  uint64_t bytes = 0;
-};
-} // namespace
 
 // A llama.cpp GGUF (not a Shifter model-map GGUF): general.architecture set, no shifter.schema key.
 bool is_llama_gguf(const std::filesystem::path &path) {
@@ -1470,7 +1462,7 @@ bool is_llama_gguf(const std::filesystem::path &path) {
   const uint8_t *b = static_cast<const uint8_t *>(mp);
   bool arch = false, shifter = false, ok = std::memcmp(b, "GGUF", 4) == 0;
   std::size_t off = 24;
-  auto have = [&](std::size_t n) { return off + n <= sz; };
+  auto have = [&](std::size_t n) { return off <= sz && n <= sz - off; };
   auto u32 = [&]() { uint32_t v = 0; if (have(4)) std::memcpy(&v, b + off, 4); off += 4; return v; };
   auto u64 = [&]() { uint64_t v = 0; if (have(8)) std::memcpy(&v, b + off, 8); off += 8; return v; };
   static const uint32_t sizes[13] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
@@ -1551,7 +1543,7 @@ void Checkpoint::load_gguf_experts(const std::filesystem::path &first) {
     size_ += sz;
     std::size_t off = 0;
     auto need = [&](std::size_t n) {
-      if (off + n > sz) throw Error("truncated GGUF " + path.string());
+      if (off > sz || n > sz - off) throw Error("truncated GGUF " + path.string());
     };
     auto u32 = [&]() { need(4); uint32_t v; std::memcpy(&v, base + off, 4); off += 4; return v; };
     auto u64 = [&]() { need(8); uint64_t v; std::memcpy(&v, base + off, 8); off += 8; return v; };
@@ -1619,26 +1611,44 @@ void Checkpoint::load_gguf_experts(const std::filesystem::path &first) {
       std::string name = str();
       GgufTensor g;
       uint32_t nd = u32();
-      for (uint32_t d = 0; d < nd; ++d) g.dims.push_back(u64());
+      if (!nd || nd > 4) throw Error("invalid GGUF rank: " + name);
+      for (uint32_t d = 0; d < nd; ++d) {
+        uint64_t dim = u64();
+        if (!dim || dim > INT64_MAX / 4) throw Error("invalid GGUF dimension: " + name);
+        g.dims.push_back(dim);
+      }
       g.type = u32();
       uint64_t rel = u64();
       g.bytes = rel; // relative offset for now
       local.emplace_back(std::move(name), std::move(g));
     }
+    if (!align || (align & (align - 1))) throw Error("invalid GGUF alignment");
     const std::size_t dataStart = (off + align - 1) / align * align;
     for (auto &[name, g] : local) {
       // Size from the ggml block geometry; types shifter cannot read keep bytes = 0 and are rejected on use.
       const uint64_t rel = g.bytes;
-      g.bytes = g.dims.empty() ? 0 : ggml_ref::row_bytes(g.type, g.dims[0]);
-      for (std::size_t d = 1; d < g.dims.size(); ++d) g.bytes *= g.dims[d];
+      if (dataStart > sz || rel > sz - dataStart) throw Error("GGUF tensor out of file: " + name);
+      const uint64_t available = sz - dataStart - rel;
+      g.bytes = ggml_ref::row_bytes(g.type, g.dims[0]);
+      for (std::size_t d = 1; d < g.dims.size(); ++d) {
+        if (g.bytes > available / g.dims[d]) throw Error("GGUF tensor out of file: " + name);
+        g.bytes *= g.dims[d];
+      }
+      if (g.bytes > available) throw Error("GGUF tensor out of file: " + name);
       g.data = base + dataStart + rel;
-      if (dataStart + rel > sz || g.bytes > sz - dataStart - rel) throw Error("GGUF tensor out of file: " + name);
-      tensors[name] = g;
+      if (!tensors.emplace(name, std::move(g)).second) throw Error("duplicate GGUF tensor: " + name);
     }
   }
 
   Config &k = config_;
   if (ggufOnly_) {
+    if (ggufKvStr_["general.architecture"] == "nemochonk") {
+      if (files.size() != 1 || (ggufKv_.count("split.count") && ggufKv_.at("split.count") != std::vector<double>{1}))
+        throw Error("NemoChonk requires a single-file GGUF");
+      load_nemochonk(tensors);
+      isExl3_ = false;
+      return;
+    }
     auto te = tensors.find("token_embd.weight");
     if (te == tensors.end() || te->second.dims.size() != 2) throw Error("GGUF has no token_embd.weight");
     gguf_config(uint32_t(te->second.dims[1]));
@@ -2044,7 +2054,7 @@ void Checkpoint::load_gguf_experts(const std::filesystem::path &first) {
 // of the same model; values that llama.cpp does not store are the fixed Qwen4 constants of load_exl3_dir.
 void Checkpoint::gguf_config(uint32_t vocab) {
   auto arch = ggufKvStr_.count("general.architecture") ? ggufKvStr_.at("general.architecture") : std::string();
-  if (arch != "qwen4exp") throw Error("GGUF architecture '" + arch + "' is not supported (qwen4exp only)");
+  if (arch != "qwen4exp") throw Error("unsupported GGUF architecture '" + arch + "' (expected qwen4exp or nemochonk)");
   auto get = [&](const std::string &key) -> const std::vector<double> & {
     auto it = ggufKv_.find("qwen4exp." + key);
     if (it == ggufKv_.end() || it->second.empty()) throw Error("GGUF has no key qwen4exp." + key);

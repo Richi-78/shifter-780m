@@ -4,6 +4,7 @@
 Works on a truncated file as long as the header itself is complete.
 Usage: gguf_dump.py FILE [--tensors] [--full KEY...]
 """
+import mmap
 import struct
 import sys
 from collections import Counter
@@ -43,7 +44,10 @@ def main():
     path = sys.argv[1]
     show_tensors = "--tensors" in sys.argv
     full = set(sys.argv[sys.argv.index("--full") + 1:]) if "--full" in sys.argv else set()
-    r = R(open(path, "rb").read())
+    # Inspect the header without copying a multi-GiB checkpoint into memory.
+    with open(path, "rb") as f:
+        data = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) if f.seekable() else f.read()
+    r = R(data)
     magic, ver, nt, nf = r.u("4sIQQ")
     print(magic, ver, "tensors", nt, "fields", nf)
     meta = {}
@@ -70,4 +74,5 @@ def main():
         print(f"type {t:#x}: {c} tensors")
 
 
-main()
+if __name__ == "__main__":
+    main()

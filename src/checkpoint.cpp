@@ -99,7 +99,7 @@ struct Cursor {
 };
 } // namespace
 
-Checkpoint::Checkpoint(const std::filesystem::path &path) {
+Checkpoint::Checkpoint(const std::filesystem::path &path) : Checkpoint() {
   if (std::filesystem::is_directory(path)) {
     load_exl3_dir(path);
     return;

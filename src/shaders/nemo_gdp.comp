@@ -1,0 +1,47 @@
+#version 460
+// One 128 x 64 FP32 state per group. Apply decay once, three ordered delta
+// updates, then read the updated state. Gate *before* head-wise RMSNorm.
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t qkv, alpha, beta, a, dt, state, gate, normW, y;
+  float eps, decayMin;
+} p;
+shared float outH[64];
+void main() {
+  uint h = gl_WorkGroupID.x, lane = gl_SubgroupInvocationID;
+  uint j = gl_SubgroupID * 8 + (lane & 7), i = (lane >> 3) * 32;
+  uint col = h * 64 + j;
+  float g = F32(p.a).v[h] * softplus(F32(p.alpha).v[h] + F32(p.dt).v[h]);
+  float decay = exp(p.decayMin < 0.0 ? clamp(g, p.decayMin, 0.0) : g);
+  F32 S = F32(p.state + uint64_t((h * 128 + i) * 64 + j) * 4);
+  F32 x = F32(p.qkv);
+  float s[32];
+  [[unroll]] for (uint m = 0; m < 32; ++m) s[m] = S.v[m*64] * decay;
+  for (uint r = 0; r < 3; ++r) {
+    uint k = (1 + r) * 3072 + h * 128 + i;
+    float dotK = 0;
+    [[unroll]] for (uint m = 0; m < 32; ++m) dotK = fma(s[m], x.v[k+m], dotK);
+    dotK += subgroupShuffleXor(dotK, 8);
+    dotK += subgroupShuffleXor(dotK, 16);
+    float delta = (x.v[4*3072 + r*1536 + col] - dotK) * sigmoid(F32(p.beta).v[r*24 + h]);
+    [[unroll]] for (uint m = 0; m < 32; ++m) s[m] = fma(x.v[k+m], delta, s[m]);
+  }
+  float y = 0;
+  [[unroll]] for (uint m = 0; m < 32; ++m) {
+    S.v[m*64] = s[m];
+    y = fma(s[m], x.v[h*128+i+m], y);
+  }
+  y += subgroupShuffleXor(y, 8);
+  y += subgroupShuffleXor(y, 16);
+  if (i == 0) outH[j] = y * inversesqrt(128.0) * silu(F32(p.gate).v[col]);
+  barrier();
+  if (gl_SubgroupID == 0) {
+    vec2 v = vec2(outH[2*lane], outH[2*lane+1]);
+    v *= inversesqrt(subgroupAdd(dot(v,v)) / 64.0 + p.eps);
+    uint d = 64*h + 2*lane;
+    F32(p.y).v[d] = v.x * F32(p.normW).v[d];
+    F32(p.y).v[d+1] = v.y * F32(p.normW).v[d+1];
+  }
+}

@@ -11,6 +11,7 @@ Reference guide for `serve.py` (OpenAI-compatible HTTP server) and `build/engine
 | Model checkpoint | Default `--name` | Drafter defaults | Companion files auto-detected next to `--model` |
 |---|---|---|---|
 | **Qwen4-35B-A3B (`EXL3`)** ([`turboderp/Qwen4-35B-A3B-exl3`](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3)) | directory basename *(e.g. `qwen4-exl3-4.17bpw`)* | `--spec-k 3 --mtp-vocab 65536` | `tokenizer.json` + `chat_template.jinja` inside dir; engram & `mmproj-F16.gguf` in dir or `../qwen4/` |
+| **[Mistral 5 Nano / NemoChonk](docs/nemochonk.md)** (experimental, text only) | `nemochonk-nano-95b-a7b` | `--spec-k 0` | automatic expert streaming, `--expert-cache-gib 8 --io-backend auto` |
 | **Qwen4-35B-A3B (llama.cpp GGUF)** ([`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), see [`docs/gguf.md`](docs/gguf.md)) | `qwen4-35b-a3b-shi4` | `--spec-k 3 --mtp-vocab 65536` | second shard as `--engram`; `mmproj-F16.gguf` (`--mmproj`) |
 | **Qwen4-35B-A3B (`SHI4`)** ([`chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF`](https://huggingface.co/chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF)) | `qwen4-35b-a3b-shi4` | `--spec-k 3 --mtp-vocab 65536` | `Qwen4-35B-A3B-engram-Q8_0.gguf_file` (`--engram`), `mmproj-F16.gguf` (`--mmproj`, disable with `--mmproj none`) |
 | **Inkling-2-Mini** ([`chrisjaustin/Inkling-2-Mini-SHI4-GGUF`](https://huggingface.co/chrisjaustin/Inkling-2-Mini-SHI4-GGUF)) | `inkling-2-mini` | `--spec-k 7 --mtp-vocab 0` (when `--draft` is passed) | Pass `--draft models/inkling2/Inkling-2-Mini-DSpark.gguf` |
@@ -63,6 +64,8 @@ Only one request runs at a time; ephemeral background utility prompts (such as t
 ---
 
 ## Thinking and sampling parameters
+
+- **NemoChonk Nano**: `reasoning_effort` accepts `low`, `high` (default), or `max`. The template has no off mode. See [settings and memory budget](docs/nemochonk.md).
 
 - **Qwen4-35B-A3B** ([`chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF`](https://huggingface.co/chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF)) supports both binary `enable_thinking` (`true`/`false`) and OpenAI `reasoning_effort` (`"none"`/`"off"`/`"disabled"` → `"off"`, `"minimal"`/`"low"` → `"low"`, `"medium"`/`"high"` → `"high"`, `"xhigh"`/`"max"` → `"xhigh"`), top-level or inside `chat_template_kwargs` / `reasoning.effort`.
 - **Inkling-2-Mini** ([`chrisjaustin/Inkling-2-Mini-SHI4-GGUF`](https://huggingface.co/chrisjaustin/Inkling-2-Mini-SHI4-GGUF)) supports continuous `reasoning_effort` (`0.0–0.99`, or presets `"none"`=`0`, `"minimal"`=`0.1`, `"low"`=`0.2`, `"medium"`=`0.7`, `"high"`=`0.9` default, `"xhigh"`/`"max"`=`0.99`) and a hard no-think prefill when thinking is turned off without `tools`.

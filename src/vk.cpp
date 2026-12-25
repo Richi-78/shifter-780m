@@ -430,6 +430,18 @@ Buffer Gpu::alloc_host(std::size_t bytes, const char *what) {
   return b;
 }
 
+Buffer Gpu::alloc_shared(std::size_t bytes, const char *what) {
+  // On RADV the cached GTT heap alone may be smaller than the expert cache.
+  // Prefer host-visible device-local memory for write-once slabs, then GTT.
+  constexpr auto coherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+  constexpr auto local = coherent | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+  if (find_memory(UINT32_MAX, local, 0) != UINT32_MAX) {
+    Buffer b = make(bytes, local, UINT32_MAX, what);
+    if (b.buffer) return b;
+  }
+  return alloc_host(bytes, what);
+}
+
 Buffer Gpu::alloc_sparse(std::size_t virtualBytes, const char *what) {
   Buffer b;
   b.size = virtualBytes;

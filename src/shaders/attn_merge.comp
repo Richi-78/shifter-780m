@@ -17,7 +17,8 @@ void main() {
     l += part.v[c * 258 + 1] * f;
     o += part.v[c * 258 + 2 + d] * f;
   }
-  float r = o / l * sigmoid(F32(p.gate + uint64_t(t) * p.gateStride * 4).v[h * 256 + d]);
+  float r = o / l;
+  if (p.gate != 0) r *= sigmoid(F32(p.gate + uint64_t(t) * p.gateStride * 4).v[h * 256 + d]);
   if (OUT_FP16 == 0u)
     F32(p.out_ + uint64_t(t) * p.nh * 256 * 4).v[h * 256 + d] = r;
   else

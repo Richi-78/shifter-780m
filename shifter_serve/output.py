@@ -1,4 +1,4 @@
-"""Tool-call and Inkling control-token output parsing."""
+"""Tool-call and model-specific control-token output parsing."""
 
 import json
 import re
@@ -56,6 +56,58 @@ def parse_tool_calls(text, tools=None):
                       "function": {"name": m.group(1).strip(), "arguments": json.dumps(args, ensure_ascii=False)}})
     content = TOOL_RE.sub("", text).strip() if calls else text
     return content, calls
+
+
+class NemoParser:
+    """Tekken controls are single tokens; also handle markers split across chunks."""
+
+    def __init__(self):
+        self.buf = ""
+        self.mode = "content"
+        self.reasoning = ""
+        self.content = ""
+        self.calls = []
+
+    def _emit(self, text):
+        if self.mode == "reasoning":
+            self.reasoning += text
+        else:
+            self.content += text
+        return [(self.mode, text)] if text else []
+
+    def _tool(self, text):
+        name, sep, args = text.partition("[ARGS]")
+        if sep and name.strip():
+            self.calls.append({"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
+                               "function": {"name": name.strip(), "arguments": args.strip()}})
+            return []
+        self.mode = "content"
+        return self._emit("[TOOL_CALLS]" + text)
+
+    def feed(self, chunk):
+        self.buf += chunk
+        out = []
+        while self.buf:
+            tags = {"content": ("[THINK]", "[TOOL_CALLS]"), "reasoning": ("[/THINK]",),
+                    "tool": ("[TOOL_CALLS]",)}[self.mode]
+            match = min(((self.buf.index(t), t) for t in tags if t in self.buf), default=None)
+            if match is None:
+                if self.mode != "tool":
+                    cut = self.buf.rfind("[")
+                    if cut < 0 or not any(t.startswith(self.buf[cut:]) for t in tags):
+                        cut = len(self.buf)
+                    out.extend(self._emit(self.buf[:cut]))
+                    self.buf = self.buf[cut:]
+                break
+            i, tag = match
+            out.extend(self._tool(self.buf[:i]) if self.mode == "tool" else self._emit(self.buf[:i]))
+            self.buf = self.buf[i + len(tag):]
+            self.mode = {"[THINK]": "reasoning", "[/THINK]": "content", "[TOOL_CALLS]": "tool"}[tag]
+        return out
+
+    def finalize(self):
+        text, self.buf = self.buf, ""
+        return self._tool(text) if self.mode == "tool" else self._emit(text)
 
 
 INKLING_TAGS = (
