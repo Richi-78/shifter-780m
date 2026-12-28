@@ -133,6 +133,27 @@ Qwen4 multimodal image input runs natively on Vulkan alongside text without re-q
 
 ---
 
+## Qwen4 batch scratch
+
+The `qwen4 batch scratch` startup line reports one allocation shared by
+prefill, verification and rollback. Embeddings, residuals and other live
+values stay separate. PLE, GDN or QSA, MoE, MTP projection and rollback
+reuse storage after existing GPU barriers. Keep values needed by the next
+phase outside the reused tail when changing kernels.
+
+The allocation accounts for both FP16 prefill outputs and FP32 verification
+outputs. Verification and parallel GDN rollback can require more rows than
+`--chunk`; reducing the chunk does not reduce their minimum working space.
+This changes neither KV storage nor model precision.
+
+For a multi-chunk regression test, compare the snapshot digest and speculative
+rounds from two matching engine/SPIR-V builds using the same model and KV format:
+
+```sh
+python3 tests/qwen_kv_snapshot.py build/engine --model "$MODEL" \
+  --capacity 32768 --chunk 4096 --spec-k 3 --mtp-vocab 65536
+```
+
 ## Comparing Qwen4 kernels
 
 Batched INT8 projections already issue up to four independent weight loads per

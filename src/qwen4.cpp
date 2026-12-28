@@ -189,6 +189,7 @@ std::filesystem::path find_engram_file(const std::filesystem::path &modelPath) {
 void Model::qwen4_init(const std::filesystem::path &spv) {
   auto tInit = std::chrono::steady_clock::now();
   const auto &c = ck_.config();
+  if (!opt_.chunk) throw sq::Error("Qwen4 requires a positive chunk size");
   if (c.hidden != 2048 || c.hcCount != 4 || c.hcLowrank != 256 || c.headDim != 256 ||
       c.linKeyDim != 128 || c.linValueDim != 128 || c.experts != 256 || c.topK + 1 > A8Slots)
     throw sq::Error("Qwen4 model geometry differs from kernels' assumptions");
@@ -506,9 +507,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   region("xn", HCD * 4);
   region("cur", H * 4);
   region("hc_di", (c.hcLowrank + HC) * 4);
-  region("hc_lo", c.hcLowrank * 4);
   region("hc_inj", HC * 4);
-  region("hc_gate", HCD * 4);
   region("ple_emb", H * 4);
   region("ple_key", HCD * 4);
   region("ple_val", H * 4);
@@ -594,9 +593,8 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   uint64_t logitsRegion = uint64_t(mtpEnabled_ ? MaxVerify : 1u) * c.vocab * 4;
   ioLogitsOff_ = uint64_t(HCD) * 4 + 256;
   ioEmbedOff_ = (ioLogitsOff_ + logitsRegion + uint64_t(c.layers) * H * 4 + 4095) & ~uint64_t(4095);
-  // Reserve 3 * chunk * H * 4 at ioEmbedOff_: [0..chunk) = token embeddings,
-  // [chunk..3*chunk) = double-buffered async PLE staging slots.
-  io_ = gpu_.alloc_host(ioEmbedOff_ + 3ull * opt_.chunk * H * 4, "qwen4 io");
+  // Token embeddings plus two async PLE staging slots. Verify is independent of --chunk.
+  io_ = gpu_.alloc_host(ioEmbedOff_ + 3ull * std::max(opt_.chunk, MaxVerify) * H * 4, "qwen4 io");
   qwen4_alloc_batch();
 
   if (!hasCoop) {
@@ -921,39 +919,65 @@ void Model::qwen4_upload_weights() {
 
 void Model::qwen4_alloc_batch() {
   const auto &c = ck_.config();
-  const uint64_t B = opt_.chunk, H = c.hidden, HC = c.hcCount, HCD = HC * H;
+  const uint64_t B = std::max(opt_.chunk, MaxVerify), H = c.hidden, HC = c.hcCount, HCD = HC * H;
   const uint64_t E = c.topK, F = c.expertFf;
   const uint32_t maxPools = (opt_.capacity + 3u) / 4u;
-  uint64_t at = 0;
+  // The same outputs are FP16 in prefill and FP32 in small-batch verification.
+  const uint64_t mixedBytes = std::max<uint64_t>(B * 2, MaxVerify * 4);
+  uint64_t at = 0, peak = 0;
   auto region = [&](const char *name, uint64_t bytes) {
     boff_[name] = at;
     at += (bytes + 255) & ~uint64_t(255);
+    peak = std::max(peak, at);
   };
+  // Live across phases or used by the shared linear/HC helpers. In particular,
+  // keep both embeddings, next-layer norm/inject and the zero selector private.
   region("res", B * HCD * 4);
-  region("xn", B * HCD * 4);
+  region("xn", B * HCD * 2); // all HC norm/combine writers use XN_FP16
   region("cur", B * H * 4);
-  region("xrot", B * H * 4);
+  region("tmp", mixedBytes * H);
   region("hc_di", B * (c.hcLowrank + HC) * 4);
-  region("hc_lo", B * c.hcLowrank * 4);
   region("hc_inj", B * HC * 4);
   region("hc_inj2", B * HC * 4);
-  region("hc_gate", B * HCD * 4);
   region("ple_emb", B * H * 4);
+  region("mtp_emb", B * H * 4);
+  region("recd", std::max<uint64_t>(4 * B * Rec4k, B * Rec8k));
+  region("ucols", 2 * 4 * (8192 + 1));
+  region("wu", WuBytes);
+  region("dqexp", DqExpandBytes);
+  region("dqzero", 256);
+
+  // Reuse the tail after each phase's existing GPU barrier. Only the largest
+  // phase contributes to peak. No overlap *within* a phase, even on rollback.
+  const uint64_t tail = at;
   region("ple_key", B * HCD * 4);
   region("ple_val", B * H * 4);
   region("ple_gated", B * HCD * 4);
   region("ple_norm", B * HCD * 4);
-  region("recd", std::max<uint64_t>(4 * B * Rec4k, B * Rec8k));
-  region("ucols", 2 * 4 * (8192 + 1));
-  region("wu", WuBytes);
-  region("rece", E * B * Rec4k);
+
+  if (mtpEnabled_) {
+    at = tail;
+    region("mtp_cat", B * HC * 2 * H * 4); // dead after mtp.input_projection
+
+    // Replay writes one convolution slot per GDN layer in parallel, not B
+    // rows. The PLE ring shift can start while those slots are still read.
+    at = tail;
+    region("conv_replay", specGdnQkv_.size);
+    region("ple_shift", 8 * HCD * 4); // 9 - keep, keep >= 1
+  }
+
+  at = tail;
   region("big", B * 12288 * 4);
+  const uint64_t afterBig = at; // GDN and QSA are mutually exclusive per layer
   region("z", B * 4096 * 4);
   region("conv", B * 8192 * 4);
   region("ab", B * 64 * 4);
   region("gated", B * 4096 * 4);
+
+  at = afterBig;
   region("q", B * c.heads * 256 * 4);
-  region("qh", B * c.heads * 256 * 2);
+  // WMMA loads a full 16-row tile even at an unaligned dense/sparse boundary.
+  region("qh", (B + 15) * c.heads * 256 * 2);
   region("iqk", B * 640 * 4);
   region("iqr", B * 4 * 128 * 2);
   region("qsa_scores", uint64_t(QsaBatch) * maxPools * 4);
@@ -961,8 +985,12 @@ void Model::qwen4_alloc_batch() {
   region("qsa_union", uint64_t(QsaMaxBatch / 16u) * QsaMaxUnion * 8);
   region("qsa_union_cnt", uint64_t(QsaMaxBatch / 16u) * 4);
   region("part", uint64_t(PartMaxTokens) * c.heads * 258u * 4);
-  region("attn_o", B * c.heads * 256 * 4);
-  region("tmp", B * H * 4);
+  region("attn_o", mixedBytes * c.heads * 256);
+
+  at = tail; // MoE starts after the attention/GDN combine and HC mix
+  region("xrot", uint64_t(MaxVerify) * H * 4); // SHI4 verify only
+  // EXL3 packs gate+up into Rec4k in prefill, but uses two records in verify.
+  region("rece", E * std::max<uint64_t>(B, 2 * MaxVerify) * Rec4k);
   region("rlog", B * (c.experts + 1) * 4);
   region("sel", B * E * 4);
   region("wts", B * (E + 1) * 4);
@@ -974,15 +1002,14 @@ void Model::qwen4_alloc_batch() {
   region("rtok", B * E * 4);
   region("rexp", B * E * 4);
   region("pos", B * E * 4);
-  region("gu", B * E * 2 * F * 4);
-  region("yd", B * E * H * 4);
-  region("gus", B * 2 * F * 4);
-  region("ys", B * H * 4);
-  region("mtp_emb", B * H * 4);
-  region("mtp_cat", B * HC * 2 * H * 4);
-  region("dqexp", DqExpandBytes);
-  region("dqzero", 256);
-  batch_ = gpu_.alloc(at, "qwen4 prefill scratch");
+  region("gu", mixedBytes * E * 2 * F);
+  region("yd", mixedBytes * E * H);
+  region("gus", mixedBytes * 2 * F);
+  region("ys", mixedBytes * H);
+  batch_ = gpu_.alloc(peak, "qwen4 prefill scratch");
+  if (opt_.verbose)
+    std::fprintf(stderr, "qwen4 batch scratch: %.1f MiB (chunk %u, K=%u)\n",
+                 peak / 1048576.0, opt_.chunk, c.topK);
   gpu_.fill_zero(batch_);
 }
 
@@ -3016,7 +3043,7 @@ void Model::qwen4_verify_forward(const std::vector<uint32_t> &tokens,
   float *embHost = reinterpret_cast<float *>(static_cast<char *>(io_.map) + ioEmbedOff_);
   for (uint32_t t = 0; t < Tn; ++t)
     embed_token(tokens[t], embHost + uint64_t(t) * H);
-  const uint64_t pleIoOff = ioEmbedOff_ + uint64_t(opt_.chunk) * H * 4;
+  const uint64_t pleIoOff = ioEmbedOff_ + uint64_t(Tn) * H * 4;
   float *pleHost = reinterpret_cast<float *>(static_cast<char *>(io_.map) + pleIoOff);
   const bool overlapPle =
       pleTable_ && c.layers >= 2 &&
@@ -3114,7 +3141,7 @@ void Model::qwen4_verify_commit(const std::vector<uint32_t> &tokens, uint32_t ke
   } else {
     // Partial accept: replay 30 GDN layers in parallel for `keep` tokens + shift PLE conv ring!
     const uint64_t gdnStride = uint64_t(c.linValueHeads) * 128 * 128 * 4 + 3 * 8192 * 4;
-    const uint64_t convBase = batch_.address + boff_["conv"];
+    const uint64_t convBase = batch_.address + boff_.at("conv_replay");
     uint32_t gdnIdx = 0;
     for (uint32_t i = 0; i < c.layers; ++i) {
       if (c.fullAttention[i]) continue;
@@ -3144,9 +3171,9 @@ void Model::qwen4_verify_commit(const std::vector<uint32_t> &tokens, uint32_t ke
     if (pleTable_) {
       const uint64_t slotBytes = uint64_t(HCD) * 4;
       const uint64_t keepOld = uint64_t(9u - keep) * slotBytes;
-      gpu_.copy(state_, pleRingOff_ + uint64_t(keep) * slotBytes, batch_, boff_["ple_norm"], keepOld);
+      gpu_.copy(state_, pleRingOff_ + uint64_t(keep) * slotBytes, batch_, boff_.at("ple_shift"), keepOld);
       gpu_.barrier();
-      gpu_.copy(batch_, boff_["ple_norm"], state_, pleRingOff_, keepOld);
+      gpu_.copy(batch_, boff_.at("ple_shift"), state_, pleRingOff_, keepOld);
       gpu_.copy(specPleNorm_, 0, state_, pleRingOff_ + keepOld, uint64_t(keep) * slotBytes);
     }
     gpu_.barrier();
