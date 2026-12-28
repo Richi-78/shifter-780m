@@ -2,29 +2,26 @@
 // Group a small batch's expert assignments by expert and compact active experts
 // into actExp[0..nAct-1], writing indirect dispatch args for gemv_sq_b.comp.
 #include "common.glsl"
+#include "group_scan.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
   uint64_t sel, cnt, off, tok, exp_, pos, actExp, ind;
   uint T, K, E, gxGu, gxDn;
 } p;
-shared uint c[256], o[256], cur[256];
+shared uint c[256], cur[256];
 void main() {
-  uint t = gl_LocalInvocationID.x;
+  uint t = gl_SubgroupID * 32u + gl_SubgroupInvocationID;
   c[t] = 0u;
   barrier();
   uint n = p.T * p.K;
   for (uint a = t; a < n; a += 256u) atomicAdd(c[U32(p.sel).v[a]], 1u);
   barrier();
+  uint ce = c[t];
+  uvec2 total;
+  uvec2 off = groupOffsets(uvec2(ce, uint(ce != 0u)), total);
+  if (ce != 0u) U32(p.actExp).v[off.y] = t;
   if (t == 0u) {
-    uint s = 0u, nAct = 0u;
-    for (uint e = 0u; e < p.E; ++e) {
-      o[e] = s;
-      uint ce = c[e];
-      if (ce > 0u) {
-        U32(p.actExp).v[nAct++] = e;
-        s += ce;
-      }
-    }
+    uint nAct = total.y;
     U32(p.ind).v[0] = p.gxGu;
     U32(p.ind).v[1] = nAct;
     U32(p.ind).v[2] = 1u;
@@ -32,10 +29,11 @@ void main() {
     U32(p.ind).v[4] = nAct;
     U32(p.ind).v[5] = 1u;
   }
-  barrier();
-  cur[t] = o[t];
-  U32(p.cnt).v[t] = c[t];
-  U32(p.off).v[t] = o[t];
+  cur[t] = off.x;
+  if (t < p.E) {
+    U32(p.cnt).v[t] = ce;
+    U32(p.off).v[t] = off.x;
+  }
   barrier();
   for (uint a = t; a < n; a += 256u) {
     uint e = U32(p.sel).v[a];

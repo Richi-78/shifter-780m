@@ -149,6 +149,15 @@ as GGUF models when using the corresponding projections.
   `ENGINE_NO_HC_SPLIT=1` separately. Unset the variable to restore its
   default. Both switches test for presence, so even `0` disables the split.
 
+### MoE grouping
+
+`make test-group` checks the wave32 expert offsets, active experts, tile
+lists, indirect dispatch dimensions and record mapping against a CPU
+reference. It also times 40 grouping dispatches in isolation. For a control,
+run `build/bench_group OLD_SPV_DIR` with the original shaders on the same GPU.
+The order of records within an expert can vary; the inverse mapping must
+still identify the correct token and expert for every slot.
+
 ## Direct CLI and tools
 
 ```sh
