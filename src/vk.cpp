@@ -114,6 +114,7 @@ Gpu::Gpu(bool verbose, const std::string &device) {
   info_.maxBufferSize = m4.maxBufferSize;
   info_.maxMemoryAllocationSize = m3.maxMemoryAllocationSize;
   info_.maxPush = props.properties.limits.maxPushConstantsSize;
+  info_.maxComputeSharedMemorySize = props.properties.limits.maxComputeSharedMemorySize;
   info_.integerDot4x8Accelerated = dotp.integerDotProduct4x8BitPackedSignedAccelerated;
   tsPeriod_ = props.properties.limits.timestampPeriod;
 

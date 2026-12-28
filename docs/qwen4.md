@@ -135,6 +135,14 @@ Qwen4 multimodal image input runs natively on Vulkan alongside text without re-q
 
 ## Comparing Qwen4 kernels
 
+Qwen4 verification specializes BF16 GEMV for the 2048-wide router, GDN A/B
+and indexer inputs. Staging 2–5 tokens in shared memory takes 16–40 KiB per
+workgroup. The engine retains the variable-width path when that exceeds the
+device limit. Run `make build/bench_bf16b build/spv/.stamp` and then
+`build/bench_bf16b` to compare both paths on the same inputs. The benchmark
+requires bit-identical outputs and reports median GPU timings for 40 dispatches,
+not full-model throughput.
+
 Batched INT8 projections already issue up to four independent weight loads per
 lane. The hyper-connection (HC) down projection during verification and GDN recurrence
 also use split kernels by default. These paths apply to native EXL3 as well

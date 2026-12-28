@@ -51,7 +51,7 @@ struct Info {
   bool integerDot4x8Accelerated = false;
   bool cooperativeMatrix = false;
   bool sparseBuffer = false;
-  uint32_t maxPush = 0;
+  uint32_t maxPush = 0, maxComputeSharedMemorySize = 0;
   uint64_t maxBufferSize = 0, maxMemoryAllocationSize = 0;
 };
 

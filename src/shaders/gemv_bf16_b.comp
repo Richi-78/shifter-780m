@@ -2,28 +2,32 @@
 // Batched BF16 GEMV:
 //   y[t][r] = (yBias != 0 ? yBias[r] : 0.0) + sum_{k=0..K-1} W[r, k] * x[t][k]
 // Specialization constant BT = batch size (1..8). One row per subgroup (4 rows/WG).
-// When BT * K <= 4096 the BT input rows are staged once per workgroup in LDS: every row used to
-// re-read them from memory (BT x 2 fp32 per BF16 pair, several times the weight bytes).
+// Stage x once per workgroup instead of reading it for each weight row. Qwen4's
+// verify projections all have the same K, so specialize the loop and the LDS
+// size together. Variable-K users retain the original 4096-float budget.
 #include "common.glsl"
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 128) in;
 layout(constant_id = 0) const uint BT = 1;
 layout(constant_id = 1) const uint F32_W = 0;
+layout(constant_id = 2) const uint FIXED_K = 0;
+const uint LDS_FLOATS = FIXED_K != 0u ? BT * FIXED_K : 4096u;
 
 layout(push_constant, scalar) uniform P {
   uint64_t w, x, y, yBias;
   uint K, wStride, xStride, rows, yStride;
 } p;
 
-shared vec4 xs[1024];
+shared vec4 xs[LDS_FLOATS / 4u];
 
 void main() {
   uint row = gl_WorkGroupID.x * 4u + gl_SubgroupID;
   uint lane = gl_SubgroupInvocationID;
-  uint n8 = p.K >> 3u;
-  const bool lds = F32_W == 0u && BT * p.K <= 4096u;
+  uint K = FIXED_K != 0u ? FIXED_K : p.K;
+  uint n8 = K >> 3u;
+  uint q = K >> 2u;
+  const bool lds = F32_W == 0u && BT * K <= LDS_FLOATS;
   if (lds) {
-    uint q = p.K >> 2u;
     for (uint j = gl_LocalInvocationIndex; j < BT * q; j += 128u) {
       uint t = j / q, jj = j - t * q;
       xs[j] = F4(p.x + uint64_t(t) * p.xStride * 4u).v[jj];
@@ -49,7 +53,6 @@ void main() {
       }
     }
   } else {
-    uint q = p.K >> 2u;
     uint i0 = lane;
     for (; i0 + 7u * 32u < n8; i0 += 8u * 32u) {
       uvec4 wv[8];

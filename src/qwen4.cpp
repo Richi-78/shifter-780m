@@ -244,7 +244,10 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     pipe_["gemv_i8_b" + std::to_string(bt)] = mk("gemv_i8_b", sizeof(GemvI8BPush), {bt});
     pipe_["gemv_i8_b" + std::to_string(bt) + "_s4"] = mk("gemv_i8_b", sizeof(GemvI8BPush), {bt, 4u});
     pipe_["gemv_i8_bt" + std::to_string(bt)] = mk("gemv_i8_b_tile", sizeof(GemvI8BPush), {bt});
-    pipe_["gemv_bf16_b" + std::to_string(bt)] = mk("gemv_bf16_b", sizeof(Bf16BatchedPush), {bt, 0u});
+    // Router, GDN A/B and indexer all read K=hidden. Staging all verify
+    // activations needs 16..40 KiB per workgroup on the 780M (64 KiB LDS).
+    const uint32_t fixedK = bt * c.hidden * sizeof(float) <= gpu_.info().maxComputeSharedMemorySize ? c.hidden : 0u;
+    pipe_["gemv_bf16_b" + std::to_string(bt)] = mk("gemv_bf16_b", sizeof(Bf16BatchedPush), {bt, 0u, fixedK});
     if (hasCoop) {
       pipe_["attn_dec_b" + std::to_string(bt)] = mk("attn_dec_b", sizeof(AttnPush), {bt, kq});
       pipe_["q4_qsa_attn_b" + std::to_string(bt)] = mk("qwen4_qsa_attn_b", sizeof(QsaAttnBPush), {bt, kq});
