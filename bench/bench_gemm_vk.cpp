@@ -16,6 +16,48 @@ struct GemmPush {
   uint32_t K, rows, rowsPerExpert, rowBase, T, ldy, yCol, wuStride, wuRow0;
 };
 
+// A zero-valued outlier forces the general epilogue without changing the
+// dot product. Compare full and partial tiles, both mixed and clean halves,
+// with non-unit scales so that contracting the last FP32 multiply is visible.
+static bool check_epilogue(vk::Gpu &gpu, const char *spv, GemmPush g, vk::Buffer &a8,
+                           vk::Buffer &sb, vk::Buffer &yb, std::vector<uint8_t> records) {
+  constexpr uint32_t T = 257, Rec = 4608, Stride = 144;
+  g.T = T;
+  g.rows = 130;
+  g.rowBase = 128;
+  g.ldy = Stride;
+  g.yCol = 4;
+  std::mt19937 rng(780);
+  std::vector<uint16_t> scales(g.rowBase + g.rows);
+  for (auto &s : scales) s = uint16_t(0x3900u + rng() % 768u);
+  gpu.upload(sb, 0, scales.data(), scales.size() * 2);
+  for (uint32_t t = 0; t < T; ++t) {
+    float sc = float(1u + rng() % 10000u) / 654321.f;
+    std::memcpy(&records[t * Rec], &sc, 4);
+  }
+  for (uint32_t half : {0u, 1u}) {
+    auto pipe = gpu.pipeline(spv, sizeof(GemmPush), {2u, half, Rec});
+    auto run = [&](bool force) {
+      for (uint32_t t = 0; t < T; ++t) records[t * Rec + 4] = force || t == 64;
+      gpu.upload(a8, 0, records.data(), T * Rec);
+      std::vector<uint8_t> out(T * Stride * (half ? 2 : 4), 0x55);
+      gpu.upload(yb, 0, out.data(), out.size());
+      gpu.begin();
+      gpu.dispatch(pipe, g, 2, 3);
+      gpu.submit_wait();
+      gpu.download(yb, 0, out.data(), out.size());
+      return out;
+    };
+    auto expected = run(true);
+    if (run(false) != expected) {
+      std::fprintf(stderr, "dense FP%u epilogue mismatch\n", half ? 16 : 32);
+      return false;
+    }
+  }
+  std::puts("dense FP32/FP16 epilogues: exact");
+  return true;
+}
+
 int main(int argc, char **argv) {
   const char *spv = argc > 1 ? argv[1] : "build/spv/gemm.spv";
   vk::Gpu gpu;
@@ -71,6 +113,11 @@ int main(int argc, char **argv) {
       }
     std::printf("%-9s %5ux%-5u T=%u  %7.3f ms  %5.2f TOPS  %s\n", s.name, s.N, s.K, T, ms,
                 2.0 * s.N * s.K * T / (ms * 1e9), bad ? "MISMATCH" : "exact");
+    if (bad) return 1;
+    if (i8 && !i8Rdna2 && &s == &shapes[0]) {
+      if (!check_epilogue(gpu, spv, g, a8, sb, yb, recs)) return 1;
+      gpu.upload(a8, 0, recs.data(), recs.size());
+    }
     gpu.free(wb); gpu.free(sb); gpu.free(yb);
   }
 }

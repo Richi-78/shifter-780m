@@ -24,6 +24,15 @@ shared float tokScale[TM];  //   512 B
 shared uint tokRec[TM];     //   512 B
 shared uint tokNo[TM];      //   512 B -> 19,968 B total
 
+// Keep the scale product in FP32 before packing. With clamp(vec2, ...),
+// RADV can contract the last multiply into a half-output FMA and change
+// rounding at the FP16 boundary. Saturate the magnitude in FP32 bits.
+uint pack_scaled(vec2 v) {
+  uvec2 bits = floatBitsToUint(v);
+  uvec2 mag = min(bits & 0x7fffffffu, uvec2(floatBitsToUint(65504.0)));
+  return packHalf2x16(uintBitsToFloat((bits & 0x80000000u) | mag));
+}
+
 void main() {
   uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
   uint gx = gl_WorkGroupID.x, gy = gl_WorkGroupID.y;
@@ -96,6 +105,41 @@ void main() {
     }
   }
   barrier();
+
+  // Rotated inputs often have no outliers in a whole 64-token half-tile.
+  // In that case each lane consumes both adjacent columns of one LDS pair:
+  // no per-token subgroupMax, sparse loop, or shuffle to pack FP16 outputs.
+  // Each subgroup owns its LDS slice; there are no further WG barriers.
+  if (nt == TM && n0 + TN <= p.rows &&
+      subgroupMax(tokNo[sgM * 64u + lane] | tokNo[sgM * 64u + lane + 32u]) == 0u) {
+    uint col = n0 + sgN * 32u + (lane & 7u) * 2u;
+    uint row = p.rowBase + col;
+    vec2 soA = vec2(bf16_at(p.scaleOut, row), bf16_at(p.scaleOut, row + 1u));
+    vec2 soB = vec2(bf16_at(p.scaleOut, row + 16u), bf16_at(p.scaleOut, row + 17u));
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+      coopMatStore(acc[0][i], Wp, sg * 128u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatStore(acc[1][i], Ap, sg * 128u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+      subgroupMemoryBarrierShared();
+      subgroupBarrier();
+      [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+        uint t = sgM * 64u + i * 16u + j * 4u + (lane >> 3u);
+        uint idx = sg * 128u + j * 32u + lane;
+        vec2 a = vec2(ivec2(Wp[idx])) * tokScale[t] * soA;
+        vec2 b = vec2(ivec2(Ap[idx])) * tokScale[t] * soB;
+        uint64_t y = uint64_t(t0 + t) * p.ldy + p.yCol + col;
+        if (OUT_FP16 != 0u) {
+          U32(p.y + y * 2u).v[0] = pack_scaled(a);
+          U32(p.y + y * 2u).v[8] = pack_scaled(b);
+        } else {
+          F32 dst = F32(p.y + y * 4u);
+          dst.v[0] = a.x; dst.v[1] = a.y;
+          dst.v[16] = b.x; dst.v[17] = b.y;
+        }
+      }
+      subgroupBarrier();
+    }
+    return;
+  }
 
   // Epilogue: process BOTH column tiles j=0 and j=1 per token together!
   // Preload up to 16 (rank, val) outliers per half-wave in 1 coalesced burst,

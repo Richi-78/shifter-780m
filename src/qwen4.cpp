@@ -313,9 +313,9 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
           pipe_["gemm_iq_" + ts + "_" + std::to_string(lanes)] = mk("gemm_iq", sizeof(GemmIqPush), {lanes, t, 0u, iqNt, iqRep_});
           pipe_["gemm_iq_" + ts + "_" + std::to_string(lanes) + "_r1"] = mk("gemm_iq", sizeof(GemmIqPush), {lanes, t, 0u, iqNt, 1u});
         }
-        // prefill: FP16 WMMA grouped GEMM (gate/up; down with SwiGLU fused)
+        // Prefill: plain FP16 WMMA for gate/down, in-place SwiGLU on up.
         pipe_["gemm_iqh_" + ts] = mk("gemm_iqh", sizeof(GemmIqhPush), {t, 0u});
-        pipe_["gemm_iqh_" + ts + "_sw"] = mk("gemm_iqh", sizeof(GemmIqhPush), {t, 1u});
+        pipe_["gemm_iqh_" + ts + "_up"] = mk("gemm_iqh", sizeof(GemmIqhPush), {t, 1u});
       }
     }
     // EXL3 quantizers (K=2048 -> 16 waves = 512 threads; K=512 -> 4 waves = 128 threads)
@@ -1828,11 +1828,14 @@ void Model::qwen4_layer_batch(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t g
     // GGUF i-quant experts: FP16 WMMA grouped GEMM straight on the FP16 activations (gemm_iqh.comp).
     const sq::Weight &uw = ck_.weight(p + "moe.experts.0.up");
     GemmIqhPush gu{addr(gw.core), R("cur"), R("gu"), R("tiles"), R("cnt"), R("off"), R("rtok"),
-                   H, F, gw.ggmlRowBytes, H, 2 * F, 0u};
+                   H, F, gw.ggmlRowBytes, H, F, 0u};
     gpu_.dispatch_indirect(pipe_.at("gemm_iqh_" + std::to_string(iq_kernel_type(gw.ggmlType))), gu, batch_, boff_["ind"]);
+    // The up epilogue consumes the rounded gate in place. Compute SwiGLU once
+    // per record instead of reloading both inputs in every 128-row down tile.
+    gpu_.barrier();
     GemmIqhPush uu{addr(uw.core), R("cur"), R("gu"), R("tiles"), R("cnt"), R("off"), R("rtok"),
-                   H, F, uw.ggmlRowBytes, H, 2 * F, F};
-    gpu_.dispatch_indirect(pipe_.at("gemm_iqh_" + std::to_string(iq_kernel_type(uw.ggmlType))), uu, batch_, boff_["ind"]);
+                   H, F, uw.ggmlRowBytes, H, F, 0u};
+    gpu_.dispatch_indirect(pipe_.at("gemm_iqh_" + std::to_string(iq_kernel_type(uw.ggmlType)) + "_up"), uu, batch_, boff_["ind"]);
     {
       const bool sg128 = (Tn >= 128u);
       const uint32_t tm = sg128 ? 128u : 64u;
@@ -1855,8 +1858,8 @@ void Model::qwen4_layer_batch(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t g
     stamp("moe.quant2");
 
     GemmIqhPush dn{addr(dw.core), R("gu"), R("yd"), R("tiles"), R("cnt"), R("off"), 0,
-                   F, H, dw.ggmlRowBytes, 2 * F, H, 0u};
-    gpu_.dispatch_indirect(pipe_.at("gemm_iqh_" + std::to_string(iq_kernel_type(dw.ggmlType)) + "_sw"), dn, batch_, boff_["ind"] + 12);
+                   F, H, dw.ggmlRowBytes, F, H, 0u};
+    gpu_.dispatch_indirect(pipe_.at("gemm_iqh_" + std::to_string(iq_kernel_type(dw.ggmlType))), dn, batch_, boff_["ind"] + 12);
     {
       const bool sd128 = (Tn >= 128u);
       const uint32_t tm = sd128 ? 128u : 64u;

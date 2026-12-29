@@ -20,12 +20,19 @@ types, so the SHI4 checkpoint path does not change.
 
 `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`,
 `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `IQ4_NL`, `MXFP4` for the expert/head kernels, plus `F16`, `BF16`, `F32` for dense tensors.
-One GLSL decoder (`src/shaders/ggml_dec.glsl`, tables in `iq_tables.glsl`) serves all three kernels.
+All three kernels share `src/shaders/ggml_dec.glsl` and `iq_tables.glsl`. For prefill,
+`ggml_wmma.glsl` stages Q2_K through Q5_K a block at a time: two lanes share a row and
+reuse its packed planes across four consecutive 64-column WMMA steps. IQ4_NL and
+IQ4_XS look up both nibbles of a byte together. Other types use the generic decoder.
 
-They are checked bit-exact against ggml's reference dequantization:
+The up projection reads the FP16 gate and overwrites it with SwiGLU, preserving both
+FP16 projection roundings. Down tiles no longer recompute the activation.
+
+The tests compare projection outputs to a CPU reference, check in-place SwiGLU
+against the rounded projections, and allow a separate dequantization cross-check:
 
 ```sh
-make build/test_ggml_kernels build/test_gemv_iq
+make build/spv/.stamp build/test_ggml_kernels build/test_gemv_iq
 ./build/test_ggml_kernels                       # every type, gemv_iq / gemm_iq / gemm_iqh vs the CPU reference
 ./build/test_gemv_iq models/Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf [tensor ...]   # real expert tensors from a GGUF
 ./build/test_ggml_kernels --dump /tmp/ggml && python3 tools/check_ggml_ref.py /tmp/ggml   # CPU reference vs gguf-py

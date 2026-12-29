@@ -1,6 +1,6 @@
 // MoE expert GEMV cost per token, decode (exl3_gemv, 8 experts, T=1) vs MTP verify (exl3_gemv_b, T=2 grouped by
 // expert): 40 layers of gate+up (2048 -> 512) and down (512 -> 2048), 3-bit EXL3 trellis, random experts per layer.
-// Also checks that the verify kernel gives the same outputs as decode for the same expert/record.
+// Also checks the 3/4-bit prefill WMMA kernels against the independent dp4a implementation.
 //   build/bench_exl3moe [CAND_SPV_DIR]   (candidate exl3_gemv_b.spv; default build/spv)
 #include "../src/vk.hpp"
 
@@ -19,6 +19,53 @@ struct Exl3GemvPush { uint64_t trellis, a_rec, svh, out, sel; uint32_t K, N, exp
 struct Exl3GemvBPush { uint64_t trellis, a_rec, svh, out, actExp, cntBuf, offBuf; uint32_t K, N, expertStrideBytes, aStrideB, outStride, outColOff, T; };
 
 static constexpr uint32_t H = 2048, F = 512, NE = 256, TOPK = 8, L = 40, BITS = 3, REC = 4608;
+
+// Reuse the random trellis and scales below. Two experts straddle the 64-
+// and 128-record boundaries; check the untouched half of each gate/up row too.
+static bool check_prefill(vk::Gpu &gpu, const vk::Buffer &tr, const vk::Buffer &sv) {
+  constexpr uint32_t N = 128, R = 65 + 129;
+  struct Push {
+    uint64_t trellis, rec, svh, y, cnt, off, tiles;
+    uint32_t K, rows, expertStrideBytes, recBytes, stride, col;
+  };
+  auto meta = gpu.alloc_host(64, "prefill groups");
+  auto records = gpu.alloc_host(R * REC, "prefill records");
+  auto out = gpu.alloc(R * N * 2 * 2, "prefill FP16");
+  std::mt19937 rng(780);
+  for (uint32_t r = 0; r < R; ++r) {
+    auto *rec = static_cast<uint8_t *>(records.map) + size_t(r) * REC;
+    float header[4] = {0.005f, 0.f, 0.125f, 0.f};
+    std::memcpy(rec, header, sizeof header);
+    for (uint32_t k = 0; k < H; ++k) rec[16 + k] = uint8_t(rng());
+  }
+  auto *m = static_cast<uint32_t *>(meta.map);
+  m[0] = 65; m[1] = 129; m[2] = 0; m[3] = 65;
+  for (uint32_t bits : {3u, 4u}) {
+    auto run = [&](const char *name, uint32_t tm) {
+      auto pipe = gpu.pipeline(name, sizeof(Push), {bits, tm, 1u});
+      uint32_t tiles = 0;
+      for (uint32_t e = 0; e < 2; ++e)
+        for (uint32_t j = 0; j * tm < m[e]; ++j) m[4 + tiles++] = (e << 16) | j;
+      Push p{tr.address, records.address, sv.address, out.address, meta.address, meta.address + 8,
+             meta.address + 16, H, N, H * N * bits / 8, REC, 2 * N, N};
+      gpu.fill_zero(out);
+      gpu.begin();
+      gpu.dispatch(pipe, p, 1, tiles);
+      gpu.submit_wait();
+      std::vector<uint16_t> y(R * N * 2);
+      gpu.download(out, 0, y.data(), out.size);
+      return y;
+    };
+    auto ref = run("build/spv/exl3_gemm_rdna2.spv", 64);
+    for (uint32_t tm : {64u, 128u}) {
+      bool ok = run("build/spv/exl3_gemm.spv", tm) == ref;
+      std::printf("EXL3 %u-bit prefill TM=%u vs dp4a: %s\n", bits, tm, ok ? "exact" : "MISMATCH");
+      if (!ok) return false;
+    }
+  }
+  gpu.free(meta); gpu.free(records); gpu.free(out);
+  return true;
+}
 
 int main(int argc, char **argv) {
   std::string cand = argc > 1 ? argv[1] : "build/spv";
@@ -40,6 +87,7 @@ int main(int argc, char **argv) {
   vk::Buffer SVg = gpu.alloc(sv.size() * 2, "svg"), SVd = gpu.alloc(sv.size() * 2, "svd");
   gpu.upload(SVg, 0, sv.data(), size_t(NE) * F * 2);
   gpu.upload(SVd, 0, sv.data(), sv.size() * 2);
+  if (gpu.info().cooperativeMatrix && !check_prefill(gpu, TG, SVg)) return 1;
 
   // routing per layer: token 0 and token 1 share `ovl` experts
   struct Lay { std::vector<uint32_t> sel0, sel1, act, cnt, off; };

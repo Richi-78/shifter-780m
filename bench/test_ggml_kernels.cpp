@@ -201,6 +201,37 @@ int main(int argc, char **argv) {
             }
           }
         report("gemm_iqh", mx, r2, uint64_t(nrec) * N, 2e-2);
+
+        if (K == 2048u) {
+          // Feed a known gate into the in-place up epilogue. Reverse the
+          // input rows per expert (including across the tile boundary), so
+          // the unfused FP16 result above gives the exact rounded up input.
+          auto up = gpu.pipeline("build/spv/gemm_iqh.spv", sizeof(GemmIqhPush), {t, 1u});
+          std::vector<uint32_t> tok(nrec);
+          for (uint32_t e = 0; e < E; ++e)
+            for (uint32_t i = 0; i < cnt[e]; ++i)
+              tok[off[e] + i] = off[e] + cnt[e] - 1u - i;
+          auto src = gpu.alloc(tok.size() * 4, "tokens");
+          gpu.upload(src, 0, tok.data(), tok.size() * 4);
+          p.tok = src.address;
+          std::vector<uint16_t> gate(got.size()), fused(got.size());
+          for (size_t j = 0; j < gate.size(); ++j) gate[j] = f2h(float(int(j % 17) - 8) * 0.25f);
+          gpu.upload(O, 0, gate.data(), gate.size() * 2);
+          gpu.begin();
+          gpu.dispatch(up, p, N / 128, uint32_t(tiles.size()));
+          gpu.submit_wait();
+          gpu.download(O, 0, fused.data(), fused.size() * 2);
+          size_t bad = 0;
+          for (size_t j = 0; j < fused.size(); ++j) {
+            float g = h2f(gate[j]), u = h2f(got[tok[j / N] * N + j % N]);
+            float ref = g / (1.0f + std::exp(-g)) * u;
+            // One FP16 ulp, including subnormals. Reject NaNs as well.
+            if (!(std::fabs(h2f(fused[j]) - ref) <= std::max(0x1p-24f, std::fabs(ref) * 0.001f))) ++bad;
+          }
+          std::printf("%-8s K %4u SwiGLU    %zu mismatches %s\n", in.name, K, bad, bad ? "FAIL" : "OK");
+          fails += (bad != 0);
+          gpu.free(src);
+        }
       }
     }
   }

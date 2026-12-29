@@ -67,6 +67,11 @@ void scale_min_k4(uint j, uint64_t q, out uint d, out uint m) {
   }
 }
 
+float iq4_xs_scale(uint64_t base, uint j) {
+  uint ls = ((ld8(base + 4u + (j >> 1)) >> (4u * (j & 1u))) & 15u) | (((ld16(base + 2u) >> (2u * j)) & 3u) << 4);
+  return ldh(base) * float(int(ls) - 32);
+}
+
 void dec32(uint64_t base, uint j, out uint wq[8], out float a0, out float a1, out float m0, out float m1) {
   m0 = 0.0;
   m1 = 0.0;
@@ -236,8 +241,7 @@ void dec32(uint64_t base, uint j, out uint wq[8], out float a0, out float a1, ou
     a0 = d * float(2u * (s & 7u) + 1u) * 0.125;
     a1 = d * float(2u * ((s >> 3) & 7u) + 1u) * 0.125;
   } else { // 23: IQ4_XS: d, scales_h (uint16), scales_l[4], qs[128]
-    uint ls = ((ld8(base + 4u + (j >> 1)) >> (4u * (j & 1u))) & 15u) | (((ld16(base + 2u) >> (2u * j)) & 3u) << 4);
-    a0 = a1 = ldh(base) * float(int(ls) - 32);
+    a0 = a1 = iq4_xs_scale(base, j);
     [[unroll]] for (uint i = 0; i < 4u; ++i) {
       uint w = ld32(base + 8u + 16u * j + 4u * i);
       wq[i] = lut4(w & 0x0F0F0F0Fu);
